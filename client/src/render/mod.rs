@@ -153,6 +153,7 @@ impl Renderer {
             hud.text(bx + (btn_w - lw) * 0.5, by + btn_h * 0.35, px, [1.0, 1.0, 1.0, 1.0], label);
             if clicked && hover {
                 action = *act;
+            } else if false {
             }
         }
 

@@ -366,7 +366,9 @@ impl App {
         // Renderer.hud is private. Instead draw through renderer? Need public accessor.
         // We'll add a public method on Renderer: draw_menu(gl, w, h, mouse, screen, clicked) -> chosen action.
         let action = renderer.draw_menu(&gl_window.gl, width, height, self.mouse_pos, self.menu_screen, self.menu_clicked);
-        self.menu_clicked = false;
+        if action != MenuAction::None {
+            self.menu_clicked = false;
+        }
 
         match action {
             MenuAction::None => {}
@@ -640,7 +642,7 @@ impl ApplicationHandler for App {
             WindowEvent::MouseInput {
                 state: ElementState::Pressed,
                 ..
-            } if !self.grabbed => self.grab_cursor(),
+            } if !self.grabbed && self.app_state == AppState::Playing => self.grab_cursor(),
             WindowEvent::KeyboardInput { event, .. } => self.on_keyboard(event_loop, &event),
             WindowEvent::CursorMoved { position, .. } => {
                 self.mouse_pos = (position.x as f32, position.y as f32);
