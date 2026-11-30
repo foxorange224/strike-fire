@@ -389,7 +389,9 @@ impl App {
                 self.camera.position = position;
             }
             ViewMode::ThirdPersonFace => {
-                let mut position = eye + forward * THIRD_PERSON_DISTANCE + Vec3::Y * 0.35;
+                let yaw_rad = self.camera.yaw.to_radians();
+                let horizontal_forward = Vec3::new(yaw_rad.sin(), 0.0, -yaw_rad.cos());
+                let mut position = eye + horizontal_forward * THIRD_PERSON_DISTANCE + Vec3::Y * 0.5;
                 position.y = position.y.max(0.3);
                 self.camera.position = position;
             }
@@ -434,10 +436,13 @@ impl App {
             return;
         }
 
-        // Vista "cara": la cámara mira al jugador (guiñada opuesta).
+        // Vista "cara": la cámara mira al jugador (guiñada opuesta) y apunta
+        // a su cabeza (pitch fijo), sin perder el pitch real del jugador.
+        let saved_yaw = self.camera.yaw;
+        let saved_pitch = self.camera.pitch;
         if self.view_mode.is_reverse() {
             self.camera.yaw = wrap_yaw(self.camera.yaw + 180.0);
-            self.camera.pitch = -8.0;
+            self.camera.pitch = -10.0;
         }
 
         renderer.frame(
@@ -450,7 +455,8 @@ impl App {
         );
 
         if self.view_mode.is_reverse() {
-            self.camera.yaw = wrap_yaw(self.camera.yaw - 180.0);
+            self.camera.yaw = saved_yaw;
+            self.camera.pitch = saved_pitch;
         }
 
         if let Err(err) = gl_window.swap_buffers() {
