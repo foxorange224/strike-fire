@@ -395,7 +395,12 @@ impl App {
         self.camera.fov_y_deg = BASE_FOV_Y + SLIDE_FOV_KICK * self.slide_amount;
 
         let view_yaw = self.camera.yaw;
-        let view_body_yaw = self.body_yaw;
+        // En vista "cara" el cuerpo siempre sigue a la camara (mira de frente).
+        let view_body_yaw = if self.view_mode.is_reverse() {
+            self.camera.yaw
+        } else {
+            self.body_yaw
+        };
         let view = PlayerView {
             feet: self.player.position,
             yaw_deg: view_yaw,
