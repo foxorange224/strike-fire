@@ -160,6 +160,7 @@ pub struct App {
     menu_screen: MenuScreen,
     mouse_pos: (f32, f32),
     menu_clicked: bool,
+    menu_cooldown: f32,
     loading_timer: f32,
     /// Fase del ciclo de caminar/brazos, en radianes.
     walk_phase: f32,
@@ -205,6 +206,7 @@ impl App {
             menu_screen: MenuScreen::Main,
             mouse_pos: (0.0, 0.0),
             menu_clicked: false,
+            menu_cooldown: 0.0,
             loading_timer: 0.0,
             walk_phase: 0.0,
             walk_amount: 0.0,
@@ -370,6 +372,7 @@ impl App {
         let action = renderer.draw_menu(&gl_window.gl, width, height, self.mouse_pos, self.menu_screen, self.menu_clicked);
         if action != MenuAction::None {
             self.menu_clicked = false;
+            self.menu_cooldown = 0.5;
         }
 
         match action {
@@ -403,6 +406,7 @@ impl App {
         }
 
         if self.app_state == AppState::Menu {
+            self.menu_cooldown = (self.menu_cooldown - frame_dt as f32).max(0.0);
             self.render_menu();
             if let Some(gl_window) = &self.gl_window {
                 let _ = gl_window.swap_buffers();
@@ -655,7 +659,9 @@ impl ApplicationHandler for App {
                 ..
             } => {
                 if self.app_state != AppState::Playing || !self.grabbed {
-                    self.menu_clicked = true;
+                    if self.menu_cooldown <= 0.0 {
+                        self.menu_clicked = true;
+                    }
                 }
             }
             WindowEvent::RedrawRequested => self.render_frame(),
