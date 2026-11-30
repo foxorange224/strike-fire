@@ -116,12 +116,12 @@ impl Renderer {
 
         // Title
         let title = "STRIKE FIRE";
-        let tw = title.len() as f32 * 6.0 * px * 2.0;
-        hud.text(cx - tw * 0.5, h * 0.18, px * 2.0, [0.9, 0.95, 1.0, 1.0], title);
+        let tw = title.len() as f32 * 6.0 * px * 3.0;
+        hud.text(cx - tw * 0.5, h * 0.16, px * 3.0, [0.9, 0.95, 1.0, 1.0], title);
 
         let mut action = MenuAction::None;
-        let btn_w = 260.0 * px;
-        let btn_h = 40.0 * px;
+        let btn_w = 300.0 * px;
+        let btn_h = 48.0 * px;
         let gap = 16.0 * px;
 
         let mut buttons: Vec<(&str, MenuAction, f32)> = Vec::new();
