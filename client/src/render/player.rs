@@ -392,10 +392,10 @@ impl PlayerView {
 
         match part {
             Part::Head => {
-                let pitch = self.pitch_deg.to_radians() * 0.6 + 0.7 * crouch;
+                let pitch = self.pitch_deg.to_radians() * 0.3 + 0.7 * crouch;
                 torso
                     * rotate_about(
-                        Vec3::new(0.0, 24.0, 0.0),
+                        Vec3::new(0.0, 23.0, 0.0),
                         Mat4::from_rotation_y(head_yaw) * Mat4::from_rotation_x(pitch),
                     )
             }
@@ -436,8 +436,8 @@ fn rotate_about(pivot: Vec3, rotation: Mat4) -> Mat4 {
 fn part_spec(part: Part) -> (Vec3, Vec3, [SkinRect; 6]) {
     match part {
         Part::Head => (
-            Vec3::new(-4.0, 24.0, -4.0),
-            Vec3::new(4.0, 32.0, 4.0),
+            Vec3::new(-4.0, 23.0, -4.0),
+            Vec3::new(4.0, 31.0, 4.0),
             [
                 SkinRect::new(0.0, 8.0, 8.0, 8.0),
                 SkinRect::new(16.0, 8.0, 8.0, 8.0),
