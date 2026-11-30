@@ -51,7 +51,7 @@ const HAND_OFFSET: Vec3 = Vec3::new(0.55, -0.45, -0.30);
 /// Elevación: 0 colgando, π/2 extendido en horizontal hacia delante. Algo por
 /// encima de π/2 el brazo sube de la esquina hacia el centro, como en
 /// Minecraft, en vez de salir de frente como una tabla.
-const HAND_RAISE: f32 = 1.7;
+const HAND_RAISE: f32 = 2.4;
 /// Guiñada hacia el centro de la pantalla, aplicada **después** de elevar.
 const HAND_YAW: f32 = 0.50;
 /// Escala relativa al modelo del cuerpo; la mano ya se ve cerca, no hace falta
