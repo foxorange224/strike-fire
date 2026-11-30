@@ -398,7 +398,7 @@ impl App {
             feet: self.player.position,
             yaw_deg: view_yaw,
             body_yaw_deg: view_body_yaw,
-            pitch_deg: if self.view_mode.is_reverse() { 0.0 } else { self.camera.pitch },
+            pitch_deg: self.camera.pitch,
             walk_phase: self.walk_phase,
             walk_amount: self.walk_amount,
             crouch,
