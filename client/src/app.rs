@@ -291,11 +291,7 @@ impl App {
                 || self.input.is_down(KeyCode::ControlRight)
                 || self.input.is_down(KeyCode::KeyC)
                 || (self.sprint_latched && self.input.is_down(KeyCode::KeyW)),
-            yaw: if self.view_mode.is_reverse() {
-                self.rev_orbit_yaw
-            } else {
-                self.camera.yaw
-            },
+            yaw: self.camera.yaw,
         }
     }
 
@@ -352,11 +348,7 @@ impl App {
         // compensa. Quieto vuelve a mirar hacia donde mira la cámara.
         let horizontal = Vec3::new(self.player.velocity.x, 0.0, self.player.velocity.z);
         let speed_now = horizontal.length();
-        let body_target = if self.view_mode.is_reverse() {
-            body_target_yaw(self.rev_orbit_yaw, horizontal, speed_now)
-        } else {
-            body_target_yaw(self.camera.yaw, horizontal, speed_now)
-        };
+        let body_target = body_target_yaw(self.camera.yaw, horizontal, speed_now);
         let turn = wrap_yaw(body_target - self.body_yaw);
         self.body_yaw = wrap_yaw(self.body_yaw + turn * (frame_dt * 12.0).clamp(0.0, 1.0));
 
@@ -393,36 +385,21 @@ impl App {
                 self.camera.position = position;
             }
             ViewMode::ThirdPersonFace => {
-                let yaw_rad = self.rev_orbit_yaw.to_radians();
-                let pitch_rad = self.rev_orbit_pitch.to_radians();
-                let dist = THIRD_PERSON_DISTANCE * 1.0;
-                let mut position = eye + Vec3::new(
-                    yaw_rad.sin() * pitch_rad.cos() * dist,
-                    pitch_rad.sin() * dist + 0.6,
-                    -yaw_rad.cos() * pitch_rad.cos() * dist,
-                );
-                position.y = position.y.max(0.5);
+                let mut position = eye + forward * THIRD_PERSON_DISTANCE + Vec3::Y * 0.35;
+                position.y = position.y.max(0.3);
                 self.camera.position = position;
             }
         }
 
         self.camera.fov_y_deg = BASE_FOV_Y + SLIDE_FOV_KICK * self.slide_amount;
 
-        let view_yaw = if self.view_mode.is_reverse() {
-            wrap_yaw(self.rev_orbit_yaw + 180.0)
-        } else {
-            self.camera.yaw
-        };
-        let view_body_yaw = if self.view_mode.is_reverse() {
-            wrap_yaw(self.body_yaw + 180.0)
-        } else {
-            self.body_yaw
-        };
+        let view_yaw = self.camera.yaw;
+        let view_body_yaw = self.body_yaw;
         let view = PlayerView {
             feet: self.player.position,
             yaw_deg: view_yaw,
             body_yaw_deg: view_body_yaw,
-            pitch_deg: if self.view_mode.is_reverse() { 0.0 } else { self.camera.pitch },
+            pitch_deg: self.camera.pitch,
             walk_phase: self.walk_phase,
             walk_amount: self.walk_amount,
             crouch,
@@ -462,8 +439,7 @@ impl App {
         );
 
         if self.view_mode.is_reverse() {
-            self.camera.yaw = self.rev_orbit_yaw;
-            self.camera.pitch = self.rev_orbit_pitch;
+            self.camera.yaw = wrap_yaw(self.camera.yaw - 180.0);
         }
 
         if let Err(err) = gl_window.swap_buffers() {
@@ -552,17 +528,11 @@ impl ApplicationHandler for App {
     ) {
         if let DeviceEvent::MouseMotion { delta } = event {
             if self.grabbed {
-                if self.view_mode.is_reverse() {
-                    self.rev_orbit_yaw = wrap_yaw(self.rev_orbit_yaw - delta.0 as f32 * MOUSE_SENSITIVITY);
-                    self.rev_orbit_pitch = (self.rev_orbit_pitch - delta.1 as f32 * MOUSE_SENSITIVITY)
-                        .clamp(-60.0, 60.0);
-                } else {
-                    self.camera.look_delta(
-                        delta.0 as f32,
-                        delta.1 as f32,
-                        MOUSE_SENSITIVITY,
-                    );
-                }
+                self.camera.look_delta(
+                    delta.0 as f32,
+                    delta.1 as f32,
+                    MOUSE_SENSITIVITY,
+                );
             }
         }
     }
