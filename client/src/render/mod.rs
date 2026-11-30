@@ -84,7 +84,7 @@ impl Renderer {
             // estuviera en profundidad, una pared pegada la taparía.
             unsafe { gl.disable(glow::DEPTH_TEST) };
             self.player
-                .draw_hand(gl, &view_projection, camera, view.walk_phase, view.walk_amount);
+                .draw_hand(gl, &view_projection, camera, view.walk_phase, view.walk_amount, view.crouch);
         } else {
             self.player.draw(gl, &view_projection, view);
         }

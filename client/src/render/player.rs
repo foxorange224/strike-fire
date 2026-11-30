@@ -43,19 +43,15 @@ const SHADE_Z: f32 = 0.90;
 // tapa del cubo, y no hay alabeo (giro sobre el eje del brazo): la caja de 4×4
 // px se ve retorcida en cuanto se la hace rodar.
 
-/// Hombro del brazo derecho, en píxeles de modelo.
-const HAND_SHOULDER: Vec3 = Vec3::new(6.0, 19.0, 0.0);
-/// Punto de anclaje del hombro en espacio de cámara (derecha, abajo, delante).
-/// Queda pegado a la esquina inferior derecha, medio fuera de la pantalla.
-const HAND_OFFSET: Vec3 = Vec3::new(0.55, -0.45, -0.30);
-/// Elevación: 0 colgando, π/2 extendido en horizontal hacia delante. Algo por
-/// encima de π/2 el brazo sube de la esquina hacia el centro, como en
-/// Minecraft, en vez de salir de frente como una tabla.
-const HAND_RAISE: f32 = 2.4;
-/// Guiñada hacia el centro de la pantalla, aplicada **después** de elevar.
-const HAND_YAW: f32 = 0.50;
-/// Escala relativa al modelo del cuerpo; la mano ya se ve cerca, no hace falta
-/// agrandarla o tapa media pantalla.
+/// Pivote del brazo: base inferior (para que salga del borde inferior de la
+/// pantalla y no flote al rotar).
+const HAND_SHOULDER: Vec3 = Vec3::new(6.0, 10.0, 0.0);
+/// Pose base en espacio de cámara (Minecraft viewmodel).
+const HAND_BASE_POS: Vec3 = Vec3::new(0.48, -0.55, -0.75);
+const HAND_PITCH: f32 = 22.0_f32.to_radians();
+const HAND_YAW: f32 = -28.0_f32.to_radians();
+const HAND_ROLL: f32 = 12.0_f32.to_radians();
+/// Escala relativa al modelo del cuerpo.
 const HAND_SCALE: f32 = 0.95;
 
 #[repr(C)]
@@ -191,6 +187,10 @@ pub struct PlayerModel {
     u_model: glow::UniformLocation,
     texture: Texture,
     parts: [PartRange; 6],
+    // Estado de inercia de la mano al mover el raton.
+    hand_sway: Vec3,
+    hand_prev_yaw: f32,
+    hand_prev_pitch: f32,
 }
 
 impl PlayerModel {
@@ -244,6 +244,9 @@ impl PlayerModel {
             u_model,
             texture,
             parts,
+            hand_sway: Vec3::ZERO,
+            hand_prev_yaw: 0.0,
+            hand_prev_pitch: 0.0,
         })
     }
 
@@ -262,23 +265,45 @@ impl PlayerModel {
 
     /// Dibuja solo el brazo derecho anclado a la cámara (primera persona).
     pub fn draw_hand(
-        &self,
+        &mut self,
         gl: &glow::Context,
         view_projection: &Mat4,
         camera: &crate::view::Camera,
         walk_phase: f32,
         walk_amount: f32,
+        crouch: f32,
     ) {
         let sway = walk_phase.sin() * walk_amount;
         let bounce = (walk_phase * 2.0).sin().abs() * walk_amount;
-        let offset = HAND_OFFSET + Vec3::new(sway * 0.012, -bounce * 0.018, 0.0);
-        let scale = MODEL_SCALE * HAND_SCALE;
 
-        // Se eleva el brazo (X) y **después** se lo abate hacia el centro (Y).
-        // En ese orden el giro de Y no alabea la caja: solo apunta la mano.
-        let local = Mat4::from_translation(offset)
-            * Mat4::from_rotation_y(HAND_YAW)
-            * Mat4::from_rotation_x(HAND_RAISE + sway * 0.03)
+        // Inercia al mover el raton: pequeña y que regresa a la pose base.
+        let dyaw = sf_common::math::wrap_yaw(camera.yaw - self.hand_prev_yaw);
+        let dpitch = camera.pitch - self.hand_prev_pitch;
+        self.hand_sway.x += dyaw * 0.0015;
+        self.hand_sway.y += dpitch * 0.0015;
+        self.hand_sway.x *= 0.88;
+        self.hand_sway.y *= 0.88;
+        self.hand_prev_yaw = camera.yaw;
+        self.hand_prev_pitch = camera.pitch;
+
+        // Bobbing al caminar, proporcional a la velocidad (walk_amount).
+        let bob_x = sway * 0.006;
+        let bob_y = -bounce * 0.012;
+
+        // Sneak: baja y se mete hacia dentro.
+        let sneak = crouch.clamp(0.0, 1.0);
+        let sneak_offset = Vec3::new(-0.04 * sneak, -0.08 * sneak, 0.06 * sneak);
+
+        let pos = HAND_BASE_POS
+            + Vec3::new(bob_x, bob_y, 0.0)
+            + sneak_offset
+            + Vec3::new(self.hand_sway.x * 0.004, self.hand_sway.y * 0.004, 0.0);
+
+        let scale = MODEL_SCALE * HAND_SCALE;
+        let local = Mat4::from_translation(pos)
+            * Mat4::from_rotation_y(HAND_YAW + self.hand_sway.x * 0.012)
+            * Mat4::from_rotation_x(HAND_PITCH + self.hand_sway.y * 0.012)
+            * Mat4::from_rotation_z(HAND_ROLL)
             * Mat4::from_scale(Vec3::splat(scale))
             * Mat4::from_translation(-HAND_SHOULDER);
         let world = camera.view_matrix().inverse() * local;
