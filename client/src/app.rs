@@ -454,6 +454,8 @@ impl App {
 
         if self.view_mode.is_reverse() {
             self.camera.yaw = saved_yaw;
+        }
+        if !self.view_mode.is_first_person() {
             self.camera.pitch = saved_pitch;
         }
 
