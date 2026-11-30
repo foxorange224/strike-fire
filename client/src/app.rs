@@ -430,7 +430,7 @@ impl App {
         let saved_pitch = self.camera.pitch;
         if self.view_mode.is_reverse() {
             self.camera.yaw = wrap_yaw(self.camera.yaw + 180.0);
-            self.camera.pitch = -10.0;
+            self.camera.pitch = -8.0;
         }
 
         renderer.frame(
