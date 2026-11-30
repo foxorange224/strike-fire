@@ -530,11 +530,19 @@ impl ApplicationHandler for App {
     ) {
         if let DeviceEvent::MouseMotion { delta } = event {
             if self.grabbed {
-                self.camera.look_delta(
-                    delta.0 as f32,
-                    delta.1 as f32,
-                    MOUSE_SENSITIVITY,
-                );
+                if self.view_mode.is_reverse() {
+                    self.camera.look_delta(
+                        delta.0 as f32,
+                        -delta.1 as f32,
+                        MOUSE_SENSITIVITY,
+                    );
+                } else {
+                    self.camera.look_delta(
+                        delta.0 as f32,
+                        delta.1 as f32,
+                        MOUSE_SENSITIVITY,
+                    );
+                }
             }
         }
     }
