@@ -116,12 +116,12 @@ impl Renderer {
 
         // Title
         let title = "STRIKE FIRE";
-        let tw = title.len() as f32 * 6.0 * px * 3.0;
-        hud.text(cx - tw * 0.5, h * 0.16, px * 3.0, [0.9, 0.95, 1.0, 1.0], title);
+        let tw = title.len() as f32 * 6.0 * px * 2.5;
+        hud.text(cx - tw * 0.5, h * 0.16, px * 2.5, [0.9, 0.95, 1.0, 1.0], title);
 
         let mut action = MenuAction::None;
-        let btn_w = 300.0 * px;
-        let btn_h = 48.0 * px;
+        let btn_w = 260.0 * px;
+        let btn_h = 40.0 * px;
         let gap = 16.0 * px;
 
         let mut buttons: Vec<(&str, MenuAction, f32)> = Vec::new();
@@ -150,7 +150,7 @@ impl Renderer {
             let col = if hover { [0.3, 0.5, 0.8, 0.9] } else { [0.15, 0.2, 0.3, 0.8] };
             hud.rect(bx, by, btn_w, btn_h, col);
             let lw = label.len() as f32 * 6.0 * px;
-            hud.text(bx + (btn_w - lw) * 0.5, by + btn_h * 0.35, px, [1.0, 1.0, 1.0, 1.0], label);
+            hud.text(bx + (btn_w - lw) * 0.5, by + btn_h * 0.3, px * 1.5, [1.0, 1.0, 1.0, 1.0], label);
             if clicked && hover {
                 action = *act;
             } else if false {
