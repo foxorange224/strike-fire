@@ -291,11 +291,7 @@ impl App {
                 || self.input.is_down(KeyCode::ControlRight)
                 || self.input.is_down(KeyCode::KeyC)
                 || (self.sprint_latched && self.input.is_down(KeyCode::KeyW)),
-            yaw: if self.view_mode.is_reverse() {
-                wrap_yaw(self.camera.yaw + 180.0)
-            } else {
-                self.camera.yaw
-            },
+            yaw: self.camera.yaw,
         }
     }
 
@@ -399,16 +395,8 @@ impl App {
 
         self.camera.fov_y_deg = BASE_FOV_Y + SLIDE_FOV_KICK * self.slide_amount;
 
-        let view_yaw = if self.view_mode.is_reverse() {
-            wrap_yaw(self.camera.yaw + 180.0)
-        } else {
-            self.camera.yaw
-        };
-        let view_body_yaw = if self.view_mode.is_reverse() {
-            wrap_yaw(self.body_yaw + 180.0)
-        } else {
-            self.body_yaw
-        };
+        let view_yaw = self.camera.yaw;
+        let view_body_yaw = self.body_yaw;
         let view = PlayerView {
             feet: self.player.position,
             yaw_deg: view_yaw,
