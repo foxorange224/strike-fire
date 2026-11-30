@@ -1,0 +1,574 @@
+//! Modelo articulado del jugador, piel 64×64 y mano en primera persona.
+//!
+//! El cuerpo se construye una sola vez como seis cajas (cabeza, torso, brazos y
+//! piernas) en un único VBO, y cada parte se dibuja con su propia matriz de
+//! modelo. Así las articulaciones son solo rotaciones alrededor de un pivote,
+//! sin huesos ni formatos de malla.
+//!
+//! Las UV salen del formato de piel de Minecraft (64×64): cada cara de cada
+//! caja muestrea su rectángulo del atlas. La escala del modelo es
+//! `PLAYER_HEIGHT / 32`, es decir, un píxel del modelo = 1/16 de bloque, con la
+//! altura total ajustada a la caja de colisión (1,8).
+//!
+//! Convención: el modelo mira hacia **-Z** (igual que `look_dir` con `yaw = 0`),
+//! `+X` es su derecha y `+Y` arriba. Las coordenadas de las cajas están en
+//! píxeles de modelo (0..32 de alto).
+
+use std::mem::size_of;
+
+use bytemuck::{Pod, Zeroable};
+use glam::{Mat4, Vec3};
+use glow::HasContext;
+use sf_common::consts::PLAYER_HEIGHT;
+
+use super::gl::Shader;
+use super::texture::{
+    self, SKIN_SIZE, Texture,
+};
+
+/// Escala de un píxel de modelo a bloques: 32 píxeles = 1,8 bloques.
+const MODEL_SCALE: f32 = PLAYER_HEIGHT / 32.0;
+
+/// Sombreado por orientación de cara, igual que en el mundo: sin luces, pero
+/// con volúmenes legibles.
+const SHADE_TOP: f32 = 1.0;
+const SHADE_BOTTOM: f32 = 0.48;
+const SHADE_X: f32 = 0.80;
+const SHADE_Z: f32 = 0.90;
+
+// --- Mano en primera persona ----------------------------------------------
+// Pose al estilo de Minecraft: el brazo entra desde la esquina inferior
+// derecha, extendido hacia delante y hacia el centro, con el dorso de la mano
+// hacia arriba. El hombro queda **fuera** de la pantalla para que no se vea la
+// tapa del cubo, y no hay alabeo (giro sobre el eje del brazo): la caja de 4×4
+// px se ve retorcida en cuanto se la hace rodar.
+
+/// Hombro del brazo derecho, en píxeles de modelo.
+const HAND_SHOULDER: Vec3 = Vec3::new(6.0, 22.0, 0.0);
+/// Punto de anclaje del hombro en espacio de cámara (derecha, abajo, delante).
+/// Queda pegado a la esquina inferior derecha, medio fuera de la pantalla.
+const HAND_OFFSET: Vec3 = Vec3::new(0.7, -0.55, -0.45);
+/// Elevación: 0 colgando, π/2 extendido en horizontal hacia delante. Algo por
+/// encima de π/2 el brazo sube de la esquina hacia el centro, como en
+/// Minecraft, en vez de salir de frente como una tabla.
+const HAND_RAISE: f32 = 1.75;
+/// Guiñada hacia el centro de la pantalla, aplicada **después** de elevar.
+const HAND_YAW: f32 = 0.45;
+/// Escala relativa al modelo del cuerpo; la mano ya se ve cerca, no hace falta
+/// agrandarla o tapa media pantalla.
+const HAND_SCALE: f32 = 0.95;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+struct ModelVertex {
+    pos: [f32; 3],
+    uv: [f32; 2],
+    color: [f32; 3],
+}
+
+const VERTEX_SHADER: &str = r#"
+#version 120
+uniform mat4 u_vp;
+uniform mat4 u_model;
+attribute vec3 a_pos;
+attribute vec2 a_uv;
+attribute vec3 a_color;
+varying vec2 v_uv;
+varying vec3 v_color;
+void main() {
+    v_uv = a_uv;
+    v_color = a_color;
+    gl_Position = u_vp * u_model * vec4(a_pos, 1.0);
+}
+"#;
+
+const FRAGMENT_SHADER: &str = r#"
+#version 120
+uniform sampler2D u_tex;
+varying vec2 v_uv;
+varying vec3 v_color;
+void main() {
+    vec4 texel = texture2D(u_tex, v_uv);
+    gl_FragColor = vec4(texel.rgb * v_color, 1.0);
+}
+"#;
+
+/// Posa de un frame para el modelo. La construye `app.rs` a partir del estado
+/// del jugador y de la cámara; el render no simula nada.
+#[derive(Debug, Clone, Copy)]
+pub struct PlayerView {
+    /// Posición de los pies, en bloques.
+    pub feet: Vec3,
+    /// Guiñada de la cámara: hacia donde mira la cabeza.
+    pub yaw_deg: f32,
+    /// Guiñada del cuerpo. Cuando se camina de lado se desvía hacia la
+    /// dirección del movimiento (como en Minecraft) y la cabeza compensa.
+    pub body_yaw_deg: f32,
+    /// Cabeceo de la cámara: la cabeza acompaña (atenuado).
+    pub pitch_deg: f32,
+    /// Fase del ciclo de caminar, en radianes.
+    pub walk_phase: f32,
+    /// 0 quieto, 1 a velocidad de caminar, >1 esprintando.
+    pub walk_amount: f32,
+    /// 0 de pie, 1 totalmente agachado.
+    pub crouch: f32,
+    /// 0 quieto, 1 deslizándose: piernas al frente, torso atrás.
+    pub slide: f32,
+    /// En primera persona no se dibuja el cuerpo (solo la mano).
+    pub first_person: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Part {
+    Head,
+    Body,
+    RightArm,
+    LeftArm,
+    RightLeg,
+    LeftLeg,
+}
+
+const PARTS: [Part; 6] = [
+    Part::Head,
+    Part::Body,
+    Part::RightArm,
+    Part::LeftArm,
+    Part::RightLeg,
+    Part::LeftLeg,
+];
+
+impl Part {
+    fn index(self) -> usize {
+        match self {
+            Part::Head => 0,
+            Part::Body => 1,
+            Part::RightArm => 2,
+            Part::LeftArm => 3,
+            Part::RightLeg => 4,
+            Part::LeftLeg => 5,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PartRange {
+    first: i32,
+    count: i32,
+}
+
+/// Rectángulo del atlas de piel, en texeles desde la esquina superior izquierda
+/// (como se pinta en un editor de skins).
+#[derive(Clone, Copy)]
+struct SkinRect {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+}
+
+impl SkinRect {
+    const fn new(x: f32, y: f32, w: f32, h: f32) -> Self {
+        Self { x, y, w, h }
+    }
+
+    /// Esquina inferior izquierda y superior derecha en UV. Las filas del atlas
+    /// se pintan de arriba abajo, mientras que OpenGL pone `v = 0` abajo, de ahí
+    /// el giro vertical.
+    fn uv(self) -> ([f32; 2], [f32; 2]) {
+        let s = 1.0 / SKIN_SIZE as f32;
+        let u0 = self.x * s;
+        let u1 = (self.x + self.w) * s;
+        let v0 = (SKIN_SIZE as f32 - self.y - self.h) * s;
+        let v1 = (SKIN_SIZE as f32 - self.y) * s;
+        ([u0, v0], [u1, v1])
+    }
+}
+
+pub struct PlayerModel {
+    shader: Shader,
+    vbo: glow::Buffer,
+    u_vp: glow::UniformLocation,
+    u_model: glow::UniformLocation,
+    texture: Texture,
+    parts: [PartRange; 6],
+}
+
+impl PlayerModel {
+    pub fn new(gl: &glow::Context) -> Result<Self, String> {
+        let texture = Texture::new_nearest(
+            gl,
+            SKIN_SIZE as u32,
+            SKIN_SIZE as u32,
+            &texture::skin_texture(),
+        )?;
+
+        let mut vertices = Vec::with_capacity(6 * 6 * 6);
+        let mut parts = [PartRange { first: 0, count: 0 }; 6];
+        for part in PARTS {
+            let first = vertices.len() as i32;
+            let (min, max, rects) = part_spec(part);
+            push_box(&mut vertices, min, max, rects);
+            parts[part.index()] = PartRange {
+                first,
+                count: vertices.len() as i32 - first,
+            };
+        }
+
+        let shader = Shader::new(
+            gl,
+            VERTEX_SHADER,
+            FRAGMENT_SHADER,
+            &["a_pos", "a_uv", "a_color"],
+        )?;
+        let u_vp = shader.uniform(gl, "u_vp")?;
+        let u_model = shader.uniform(gl, "u_model")?;
+        let u_tex = shader.uniform(gl, "u_tex")?;
+
+        let vbo = unsafe { gl.create_buffer()? };
+        unsafe {
+            shader.bind(gl);
+            gl.uniform_1_i32(Some(&u_tex), 0);
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
+            gl.buffer_data_u8_slice(
+                glow::ARRAY_BUFFER,
+                bytemuck::cast_slice(&vertices),
+                glow::STATIC_DRAW,
+            );
+            gl.bind_buffer(glow::ARRAY_BUFFER, None);
+        }
+
+        Ok(Self {
+            shader,
+            vbo,
+            u_vp,
+            u_model,
+            texture,
+            parts,
+        })
+    }
+
+    /// Dibuja el cuerpo entero (tercera persona).
+    pub fn draw(&self, gl: &glow::Context, view_projection: &Mat4, view: &PlayerView) {
+        let root = self.root_matrix(view);
+        unsafe {
+            self.begin(gl, view_projection);
+            for part in PARTS {
+                let model = root * view.part_matrix(part);
+                self.draw_part(gl, part, &model);
+            }
+            self.end(gl);
+        }
+    }
+
+    /// Dibuja solo el brazo derecho anclado a la cámara (primera persona).
+    pub fn draw_hand(
+        &self,
+        gl: &glow::Context,
+        view_projection: &Mat4,
+        camera: &crate::view::Camera,
+        walk_phase: f32,
+        walk_amount: f32,
+    ) {
+        let sway = walk_phase.sin() * walk_amount;
+        let bounce = (walk_phase * 2.0).sin().abs() * walk_amount;
+        let offset = HAND_OFFSET + Vec3::new(sway * 0.012, -bounce * 0.018, 0.0);
+        let scale = MODEL_SCALE * HAND_SCALE;
+
+        // Se eleva el brazo (X) y **después** se lo abate hacia el centro (Y).
+        // En ese orden el giro de Y no alabea la caja: solo apunta la mano.
+        let local = Mat4::from_translation(offset)
+            * Mat4::from_rotation_y(HAND_YAW)
+            * Mat4::from_rotation_x(HAND_RAISE + sway * 0.03)
+            * Mat4::from_scale(Vec3::splat(scale))
+            * Mat4::from_translation(-HAND_SHOULDER);
+        let world = camera.view_matrix().inverse() * local;
+
+        unsafe {
+            self.begin(gl, view_projection);
+            self.draw_part(gl, Part::RightArm, &world);
+            self.end(gl);
+        }
+    }
+
+    fn root_matrix(&self, view: &PlayerView) -> Mat4 {
+        // Al deslizarse el cuerpo baja: las piernas van extendidas y el torso
+        // queda casi a ras de suelo.
+        let drop = Vec3::Y * (6.0 * MODEL_SCALE * view.slide.clamp(0.0, 1.0));
+        Mat4::from_translation(view.feet - drop)
+            * Mat4::from_rotation_y(view.body_yaw_deg.to_radians())
+            * Mat4::from_scale(Vec3::splat(MODEL_SCALE))
+    }
+
+    unsafe fn begin(&self, gl: &glow::Context, view_projection: &Mat4) {
+        unsafe {
+            self.shader.bind(gl);
+            gl.uniform_matrix_4_f32_slice(
+                Some(&self.u_vp),
+                false,
+                &view_projection.to_cols_array(),
+            );
+            gl.active_texture(glow::TEXTURE0);
+            gl.bind_texture(glow::TEXTURE_2D, Some(self.texture.id));
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.vbo));
+
+            let stride = size_of::<ModelVertex>() as i32;
+            gl.enable_vertex_attrib_array(0);
+            gl.vertex_attrib_pointer_f32(0, 3, glow::FLOAT, false, stride, 0);
+            gl.enable_vertex_attrib_array(1);
+            gl.vertex_attrib_pointer_f32(1, 2, glow::FLOAT, false, stride, 12);
+            gl.enable_vertex_attrib_array(2);
+            gl.vertex_attrib_pointer_f32(2, 3, glow::FLOAT, false, stride, 20);
+        }
+    }
+
+    unsafe fn draw_part(&self, gl: &glow::Context, part: Part, model: &Mat4) {
+        unsafe {
+            gl.uniform_matrix_4_f32_slice(
+                Some(&self.u_model),
+                false,
+                &model.to_cols_array(),
+            );
+            let range = self.parts[part.index()];
+            gl.draw_arrays(glow::TRIANGLES, range.first, range.count);
+        }
+    }
+
+    unsafe fn end(&self, gl: &glow::Context) {
+        unsafe {
+            gl.disable_vertex_attrib_array(0);
+            gl.disable_vertex_attrib_array(1);
+            gl.disable_vertex_attrib_array(2);
+            gl.bind_buffer(glow::ARRAY_BUFFER, None);
+            gl.bind_texture(glow::TEXTURE_2D, None);
+        }
+    }
+}
+
+impl PlayerView {
+    /// Matriz local de cada parte en píxeles de modelo (antes de escala/raíz).
+    fn part_matrix(&self, part: Part) -> Mat4 {
+        let slide = self.slide.clamp(0.0, 1.0);
+        let walk = 1.0 - slide;
+        // El ciclo de marcha se apaga al deslizarse, que tiene pose propia.
+        let swing = self.walk_phase.sin() * 0.85 * self.walk_amount * walk;
+        let crouch = self.crouch.clamp(0.0, 1.0) * walk;
+
+        // El torso se inclina hacia delante al agacharse y hacia atrás al
+        // deslizarse; cabeza y brazos son hijos suyos, así que acompañan.
+        let lean = -0.7 * crouch + 0.5 * slide;
+        let torso = rotate_about(Vec3::new(0.0, 12.0, 0.0), Mat4::from_rotation_x(lean));
+
+        // La cabeza mira a la cámara aunque el cuerpo se haya girado hacia el
+        // movimiento: la diferencia se compensa girando solo el cuello.
+        let head_yaw = sf_common::math::wrap_yaw(self.yaw_deg - self.body_yaw_deg).to_radians();
+
+        match part {
+            Part::Head => {
+                let pitch = self.pitch_deg.to_radians() * 0.6 + 0.7 * crouch;
+                torso
+                    * rotate_about(
+                        Vec3::new(0.0, 24.0, 0.0),
+                        Mat4::from_rotation_y(head_yaw) * Mat4::from_rotation_x(pitch),
+                    )
+            }
+            Part::Body => torso,
+            Part::RightArm => {
+                torso
+                    * rotate_about(
+                        Vec3::new(6.0, 22.0, 0.0),
+                        Mat4::from_rotation_x(-swing - 0.4 * crouch - 0.9 * slide),
+                    )
+            }
+            Part::LeftArm => {
+                torso
+                    * rotate_about(
+                        Vec3::new(-6.0, 22.0, 0.0),
+                        Mat4::from_rotation_x(swing - 0.4 * crouch - 0.9 * slide),
+                    )
+            }
+            Part::RightLeg => rotate_about(
+                Vec3::new(2.0, 12.0, 0.0),
+                Mat4::from_rotation_x(swing + 1.2 * slide),
+            ),
+            Part::LeftLeg => rotate_about(
+                Vec3::new(-2.0, 12.0, 0.0),
+                Mat4::from_rotation_x(-swing + 1.05 * slide),
+            ),
+        }
+    }
+}
+
+/// `T(pivote) * rotación * T(-pivote)`.
+fn rotate_about(pivot: Vec3, rotation: Mat4) -> Mat4 {
+    Mat4::from_translation(pivot) * rotation * Mat4::from_translation(-pivot)
+}
+
+/// Geometría y rectángulos de piel de cada parte, en píxeles de modelo. El
+/// orden de las caras es `+X, -X, +Y, -Y, +Z, -Z`.
+fn part_spec(part: Part) -> (Vec3, Vec3, [SkinRect; 6]) {
+    match part {
+        Part::Head => (
+            Vec3::new(-4.0, 24.0, -4.0),
+            Vec3::new(4.0, 32.0, 4.0),
+            [
+                SkinRect::new(0.0, 8.0, 8.0, 8.0),
+                SkinRect::new(16.0, 8.0, 8.0, 8.0),
+                SkinRect::new(8.0, 0.0, 8.0, 8.0),
+                SkinRect::new(16.0, 0.0, 8.0, 8.0),
+                SkinRect::new(24.0, 8.0, 8.0, 8.0),
+                SkinRect::new(8.0, 8.0, 8.0, 8.0),
+            ],
+        ),
+        Part::Body => (
+            Vec3::new(-4.0, 12.0, -2.0),
+            Vec3::new(4.0, 24.0, 2.0),
+            [
+                SkinRect::new(0.0, 20.0, 4.0, 12.0),
+                SkinRect::new(12.0, 20.0, 4.0, 12.0),
+                SkinRect::new(8.0, 16.0, 8.0, 4.0),
+                SkinRect::new(16.0, 16.0, 8.0, 4.0),
+                SkinRect::new(20.0, 20.0, 8.0, 12.0),
+                SkinRect::new(4.0, 20.0, 8.0, 12.0),
+            ],
+        ),
+        Part::RightArm => (
+            Vec3::new(4.0, 10.0, -2.0),
+            Vec3::new(8.0, 22.0, 2.0),
+            [
+                SkinRect::new(40.0, 20.0, 4.0, 12.0),
+                SkinRect::new(48.0, 20.0, 4.0, 12.0),
+                SkinRect::new(44.0, 16.0, 4.0, 4.0),
+                SkinRect::new(48.0, 16.0, 4.0, 4.0),
+                SkinRect::new(52.0, 20.0, 4.0, 12.0),
+                SkinRect::new(44.0, 20.0, 4.0, 12.0),
+            ],
+        ),
+        Part::LeftArm => (
+            Vec3::new(-8.0, 10.0, -2.0),
+            Vec3::new(-4.0, 22.0, 2.0),
+            [
+                SkinRect::new(32.0, 52.0, 4.0, 12.0),
+                SkinRect::new(40.0, 52.0, 4.0, 12.0),
+                SkinRect::new(36.0, 48.0, 4.0, 4.0),
+                SkinRect::new(40.0, 48.0, 4.0, 4.0),
+                SkinRect::new(44.0, 52.0, 4.0, 12.0),
+                SkinRect::new(36.0, 52.0, 4.0, 12.0),
+            ],
+        ),
+        Part::RightLeg => (
+            Vec3::new(0.0, 0.0, -2.0),
+            Vec3::new(4.0, 12.0, 2.0),
+            [
+                SkinRect::new(0.0, 20.0, 4.0, 12.0),
+                SkinRect::new(8.0, 20.0, 4.0, 12.0),
+                SkinRect::new(4.0, 16.0, 4.0, 4.0),
+                SkinRect::new(8.0, 16.0, 4.0, 4.0),
+                SkinRect::new(12.0, 20.0, 4.0, 12.0),
+                SkinRect::new(4.0, 20.0, 4.0, 12.0),
+            ],
+        ),
+        Part::LeftLeg => (
+            Vec3::new(-4.0, 0.0, -2.0),
+            Vec3::new(0.0, 12.0, 2.0),
+            [
+                SkinRect::new(16.0, 52.0, 4.0, 12.0),
+                SkinRect::new(24.0, 52.0, 4.0, 12.0),
+                SkinRect::new(20.0, 48.0, 4.0, 4.0),
+                SkinRect::new(24.0, 48.0, 4.0, 4.0),
+                SkinRect::new(28.0, 52.0, 4.0, 12.0),
+                SkinRect::new(20.0, 52.0, 4.0, 12.0),
+            ],
+        ),
+    }
+}
+
+/// Emite las seis caras de una caja. Los vértices siguen el mismo bobinado
+/// antihorario visto desde fuera que el mundo, y la primera esquina de cada
+/// cara es su inferior izquierda en la textura.
+fn push_box(out: &mut Vec<ModelVertex>, min: Vec3, max: Vec3, rects: [SkinRect; 6]) {
+    push_face(
+        out,
+        [
+            Vec3::new(max.x, min.y, max.z),
+            Vec3::new(max.x, min.y, min.z),
+            Vec3::new(max.x, max.y, min.z),
+            Vec3::new(max.x, max.y, max.z),
+        ],
+        rects[0],
+        SHADE_X,
+    );
+    push_face(
+        out,
+        [
+            Vec3::new(min.x, min.y, min.z),
+            Vec3::new(min.x, min.y, max.z),
+            Vec3::new(min.x, max.y, max.z),
+            Vec3::new(min.x, max.y, min.z),
+        ],
+        rects[1],
+        SHADE_X,
+    );
+    push_face(
+        out,
+        [
+            Vec3::new(min.x, max.y, max.z),
+            Vec3::new(max.x, max.y, max.z),
+            Vec3::new(max.x, max.y, min.z),
+            Vec3::new(min.x, max.y, min.z),
+        ],
+        rects[2],
+        SHADE_TOP,
+    );
+    push_face(
+        out,
+        [
+            Vec3::new(min.x, min.y, min.z),
+            Vec3::new(max.x, min.y, min.z),
+            Vec3::new(max.x, min.y, max.z),
+            Vec3::new(min.x, min.y, max.z),
+        ],
+        rects[3],
+        SHADE_BOTTOM,
+    );
+    push_face(
+        out,
+        [
+            Vec3::new(min.x, min.y, max.z),
+            Vec3::new(max.x, min.y, max.z),
+            Vec3::new(max.x, max.y, max.z),
+            Vec3::new(min.x, max.y, max.z),
+        ],
+        rects[4],
+        SHADE_Z,
+    );
+    push_face(
+        out,
+        [
+            Vec3::new(max.x, min.y, min.z),
+            Vec3::new(min.x, min.y, min.z),
+            Vec3::new(min.x, max.y, min.z),
+            Vec3::new(max.x, max.y, min.z),
+        ],
+        rects[5],
+        SHADE_Z,
+    );
+}
+
+fn push_face(out: &mut Vec<ModelVertex>, corners: [Vec3; 4], rect: SkinRect, shade: f32) {
+    let ([u0, v0], [u1, v1]) = rect.uv();
+    let uvs = [[u0, v0], [u1, v0], [u1, v1], [u0, v1]];
+    let color = [shade, shade, shade];
+    let vertex = |index: usize| ModelVertex {
+        pos: corners[index].to_array(),
+        uv: uvs[index],
+        color,
+    };
+    out.extend_from_slice(&[
+        vertex(0),
+        vertex(1),
+        vertex(2),
+        vertex(0),
+        vertex(2),
+        vertex(3),
+    ]);
+}

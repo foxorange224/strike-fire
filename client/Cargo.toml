@@ -1,0 +1,19 @@
+[package]
+name = "sf-client"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+sf-common = { path = "../common" }
+glam = { workspace = true }
+log = { workspace = true }
+env_logger = { workspace = true }
+winit = { workspace = true }
+glutin = { workspace = true }
+glutin-winit = { workspace = true }
+glow = { workspace = true }
+bytemuck = { workspace = true }
+
+# `glam`, `serde`, `postcard`, `crossbeam-channel` e `image` entran en los pasos 2-5.

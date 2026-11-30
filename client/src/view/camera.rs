@@ -1,0 +1,99 @@
+//! Cámara del jugador.
+//!
+//! Es puramente de vista: no simula nada. `app.rs` decide si está en los ojos
+//! del jugador (primera persona) o detrás de él (tercera persona, F5), y le
+//! añade el *bobbing*. La mano en primera persona se ancla a esta cámara
+//! (`view_matrix`).
+
+use glam::camera::rh::{proj::opengl, view};
+use glam::{Mat4, Vec3};
+use sf_common::math::{clamp_pitch, look_dir, wrap_yaw};
+
+/// Grados de giro por píxel de ratón.
+pub const MOUSE_SENSITIVITY: f32 = 0.095;
+
+pub struct Camera {
+    /// Posición de los ojos, en bloques.
+    pub position: Vec3,
+    /// Grados; 0 mira hacia -Z, positivo gira a la izquierda.
+    pub yaw: f32,
+    /// Grados; positivo mira hacia arriba.
+    pub pitch: f32,
+    pub fov_y_deg: f32,
+    pub near: f32,
+    pub far: f32,
+}
+
+impl Camera {
+    pub fn new(position: Vec3, yaw: f32, pitch: f32) -> Self {
+        Self {
+            position,
+            yaw: wrap_yaw(yaw),
+            pitch: clamp_pitch(pitch),
+            fov_y_deg: 75.0,
+            near: 0.05,
+            far: 400.0,
+        }
+    }
+
+    pub fn forward(&self) -> Vec3 {
+        look_dir(self.yaw, self.pitch)
+    }
+
+    /// Aplica un desplazamiento del ratón en píxeles.
+    pub fn look_delta(&mut self, dx: f32, dy: f32, sensitivity: f32) {
+        // Mover el ratón a la derecha (dx > 0) gira a la derecha, y `yaw`
+        // crece hacia la izquierda: de ahí el signo negativo.
+        self.yaw = wrap_yaw(self.yaw - dx * sensitivity);
+        self.pitch = clamp_pitch(self.pitch - dy * sensitivity);
+    }
+
+    /// Matriz de vista (mundo → cámara).
+    pub fn view_matrix(&self) -> Mat4 {
+        view::look_to_mat4(self.position, self.forward(), Vec3::Y)
+    }
+
+    /// Matriz `proyección * vista`, con clip space de OpenGL (z en [-1, 1]).
+    pub fn view_projection(&self, aspect: f32) -> Mat4 {
+        // glam 0.34 movió estos helpers a `camera::rh`; `opengl::perspective`
+        // produce exactamente el clip space de GL (z en [-1, 1]).
+        let view_matrix = self.view_matrix();
+        let projection = opengl::perspective(
+            self.fov_y_deg.to_radians(),
+            aspect.max(0.01),
+            self.near,
+            self.far,
+        );
+        projection * view_matrix
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use glam::Vec4;
+
+    /// Comprueba de paso la convención de `look_dir`, la proyección y el clip
+    /// space de OpenGL: un punto centrado delante de la cámara debe caer en el
+    /// centro de la pantalla y dentro del rango de profundidad.
+    #[test]
+    fn un_punto_frente_a_la_camara_cae_en_el_centro() {
+        let camera = Camera::new(Vec3::new(0.0, 1.62, 0.0), 0.0, 0.0);
+        let vp = camera.view_projection(16.0 / 9.0);
+        let clip = vp * Vec4::new(0.0, 1.62, -10.0, 1.0);
+        let ndc = clip.truncate() / clip.w;
+
+        assert!(ndc.x.abs() < 1e-3, "x: {}", ndc.x);
+        assert!(ndc.y.abs() < 1e-3, "y: {}", ndc.y);
+        assert!((-1.0..1.0).contains(&ndc.z), "z: {}", ndc.z);
+    }
+
+    #[test]
+    fn la_derecha_de_la_camara_cae_a_la_derecha_de_la_pantalla() {
+        let camera = Camera::new(Vec3::ZERO, 0.0, 0.0);
+        let vp = camera.view_projection(16.0 / 9.0);
+        let clip = vp * Vec4::new(2.0, 0.0, -10.0, 1.0);
+        let ndc = clip.truncate() / clip.w;
+        assert!(ndc.x > 0.0, "x: {}", ndc.x);
+    }
+}

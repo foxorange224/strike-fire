@@ -1,0 +1,488 @@
+//! Bucle de aplicación.
+//!
+//! Aquí se unen el reloj de tick fijo, la entrada, la física del jugador, la
+//! cámara y el renderer. El render va a la velocidad del monitor; la física
+//! solo avanza en pasos de `TICK_DT`, tantos como indique el acumulador.
+
+use std::time::{Duration, Instant};
+
+use glam::Vec3;
+use sf_common::consts::{
+    MAX_CATCHUP_STEPS, PLAYER_EYE_HEIGHT, PLAYER_SNEAK_EYE_HEIGHT, TICK_DT, TICK_HZ,
+};
+use sf_common::math::{look_dir, wrap_yaw};
+use sf_common::physics::{InputCommand, PlayerState};
+use sf_common::tick::{FixedStepper, StepInfo};
+use sf_common::tuning::WALK_SPEED;
+use sf_common::world::World;
+use winit::application::ApplicationHandler;
+use winit::event::{DeviceEvent, DeviceId, ElementState, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, DeviceEvents};
+use winit::keyboard::{KeyCode, PhysicalKey};
+use winit::window::WindowId;
+
+use crate::input::InputState;
+use crate::platform::GlWindow;
+use crate::render::player::PlayerView;
+use crate::render::Renderer;
+use crate::view::{camera::MOUSE_SENSITIVITY, Camera};
+
+const WINDOW_TITLE: &str = "Strike Fire — Fase 1";
+const WINDOW_WIDTH: u32 = 1280;
+const WINDOW_HEIGHT: u32 = 720;
+
+/// Ventana para detectar el doble toque de `W` (esprintar).
+const DOUBLE_TAP_WINDOW: Duration = Duration::from_millis(320);
+
+/// Distancia a la que se coloca la cámara en tercera persona (F5).
+const THIRD_PERSON_DISTANCE: f32 = 3.4;
+
+/// Campo de visión base (el mismo que `Camera::new`) y el extra que se abre
+/// mientras se desliza, para que el desplazamiento se note en primera persona.
+const BASE_FOV_Y: f32 = 75.0;
+const SLIDE_FOV_KICK: f32 = 5.0;
+
+/// Velocidad mínima para que el cuerpo se oriente hacia el movimiento.
+const BODY_TURN_MIN_SPEED: f32 = 0.25;
+/// Fracción del ángulo hacia el movimiento que gira el cuerpo; el resto lo
+/// compensa la cabeza, así que se sigue mirando donde apunta la cámara.
+const BODY_TURN_FACTOR: f32 = 0.55;
+/// Guiñada del cuerpo: la de la cámara, desviada hacia la dirección real del
+/// movimiento (hacia el lado al que se anda de lado, como en Minecraft).
+fn body_target_yaw(camera_yaw: f32, horizontal_velocity: Vec3, speed: f32) -> f32 {
+    if speed < BODY_TURN_MIN_SPEED {
+        return camera_yaw;
+    }
+    let forward = look_dir(camera_yaw, 0.0);
+    let right = forward.cross(Vec3::Y);
+    let ahead = horizontal_velocity.dot(forward) / speed;
+    let side = horizontal_velocity.dot(right) / speed;
+    // Con `ahead` acotado, caminar hacia atrás no gira el cuerpo de espaldas.
+    let offset = (-side).atan2(ahead.max(0.25)) * BODY_TURN_FACTOR;
+    wrap_yaw(camera_yaw + offset.to_degrees())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ViewMode {
+    FirstPerson,
+    ThirdPerson,
+}
+
+impl ViewMode {
+    fn toggled(self) -> Self {
+        match self {
+            ViewMode::FirstPerson => ViewMode::ThirdPerson,
+            ViewMode::ThirdPerson => ViewMode::FirstPerson,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            ViewMode::FirstPerson => "primera persona",
+            ViewMode::ThirdPerson => "tercera persona",
+        }
+    }
+}
+
+/// Estadísticas que consume el HUD.
+#[derive(Debug, Default)]
+pub struct FrameStats {
+    pub fps: u32,
+    pub frame_ms: f32,
+    pub ticks: u64,
+    window_time: f32,
+    window_frames: u32,
+}
+
+impl FrameStats {
+    fn update(&mut self, frame_dt_secs: f32, ticks: u64) {
+        self.frame_ms = frame_dt_secs * 1000.0;
+        self.ticks = ticks;
+        self.window_time += frame_dt_secs;
+        self.window_frames += 1;
+        if self.window_time >= 0.25 {
+            self.fps = (self.window_frames as f32 / self.window_time).round() as u32;
+            self.window_time = 0.0;
+            self.window_frames = 0;
+        }
+    }
+}
+
+pub struct App {
+    gl_window: Option<GlWindow>,
+    renderer: Option<Renderer>,
+    input: InputState,
+    stepper: FixedStepper,
+    stats: FrameStats,
+    last_frame: Option<Instant>,
+    size: (u32, u32),
+    pending_resize: Option<(u32, u32)>,
+    grabbed: bool,
+    world: World,
+    player: PlayerState,
+    camera: Camera,
+    view_mode: ViewMode,
+    /// Fase del ciclo de caminar/brazos, en radianes.
+    walk_phase: f32,
+    /// Amplitud del ciclo (0 quieto, 1 caminando, >1 esprintando).
+    walk_amount: f32,
+    /// Guiñada del cuerpo, suavizada: se desvía hacia el movimiento de lado.
+    body_yaw: f32,
+    /// 0 quieto, 1 deslizándose (para la pose del modelo).
+    slide_amount: f32,
+    /// Esprint activado por doble toque de `W`; se suelta al soltar `W`.
+    sprint_latched: bool,
+    dbg_sneak: bool,
+    dbg_slide: bool,
+    last_w_press: Option<Instant>,
+}
+
+impl App {
+    pub fn new() -> Self {
+        let world = World::test_map();
+        let player = PlayerState::new(world.spawn());
+        let camera = Camera::new(player.eye_position(), 0.0, -4.0);
+
+        Self {
+            gl_window: None,
+            renderer: None,
+            input: InputState::new(),
+            stepper: FixedStepper::new(TICK_HZ, MAX_CATCHUP_STEPS),
+            stats: FrameStats::default(),
+            last_frame: None,
+            size: (WINDOW_WIDTH, WINDOW_HEIGHT),
+            pending_resize: None,
+            grabbed: false,
+            world,
+            player,
+            camera,
+            view_mode: ViewMode::FirstPerson,
+            walk_phase: 0.0,
+            walk_amount: 0.0,
+            body_yaw: 0.0,
+            slide_amount: 0.0,
+            sprint_latched: false,
+            dbg_sneak: false,
+            dbg_slide: false,
+            last_w_press: None,
+        }
+    }
+
+    fn grab_cursor(&mut self) {
+        if let Some(gl_window) = &self.gl_window {
+            self.grabbed = gl_window.grab_cursor();
+        }
+    }
+
+    fn release_cursor(&mut self) {
+        if let Some(gl_window) = &self.gl_window {
+            gl_window.release_cursor();
+        }
+        self.grabbed = false;
+    }
+
+    fn on_keyboard(&mut self, event_loop: &ActiveEventLoop, event: &winit::event::KeyEvent) {
+        self.input.on_key(event);
+
+        let PhysicalKey::Code(code) = event.physical_key else {
+            return;
+        };
+        log::info!("DEBUG tecla {code:?} {:?}", event.state);
+
+        if event.state == ElementState::Released {
+            if code == KeyCode::KeyW {
+                self.sprint_latched = false;
+            }
+            return;
+        }
+        if event.repeat {
+            return;
+        }
+
+        match code {
+            KeyCode::Escape => {
+                if self.grabbed {
+                    self.release_cursor();
+                } else {
+                    event_loop.exit();
+                }
+            }
+            KeyCode::F11 => {
+                if let Some(gl_window) = &self.gl_window {
+                    match gl_window.toggle_fullscreen() {
+                        Ok(true) => log::info!("pantalla completa"),
+                        Ok(false) => log::info!("modo ventana"),
+                        Err(err) => log::warn!("no se pudo cambiar el modo de pantalla: {err}"),
+                    }
+                }
+            }
+            KeyCode::F5 => {
+                self.view_mode = self.view_mode.toggled();
+                log::info!("vista: {}", self.view_mode.label());
+            }
+            KeyCode::KeyW => {
+                let now = Instant::now();
+                if let Some(last) = self.last_w_press {
+                    if now.duration_since(last) <= DOUBLE_TAP_WINDOW {
+                        self.sprint_latched = true;
+                    }
+                }
+                self.last_w_press = Some(now);
+            }
+            // Agacharse cancela el esprint de doble toque.
+            KeyCode::ShiftLeft | KeyCode::ShiftRight => self.sprint_latched = false,
+            _ => {}
+        }
+    }
+
+    /// Avanza el reloj y devuelve el `dt` del frame y los pasos que toca simular.
+    fn pump_time(&mut self) -> (f64, StepInfo) {
+        let now = Instant::now();
+        let frame_dt = self
+            .last_frame
+            .map(|last| (now - last).as_secs_f64())
+            .unwrap_or(0.0)
+            .min(1.0);
+        self.last_frame = Some(now);
+
+        let info = self.stepper.advance(frame_dt);
+        (frame_dt, info)
+    }
+
+    /// Traduce el teclado a la intención de movimiento del tick.
+    fn build_input(&self) -> InputCommand {
+        let axis = |positive: KeyCode, negative: KeyCode| {
+            (self.input.is_down(positive) as i32 - self.input.is_down(negative) as i32) as f32
+        };
+        InputCommand {
+            forward: axis(KeyCode::KeyW, KeyCode::KeyS),
+            strafe: axis(KeyCode::KeyD, KeyCode::KeyA),
+            jump: self.input.is_down(KeyCode::Space),
+            sneak: self.input.is_down(KeyCode::ShiftLeft)
+                || self.input.is_down(KeyCode::ShiftRight),
+            sprint: self.input.is_down(KeyCode::ControlLeft)
+                || self.input.is_down(KeyCode::ControlRight)
+                || self.input.is_down(KeyCode::KeyC)
+                || (self.sprint_latched && self.input.is_down(KeyCode::KeyW)),
+            yaw: self.camera.yaw,
+        }
+    }
+
+    fn render_frame(&mut self) {
+        let (frame_dt, info) = self.pump_time();
+        self.stats.update(frame_dt as f32, info.tick);
+
+        // Física autoritativa en pasos fijos. El render usa el último estado
+        // simulado; la interpolación con `alpha` llegará con la red (Paso 5).
+        let input = self.build_input();
+        if input.sneak != self.dbg_sneak {
+            self.dbg_sneak = input.sneak;
+            log::info!(
+                "DEBUG sneak={} speed={:.2} on_ground={} sliding={} slide_timer={:.2}",
+                input.sneak,
+                self.player.horizontal_speed(),
+                self.player.on_ground,
+                self.player.sliding,
+                self.player.slide_timer
+            );
+        }
+        if self.player.sliding != self.dbg_slide {
+            self.dbg_slide = self.player.sliding;
+            log::info!(
+                "DEBUG sliding={} speed={:.2} timer={:.2}",
+                self.player.sliding,
+                self.player.horizontal_speed(),
+                self.player.slide_timer
+            );
+        }
+        for _ in 0..info.steps {
+            self.player.step(&self.world, &input, TICK_DT);
+        }
+
+        // Animación: la fase avanza con la distancia recorrida, la amplitud se
+        // suaviza para que el ciclo no salte al frenar o despegar.
+        let frame_dt = frame_dt as f32;
+        let speed = self.player.horizontal_speed();
+        let target_amount = if self.player.on_ground {
+            (speed / WALK_SPEED).clamp(0.0, 1.35)
+        } else {
+            0.0
+        };
+        self.walk_amount += (target_amount - self.walk_amount) * (frame_dt * 10.0).clamp(0.0, 1.0);
+        if speed > 0.05 {
+            self.walk_phase = (self.walk_phase + speed * frame_dt * 3.4) % std::f32::consts::TAU;
+        }
+        let crouch = ((PLAYER_EYE_HEIGHT - self.player.eye_height)
+            / (PLAYER_EYE_HEIGHT - PLAYER_SNEAK_EYE_HEIGHT))
+            .clamp(0.0, 1.0);
+
+        // El cuerpo se desvía hacia la dirección real del movimiento: andando
+        // de lado gira hacia ese lado y la cabeza (que sigue a la cámara)
+        // compensa. Quieto vuelve a mirar hacia donde mira la cámara.
+        let horizontal = Vec3::new(self.player.velocity.x, 0.0, self.player.velocity.z);
+        let speed_now = horizontal.length();
+        let body_target = body_target_yaw(self.camera.yaw, horizontal, speed_now);
+        let turn = wrap_yaw(body_target - self.body_yaw);
+        self.body_yaw = wrap_yaw(self.body_yaw + turn * (frame_dt * 12.0).clamp(0.0, 1.0));
+
+        // Pose del deslizamiento suavizada: no salta al empezar ni al acabar.
+        let slide_target = if self.player.sliding { 1.0 } else { 0.0 };
+        self.slide_amount +=
+            (slide_target - self.slide_amount) * (frame_dt * 14.0).clamp(0.0, 1.0);
+
+        // Cámara: en los ojos (con bobbing) o detrás del modelo (F5).
+        let eye = self.player.eye_position();
+        let forward = self.camera.forward();
+        match self.view_mode {
+            ViewMode::FirstPerson => {
+                let right = Vec3::new(-forward.z, 0.0, forward.x).normalize_or_zero();
+                let bob = right * (self.walk_phase.sin() * 0.02 * self.walk_amount)
+                    + Vec3::Y * (-(self.walk_phase * 2.0).sin().abs() * 0.03 * self.walk_amount);
+                self.camera.position = eye + bob - Vec3::Y * (0.1 * self.slide_amount);
+            }
+            ViewMode::ThirdPerson => {
+                let mut position = eye - forward * THIRD_PERSON_DISTANCE + Vec3::Y * 0.35;
+                position.y = position.y.max(0.3);
+                self.camera.position = position;
+            }
+        }
+
+        self.camera.fov_y_deg = BASE_FOV_Y + SLIDE_FOV_KICK * self.slide_amount;
+
+        let view = PlayerView {
+            feet: self.player.position,
+            yaw_deg: self.camera.yaw,
+            body_yaw_deg: self.body_yaw,
+            pitch_deg: self.camera.pitch,
+            walk_phase: self.walk_phase,
+            walk_amount: self.walk_amount,
+            crouch,
+            slide: self.slide_amount,
+            first_person: self.view_mode == ViewMode::FirstPerson,
+        };
+
+        let (width, height) = self.size;
+        let Some(gl_window) = self.gl_window.as_ref() else {
+            return;
+        };
+        let Some(renderer) = self.renderer.as_mut() else {
+            return;
+        };
+
+        if let Some((w, h)) = self.pending_resize.take() {
+            gl_window.resize(w, h);
+        }
+        if width == 0 || height == 0 {
+            return;
+        }
+
+        renderer.frame(
+            &gl_window.gl,
+            width,
+            height,
+            &self.camera,
+            &view,
+            &self.stats,
+        );
+
+        if let Err(err) = gl_window.swap_buffers() {
+            log::error!("swap_buffers: {err}");
+        }
+
+        self.input.take_mouse_delta();
+    }
+}
+
+impl ApplicationHandler for App {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.gl_window.is_some() {
+            return;
+        }
+
+        let gl_window = match GlWindow::new(event_loop, WINDOW_TITLE, WINDOW_WIDTH, WINDOW_HEIGHT) {
+            Ok(gl_window) => gl_window,
+            Err(err) => {
+                log::error!("{err}");
+                event_loop.exit();
+                return;
+            }
+        };
+
+        log::info!("OpenGL: {}", gl_window.gl_version());
+
+        let renderer = match Renderer::new(&gl_window.gl, &self.world) {
+            Ok(renderer) => renderer,
+            Err(err) => {
+                log::error!("no se pudo inicializar el renderer: {err}");
+                event_loop.exit();
+                return;
+            }
+        };
+
+        let size = gl_window.window.inner_size();
+        self.size = (size.width, size.height);
+        self.grabbed = gl_window.grab_cursor();
+
+        event_loop.listen_device_events(DeviceEvents::Always);
+
+        self.gl_window = Some(gl_window);
+        self.renderer = Some(renderer);
+        self.last_frame = Some(Instant::now());
+
+        log::info!(
+            "mundo: {} bloques — tick fijo a {TICK_HZ} Hz — WASD mover, Espacio saltar, Shift agacharse/deslizar, Ctrl/C/doble W esprintar, F5 vista, F11 pantalla completa",
+            self.world.blocks.len()
+        );
+    }
+
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        match event {
+            WindowEvent::CloseRequested => {
+                log::info!("cerrando");
+                event_loop.exit();
+            }
+            WindowEvent::Resized(size) => {
+                self.size = (size.width, size.height);
+                self.pending_resize = Some((size.width, size.height));
+            }
+            WindowEvent::ScaleFactorChanged { .. } => {
+                if let Some(gl_window) = &self.gl_window {
+                    let size = gl_window.window.inner_size();
+                    self.size = (size.width, size.height);
+                    self.pending_resize = Some((size.width, size.height));
+                }
+            }
+            WindowEvent::Focused(false) => self.release_cursor(),
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                ..
+            } if !self.grabbed => self.grab_cursor(),
+            WindowEvent::KeyboardInput { event, .. } => self.on_keyboard(event_loop, &event),
+            WindowEvent::RedrawRequested => self.render_frame(),
+            _ => {}
+        }
+    }
+
+    fn device_event(
+        &mut self,
+        _event_loop: &ActiveEventLoop,
+        _device_id: DeviceId,
+        event: DeviceEvent,
+    ) {
+        if let DeviceEvent::MouseMotion { delta } = event {
+            if self.grabbed {
+                self.camera.look_delta(
+                    delta.0 as f32,
+                    delta.1 as f32,
+                    MOUSE_SENSITIVITY,
+                );
+            }
+        }
+    }
+
+    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
+        if let Some(gl_window) = &self.gl_window {
+            gl_window.window.request_redraw();
+        }
+    }
+}

@@ -1,0 +1,10 @@
+[package]
+name = "sf-common"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+# `serde`, `postcard` y `log` entran en el Paso 5 (protocolo y servidor).
+[dependencies]
+glam = { workspace = true }
