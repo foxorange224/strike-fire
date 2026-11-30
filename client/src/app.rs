@@ -424,8 +424,10 @@ impl App {
         // Vista "cara": la cámara se clava mirando al jugador (guiñada y
         // cabeceo opuestos), no orbita libremente.
         let saved_yaw = self.camera.yaw;
+        let saved_pitch = self.camera.pitch;
         if self.view_mode.is_reverse() {
             self.camera.yaw = wrap_yaw(saved_yaw + 180.0);
+            self.camera.pitch = -8.0;
         }
 
         renderer.frame(
@@ -439,6 +441,7 @@ impl App {
 
         if self.view_mode.is_reverse() {
             self.camera.yaw = saved_yaw;
+            self.camera.pitch = saved_pitch;
         }
 
         if let Err(err) = gl_window.swap_buffers() {
