@@ -8,6 +8,9 @@ license.workspace = true
 [dependencies]
 sf-common = { path = "../common" }
 glam = { workspace = true }
+serde = { workspace = true }
+postcard = { workspace = true }
+crossbeam-channel = { workspace = true }
 log = { workspace = true }
 env_logger = { workspace = true }
 winit = { workspace = true }
@@ -15,5 +18,3 @@ glutin = { workspace = true }
 glutin-winit = { workspace = true }
 glow = { workspace = true }
 bytemuck = { workspace = true }
-
-# `glam`, `serde`, `postcard`, `crossbeam-channel` e `image` entran en los pasos 2-5.

@@ -26,6 +26,7 @@ use crate::platform::GlWindow;
 use crate::render::player::PlayerView;
 use crate::render::Renderer;
 use crate::view::{camera::MOUSE_SENSITIVITY, Camera};
+use glow::HasContext;
 
 const WINDOW_TITLE: &str = "Strike Fire — Fase 1";
 const WINDOW_WIDTH: u32 = 1280;
@@ -98,6 +99,25 @@ impl ViewMode {
     }
 }
 
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppState {
+    Menu,
+    Loading,
+    Playing,
+    Paused,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuAction { None, Play, OpenPlay, OpenSettings, Back, CreateServer, FindServer, Quit }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuScreen {
+    Main,
+    Play,
+    Settings,
+}
+
 /// Estadísticas que consume el HUD.
 #[derive(Debug, Default)]
 pub struct FrameStats {
@@ -136,6 +156,11 @@ pub struct App {
     player: PlayerState,
     camera: Camera,
     view_mode: ViewMode,
+    app_state: AppState,
+    menu_screen: MenuScreen,
+    mouse_pos: (f32, f32),
+    menu_clicked: bool,
+    loading_timer: f32,
     /// Fase del ciclo de caminar/brazos, en radianes.
     walk_phase: f32,
     /// Amplitud del ciclo (0 quieto, 1 caminando, >1 esprintando).
@@ -176,6 +201,11 @@ impl App {
             player,
             camera,
             view_mode: ViewMode::FirstPerson,
+            app_state: AppState::Menu,
+            menu_screen: MenuScreen::Main,
+            mouse_pos: (0.0, 0.0),
+            menu_clicked: false,
+            loading_timer: 0.0,
             walk_phase: 0.0,
             walk_amount: 0.0,
             body_yaw: 0.0,
@@ -292,12 +322,79 @@ impl App {
                 || self.input.is_down(KeyCode::KeyC)
                 || (self.sprint_latched && self.input.is_down(KeyCode::KeyW)),
             yaw: self.camera.yaw,
+            pitch: self.camera.pitch,
+        }
+    }
+
+
+
+    fn render_loading(&mut self) {
+        let (width, height) = self.size;
+        let Some(gl_window) = self.gl_window.as_ref() else { return; };
+        let Some(renderer) = self.renderer.as_mut() else { return; };
+        unsafe {
+            gl_window.gl.clear_color(0.05, 0.06, 0.08, 1.0);
+            gl_window.gl.clear(glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT);
+        }
+        let progress = (self.loading_timer / 0.6).clamp(0.0, 1.0);
+        renderer.draw_loading(&gl_window.gl, width, height, progress);
+    }
+
+    fn render_menu(&mut self) {
+        let (width, height) = self.size;
+        let Some(gl_window) = self.gl_window.as_ref() else { return; };
+        let Some(renderer) = self.renderer.as_mut() else { return; };
+
+        unsafe {
+            gl_window.gl.clear_color(0.05, 0.06, 0.08, 1.0);
+            gl_window.gl.clear(glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT);
+        }
+
+        // Reusar el HUD del renderer para texto/botones.
+        // Accedemos via renderer.hud? Renderer has hud field (pub?).
+        // Renderer.hud is private. Instead draw through renderer? Need public accessor.
+        // We'll add a public method on Renderer: draw_menu(gl, w, h, mouse, screen, clicked) -> chosen action.
+        let action = renderer.draw_menu(&gl_window.gl, width, height, self.mouse_pos, self.menu_screen, self.menu_clicked);
+        self.menu_clicked = false;
+
+        match action {
+            MenuAction::None => {}
+            MenuAction::Play => { self.app_state = AppState::Loading; self.loading_timer = 0.0; }
+            MenuAction::OpenPlay => { self.menu_screen = MenuScreen::Play; }
+            MenuAction::OpenSettings => { self.menu_screen = MenuScreen::Settings; }
+            MenuAction::Back => { self.menu_screen = MenuScreen::Main; }
+            MenuAction::CreateServer => { self.app_state = AppState::Loading; self.loading_timer = 0.0; }
+            MenuAction::FindServer => { self.menu_screen = MenuScreen::Play; }
+            MenuAction::Quit => { if let Some(gw)=&self.gl_window {} ; std::process::exit(0); }
         }
     }
 
     fn render_frame(&mut self) {
         let (frame_dt, info) = self.pump_time();
         self.stats.update(frame_dt as f32, info.tick);
+
+        if self.app_state == AppState::Loading {
+            self.loading_timer += frame_dt as f32;
+            self.render_loading();
+            if self.loading_timer > 0.6 {
+                self.app_state = AppState::Playing;
+                self.grab_cursor();
+            }
+            if let Some(gl_window) = &self.gl_window {
+                let _ = gl_window.swap_buffers();
+            }
+            self.input.take_mouse_delta();
+            return;
+        }
+
+        if self.app_state == AppState::Menu {
+            self.render_menu();
+            if let Some(gl_window) = &self.gl_window {
+                let _ = gl_window.swap_buffers();
+            }
+            self.input.take_mouse_delta();
+            return;
+        }
 
         // Física autoritativa en pasos fijos. El render usa el último estado
         // simulado; la interpolación con `alpha` llegará con la red (Paso 5).
@@ -322,8 +419,10 @@ impl App {
                 self.player.slide_timer
             );
         }
-        for _ in 0..info.steps {
-            self.player.step(&self.world, &input, TICK_DT);
+        if self.app_state == AppState::Playing {
+            for _ in 0..info.steps {
+                self.player.step(&self.world, &input, TICK_DT);
+            }
         }
 
         // Animación: la fase avanza con la distancia recorrida, la amplitud se
@@ -532,6 +631,18 @@ impl ApplicationHandler for App {
                 ..
             } if !self.grabbed => self.grab_cursor(),
             WindowEvent::KeyboardInput { event, .. } => self.on_keyboard(event_loop, &event),
+            WindowEvent::CursorMoved { position, .. } => {
+                self.mouse_pos = (position.x as f32, position.y as f32);
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: winit::event::MouseButton::Left,
+                ..
+            } => {
+                if self.app_state != AppState::Playing || !self.grabbed {
+                    self.menu_clicked = true;
+                }
+            }
             WindowEvent::RedrawRequested => self.render_frame(),
             _ => {}
         }

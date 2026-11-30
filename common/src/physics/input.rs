@@ -5,11 +5,12 @@
 //! ejes, botones y la orientación, nada de estado.
 
 use glam::Vec3;
+use serde::{Deserialize, Serialize};
 
 use crate::math::look_dir;
 use crate::tuning::{SNEAK_SPEED, SPRINT_SPEED, WALK_SPEED};
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct InputCommand {
     /// Adelante (+) / atrás (-), en `[-1, 1]`.
     pub forward: f32,
@@ -20,6 +21,8 @@ pub struct InputCommand {
     pub sprint: bool,
     /// Guiñada en grados; define hacia dónde es "adelante".
     pub yaw: f32,
+    /// Cabeceo en grados (solo renderizado de otros jugadores).
+    pub pitch: f32,
 }
 
 impl Default for InputCommand {
@@ -31,6 +34,7 @@ impl Default for InputCommand {
             sneak: false,
             sprint: false,
             yaw: 0.0,
+            pitch: 0.0,
         }
     }
 }

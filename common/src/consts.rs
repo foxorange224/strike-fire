@@ -43,3 +43,6 @@ pub const COLLISION_EPSILON: f32 = 1e-3;
 /// Altura máxima de escalón que se sube automáticamente (Minecraft: 0.6, para
 /// losas y escaleras). El MVP no lo usa todavía.
 pub const STEP_HEIGHT: f32 = 0.6;
+
+/// Versión del protocolo de red.
+pub const PROTOCOL_VERSION: u8 = 1;

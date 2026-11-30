@@ -8,6 +8,7 @@ mod input;
 mod platform;
 mod render;
 mod view;
+mod net;
 
 use std::env;
 

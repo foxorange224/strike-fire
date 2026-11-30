@@ -1,5 +1,4 @@
 use crate::physics::input::InputCommand;
-use crate::physics::PlayerState as CommonPlayerState;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -16,22 +15,6 @@ pub struct PlayerState {
     pub health: f32,
 }
 
-impl From<CommonPlayerState> for PlayerState {
-    fn from(s: CommonPlayerState) -> Self {
-        Self {
-            id: 0,
-            pos: s.pos,
-            vel: s.vel,
-            yaw: s.yaw,
-            pitch: s.pitch,
-            sneaking: s.sneaking,
-            sprinting: s.sprinting,
-            on_ground: s.on_ground,
-            eye_height: s.eye_height,
-            health: s.health,
-        }
-    }
-}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum ClientMsg {

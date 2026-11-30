@@ -11,3 +11,4 @@ pub mod physics;
 pub mod tick;
 pub mod tuning;
 pub mod world;
+pub mod protocol;

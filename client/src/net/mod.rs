@@ -1,12 +1,12 @@
 use crossbeam_channel::{bounded, Receiver, Sender};
-use sf_common::{ClientMsg, ServerMsg};
+use sf_common::protocol::{ClientMsg, ServerMsg};
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::{Arc, Mutex};
 
 pub struct NetClient {
     pub socket: UdpSocket,
     pub server: SocketAddr,
-    pub latest: Arc<Mutex<Option<sf_common::Snapshot>>>,
+    pub latest: Arc<Mutex<Option<sf_common::protocol::Snapshot>>>,
     pub rx: Receiver<ServerMsg>,
     pub id: Arc<Mutex<Option<u32>>>,
 }
@@ -49,21 +49,21 @@ impl NetClient {
             }
         });
         // send hello
-        let hello = ClientMsg::Hello { name: "player".into(), version: sf_common::PROTOCOL_VERSION };
-        if let Ok(b) = postcard::to_vec(&hello) {
+        let hello = ClientMsg::Hello { name: "player".into(), version: 1u8 };
+        if let Ok(b) = postcard::to_allocvec(&hello) {
             let _ = socket.send_to(&b, server);
         }
         Ok(Self { socket, server, latest, rx, id })
     }
 
-    pub fn send_input(&self, cmd: &sf_common::InputCommand) {
+    pub fn send_input(&self, cmd: &sf_common::physics::input::InputCommand) {
         let msg = ClientMsg::Input(cmd.clone());
-        if let Ok(b) = postcard::to_vec(&msg) {
+        if let Ok(b) = postcard::to_allocvec(&msg) {
             let _ = self.socket.send_to(&b, self.server);
         }
     }
 
-    pub fn latest_snapshot(&self) -> Option<sf_common::Snapshot> {
+    pub fn latest_snapshot(&self) -> Option<sf_common::protocol::Snapshot> {
         self.latest.lock().unwrap().clone()
     }
 

@@ -1,6 +1,11 @@
 use crate::net::{bind, send_msg, NetEvent};
 use crate::session::SessionTable;
-use sf_common::{ClientMsg, ServerMsg, Snapshot, World, Tuning, FixedStepper, TICK_HZ};
+use sf_common::protocol::{ClientMsg, ServerMsg, Snapshot, PlayerState as NetPlayerState};
+use sf_common::world::World;
+use sf_common::physics::PlayerState;
+use sf_common::physics::input::InputCommand;
+use sf_common::tick::{FixedStepper, StepInfo};
+use sf_common::consts::TICK_HZ;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
@@ -13,13 +18,19 @@ pub fn run(bind_addr: SocketAddr) {
         }
     };
     let world = World::test_map();
-    let tuning = Tuning::default();
+    let _ = &world;
     let mut sessions = SessionTable::new();
-    let mut stepper = FixedStepper::new(TICK_HZ);
+    let mut stepper = FixedStepper::new(TICK_HZ, 5);
     let mut last = Instant::now();
     let mut tick: u64 = 0;
+    log::info!("servidor UDP escuchando en {bind_addr}");
     loop {
-        // drain net events
+        let now = Instant::now();
+        let frame_dt = (now - last).as_secs_f64().min(1.0);
+        last = now;
+        let info: StepInfo = stepper.advance(frame_dt);
+
+        // drenar eventos de red
         while let Ok(ev) = handle.rx.try_recv() {
             match ev {
                 NetEvent::Packet { from, msg } => match msg {
@@ -29,14 +40,12 @@ pub fn run(bind_addr: SocketAddr) {
                             s.name = name;
                             let _ = id;
                         }
+                        let welcome = ServerMsg::Welcome { id, tick };
+                        send_msg(&handle.socket, from, &welcome);
                     }
-                    ClientMsg::Input(inp) => {
-                        sessions.get_or_create(from);
+                    ClientMsg::Input(cmd) => {
                         if let Some(s) = sessions.sessions.get_mut(&from) {
-                            if inp.seq > s.last_input_seq {
-                                s.last_input_seq = inp.seq;
-                                s.input = inp;
-                            }
+                            s.input = cmd;
                         }
                     }
                     ClientMsg::Ping { t } => {
@@ -46,50 +55,35 @@ pub fn run(bind_addr: SocketAddr) {
             }
         }
 
-        let now = Instant::now();
-        let frame_dt = (now - last).as_secs_f32().min(0.25);
-        last = now;
-        let n = stepper.advance(frame_dt);
-        for _ in 0..n {
+        for _ in 0..info.steps {
             tick += 1;
-            // step each player
-            let addrs: Vec<SocketAddr> = sessions.sessions.keys().copied().collect();
-            for addr in addrs {
-                let (state, input) = {
-                    let s = sessions.sessions.get(&addr).unwrap();
-                    (s.state, s.input)
-                };
-                let mut st = state;
-                let mut cmd = input;
-                cmd.tick = tick;
-                st.step(&cmd, &world, stepper.step_dt, &tuning);
-                if let Some(s) = sessions.sessions.get_mut(&addr) {
-                    s.state = st;
-                }
+            // simular cada sesión
+            for s in sessions.sessions.values_mut() {
+                s.state.step(&world, &s.input, 1.0 / TICK_HZ as f32);
             }
-            // broadcast snapshot
-            let players: Vec<sf_common::protocol::PlayerState> = sessions
-                .sessions
-                .values()
-                .map(|s| {
-                    let mut p: sf_common::protocol::PlayerState = s.state.into();
-                    p.id = s.id;
-                    p
-                })
-                .collect();
+            // enviar snapshot
+            let players: Vec<NetPlayerState> = sessions.sessions.values().map(|s| NetPlayerState {
+                id: s.id,
+                pos: s.state.position,
+                vel: s.state.velocity,
+                yaw: s.input.yaw,
+                pitch: s.input.pitch,
+                sneaking: s.state.sneaking,
+                sprinting: s.input.sprint,
+                on_ground: s.state.on_ground,
+                eye_height: s.state.eye_height,
+                health: 100.0,
+            }).collect();
             let snap = ServerMsg::Snapshot(Snapshot {
                 tick,
-                server_time: tick as f64 / TICK_HZ as f64,
+                server_time: 0.0,
                 players,
             });
-            let addrs2: Vec<SocketAddr> = sessions.sessions.keys().copied().collect();
-            for addr in addrs2 {
+            for addr in sessions.sessions.keys().copied().collect::<Vec<_>>() {
                 send_msg(&handle.socket, addr, &snap);
             }
         }
 
-        if n == 0 {
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        std::thread::sleep(Duration::from_millis(1));
     }
 }

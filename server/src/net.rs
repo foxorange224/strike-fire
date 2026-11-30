@@ -1,5 +1,5 @@
 use crossbeam_channel::{bounded, Receiver, Sender};
-use sf_common::ClientMsg;
+use sf_common::protocol::ClientMsg;
 use std::net::{SocketAddr, UdpSocket};
 
 pub enum NetEvent {
@@ -42,8 +42,8 @@ pub fn bind(addr: SocketAddr) -> std::io::Result<NetHandle> {
     })
 }
 
-pub fn send_msg(socket: &UdpSocket, to: SocketAddr, msg: &sf_common::ServerMsg) {
-    if let Ok(bytes) = postcard::to_vec(msg) {
+pub fn send_msg(socket: &UdpSocket, to: SocketAddr, msg: &sf_common::protocol::ServerMsg) {
+    if let Ok(bytes) = postcard::to_allocvec(msg) {
         let _ = socket.send_to(&bytes, to);
     }
 }

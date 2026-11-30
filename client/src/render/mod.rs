@@ -16,6 +16,8 @@ use glow::HasContext;
 use sf_common::world::World;
 
 use crate::app::FrameStats;
+use crate::app::MenuAction;
+use crate::app::MenuScreen;
 use crate::view::Camera;
 
 use self::player::PlayerView;
@@ -94,6 +96,88 @@ impl Renderer {
             gl.disable(glow::CULL_FACE);
         }
         self.draw_hud(gl, width, height, stats);
+    }
+
+
+    pub fn draw_menu(
+        &mut self,
+        gl: &glow::Context,
+        width: u32,
+        height: u32,
+        mouse: (f32, f32),
+        screen: MenuScreen,
+        clicked: bool,
+    ) -> MenuAction {
+        let mut hud = &mut self.hud;
+        hud.begin(width as f32, height as f32);
+        let px = hud.scale();
+        let (w, h) = (width as f32, height as f32);
+        let cx = w * 0.5;
+
+        // Title
+        let title = "STRIKE FIRE";
+        let tw = title.len() as f32 * 6.0 * px * 2.0;
+        hud.text(cx - tw * 0.5, h * 0.18, px * 2.0, [0.9, 0.95, 1.0, 1.0], title);
+
+        let mut action = MenuAction::None;
+        let btn_w = 260.0 * px;
+        let btn_h = 40.0 * px;
+        let gap = 16.0 * px;
+
+        let mut buttons: Vec<(&str, MenuAction, f32)> = Vec::new();
+        match screen {
+            MenuScreen::Main => {
+                buttons.push(("JUGAR", MenuAction::OpenPlay, 0.0));
+                buttons.push(("AJUSTES", MenuAction::OpenSettings, 1.0));
+                buttons.push(("SALIR", MenuAction::Quit, 2.0));
+            }
+            MenuScreen::Play => {
+                buttons.push(("CREAR SERVIDOR", MenuAction::CreateServer, 0.0));
+                buttons.push(("BUSCAR SERVIDOR", MenuAction::FindServer, 1.0));
+                buttons.push(("VOLVER", MenuAction::Back, 2.0));
+            }
+            MenuScreen::Settings => {
+                hud.text(cx - 120.0 * px, h * 0.35, px, [0.8, 0.8, 0.8, 1.0], "Ajustes (proximamente)");
+                buttons.push(("VOLVER", MenuAction::Back, 0.0));
+            }
+        }
+
+        let start_y = h * 0.38;
+        for (label, act, idx) in &buttons {
+            let by = start_y + *idx * (btn_h + gap);
+            let bx = cx - btn_w * 0.5;
+            let hover = mouse.0 >= bx && mouse.0 <= bx + btn_w && mouse.1 >= by && mouse.1 <= by + btn_h;
+            let col = if hover { [0.3, 0.5, 0.8, 0.9] } else { [0.15, 0.2, 0.3, 0.8] };
+            hud.rect(bx, by, btn_w, btn_h, col);
+            let lw = label.len() as f32 * 6.0 * px;
+            hud.text(bx + (btn_w - lw) * 0.5, by + btn_h * 0.35, px, [1.0, 1.0, 1.0, 1.0], label);
+            if clicked && hover {
+                action = *act;
+            }
+        }
+
+        if let Err(e) = hud.draw(gl) {
+            log::error!("hud: {e}");
+        }
+        action
+    }
+
+
+    pub fn draw_loading(&mut self, gl: &glow::Context, width: u32, height: u32, progress: f32) {
+        self.hud.begin(width as f32, height as f32);
+        let px = self.hud.scale();
+        let (w, h) = (width as f32, height as f32);
+        let cx = w * 0.5;
+        let title = "CARGANDO...";
+        let tw = title.len() as f32 * 6.0 * px * 2.0;
+        self.hud.text(cx - tw * 0.5, h * 0.45, px * 2.0, [0.9, 0.95, 1.0, 1.0], title);
+        let bar_w = 300.0 * px;
+        let bar_h = 20.0 * px;
+        let bx = cx - bar_w * 0.5;
+        let by = h * 0.55;
+        self.hud.rect(bx, by, bar_w, bar_h, [0.2, 0.2, 0.25, 0.9]);
+        self.hud.rect(bx, by, bar_w * progress, bar_h, [0.3, 0.7, 0.4, 0.9]);
+        let _ = self.hud.draw(gl);
     }
 
     fn draw_hud(&mut self, gl: &glow::Context, width: u32, height: u32, stats: &FrameStats) {

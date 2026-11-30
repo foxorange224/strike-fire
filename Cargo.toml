@@ -9,7 +9,7 @@ rust-version = "1.85"
 license = "MIT"
 
 [workspace.dependencies]
-glam = { version = "0.34", default-features = false, features = ["std"] }
+glam = { version = "0.34", default-features = false, features = ["std", "serde"] }
 log = "0.4"
 env_logger = "0.11"
 winit = "0.30"
@@ -17,8 +17,9 @@ glutin = "0.32"
 glutin-winit = "0.5"
 glow = "0.16"
 bytemuck = { version = "1", features = ["derive"] }
-# serde + postcard (Paso 5), crossbeam-channel (Paso 5) e image (Fase 3)
-# se añaden cuando se usen: `cargo` avisa de dependencias declaradas sin usar.
+serde = { version = "1", features = ["derive"] }
+postcard = { version = "1", features = ["alloc"] }
+crossbeam-channel = "0.5"
 
 # La física corre a 60 Hz aunque sea en debug: sin optimizar es demasiado lenta.
 [profile.dev]

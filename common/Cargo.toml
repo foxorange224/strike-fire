@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
-# `serde`, `postcard` y `log` entran en el Paso 5 (protocolo y servidor).
 [dependencies]
 glam = { workspace = true }
+serde = { workspace = true }
+postcard = { workspace = true }

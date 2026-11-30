@@ -8,7 +8,7 @@ pub struct Session {
     pub name: String,
     pub last_input_seq: u32,
     pub state: sf_common::physics::PlayerState,
-    pub input: sf_common::InputCommand,
+    pub input: sf_common::physics::input::InputCommand,
 }
 
 pub struct SessionTable {
@@ -30,8 +30,7 @@ impl SessionTable {
         }
         let id = self.next_id;
         self.next_id += 1;
-        let mut st = sf_common::physics::PlayerState::default();
-        st.pos = sf_common::Vec3::new(0.0, 1.0, (id as f32) * 2.0);
+        let mut st = sf_common::physics::PlayerState::new(glam::Vec3::new(0.0, 1.0, (id as f32) * 2.0));
         self.sessions.insert(
             addr,
             Session {
@@ -40,7 +39,7 @@ impl SessionTable {
                 name: format!("p{}", id),
                 last_input_seq: 0,
                 state: st,
-                input: sf_common::InputCommand::default(),
+                input: sf_common::physics::input::InputCommand::default(),
             },
         );
         id
