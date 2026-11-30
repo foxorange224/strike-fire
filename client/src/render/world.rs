@@ -79,7 +79,7 @@ impl WorldRenderer {
         let floor_texture =
             Texture::new_mipmapped(gl, tile as u32, tile as u32, &texture::floor_tile())?;
         let block_texture =
-            Texture::new_nearest(gl, tile as u32, tile as u32, &texture::block_tile())?;
+            Texture::new_mipmapped(gl, tile as u32, tile as u32, &texture::block_tile())?;
 
         let mut floor_vertices = Vec::new();
         push_floor(&world.floor, &mut floor_vertices);
@@ -116,6 +116,18 @@ impl WorldRenderer {
                 glow::STATIC_DRAW,
             );
             gl.bind_buffer(glow::ARRAY_BUFFER, None);
+        }
+
+        // Evita el parpadeo de costuras entre bloques adyacentes: mipmaps sí,
+        // pero sin mezcla lineal entre niveles (NEAREST_MIPMAP_NEAREST).
+        unsafe {
+            gl.bind_texture(glow::TEXTURE_2D, Some(block_texture.id));
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_MIN_FILTER,
+                glow::NEAREST_MIPMAP_NEAREST as i32,
+            );
+            gl.bind_texture(glow::TEXTURE_2D, None);
         }
 
         Ok(Self {

@@ -366,8 +366,8 @@ impl App {
                 self.camera.position = position;
             }
             ViewMode::ThirdPersonFace => {
-                let mut position = eye + forward * (THIRD_PERSON_DISTANCE * 0.7) + Vec3::Y * 0.2;
-                position.y = position.y.max(0.3);
+                let mut position = eye + forward * (THIRD_PERSON_DISTANCE * 1.0) + Vec3::Y * 0.6;
+                position.y = position.y.max(0.5);
                 self.camera.position = position;
             }
         }
