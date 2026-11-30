@@ -422,11 +422,9 @@ impl App {
             return;
         }
 
-        // Vista "cara": la cámara se clava mirando al jugador (guiñada y
-        // cabeceo opuestos), no orbita libremente.
+        // Vista "cara": la cámara mira al jugador (guiñada opuesta).
         if self.view_mode.is_reverse() {
-            self.camera.yaw = wrap_yaw(self.rev_orbit_yaw + 180.0);
-            self.camera.pitch = -self.rev_orbit_pitch;
+            self.camera.yaw = wrap_yaw(self.camera.yaw + 180.0);
         }
 
         renderer.frame(
