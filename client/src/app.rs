@@ -412,6 +412,19 @@ impl App {
         }
     }
 
+
+    fn reset_player(&mut self) {
+        let spawn = self.world.spawn();
+        self.player = PlayerState::new(spawn);
+        self.camera = Camera::new(self.player.eye_position(), 0.0, -4.0);
+        self.body_yaw = 0.0;
+        self.walk_phase = 0.0;
+        self.walk_amount = 0.0;
+        self.slide_amount = 0.0;
+        self.sprint_latched = false;
+        self.cam_y_smooth = None;
+    }
+
     fn render_frame(&mut self) {
         let (frame_dt, info) = self.pump_time();
         self.stats.update(frame_dt as f32, info.tick);
@@ -421,6 +434,7 @@ impl App {
             self.loading_timer += frame_dt as f32;
             self.render_loading();
             if self.loading_timer > 0.6 {
+                self.reset_player();
                 self.app_state = AppState::Playing;
                 self.menu_cooldown = 0.0;
                 self.grab_cursor();
