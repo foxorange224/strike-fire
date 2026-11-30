@@ -47,12 +47,12 @@ const SHADE_Z: f32 = 0.90;
 /// pantalla y no flote al rotar).
 const HAND_SHOULDER: Vec3 = Vec3::new(6.0, 10.0, 0.0);
 /// Pose base en espacio de cámara (Minecraft viewmodel).
-const HAND_BASE_POS: Vec3 = Vec3::new(0.48, -0.55, -0.75);
-const HAND_PITCH: f32 = 22.0_f32.to_radians();
-const HAND_YAW: f32 = -28.0_f32.to_radians();
-const HAND_ROLL: f32 = 12.0_f32.to_radians();
+const HAND_BASE_POS: Vec3 = Vec3::new(0.56, -0.68, -0.82);
+const HAND_PITCH: f32 = -45.0_f32.to_radians();
+const HAND_YAW: f32 = -18.0_f32.to_radians();
+const HAND_ROLL: f32 = -10.0_f32.to_radians();
 /// Escala relativa al modelo del cuerpo.
-const HAND_SCALE: f32 = 0.95;
+const HAND_SCALE: f32 = 10.0 / 9.0;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
