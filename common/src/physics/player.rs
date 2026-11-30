@@ -130,9 +130,31 @@ impl PlayerState {
         self.position.y += dy;
 
         // 2. X, 3. Z: deslizar por las paredes. Agachado no se sale del borde.
+        // Auto step-up: si un obstáculo bajo (<=0.5) bloquea el avance, se
+        // sube automáticamente (estilo Minecraft) cuando se está en el suelo.
         let aabb = self.aabb();
         let (dx, hit_x) = resolve_axis(aabb, displacement.x, 0, &solids, true);
-        if hit_x || self.blocks_edge(world, aabb, Vec3::new(dx, 0.0, 0.0)) {
+        let edge_x = self.blocks_edge(world, aabb, Vec3::new(dx, 0.0, 0.0));
+        if (hit_x || edge_x) && self.on_ground && !self.sneaking && displacement.x.abs() > 1e-4 {
+            let mut stepped = false;
+            for &step in &[0.5_f32, 0.4, 0.3, 0.2, 0.1] {
+                let raised = Vec3::new(self.position.x, self.position.y + step, self.position.z);
+                let raised_aabb = Aabb::from_feet(raised, PLAYER_WIDTH, self.height());
+                if solids.iter().any(|s| s.intersects(raised_aabb)) {
+                    continue;
+                }
+                let (dx2, hit2) = resolve_axis(raised_aabb, displacement.x, 0, &solids, true);
+                if !hit2 {
+                    self.position.y += step;
+                    self.position.x += dx2;
+                    stepped = true;
+                    break;
+                }
+            }
+            if !stepped {
+                self.velocity.x = 0.0;
+            }
+        } else if hit_x || edge_x {
             self.velocity.x = 0.0;
         } else {
             self.position.x += dx;
@@ -140,7 +162,27 @@ impl PlayerState {
 
         let aabb = self.aabb();
         let (dz, hit_z) = resolve_axis(aabb, displacement.z, 2, &solids, true);
-        if hit_z || self.blocks_edge(world, aabb, Vec3::new(0.0, 0.0, dz)) {
+        let edge_z = self.blocks_edge(world, aabb, Vec3::new(0.0, 0.0, dz));
+        if (hit_z || edge_z) && self.on_ground && !self.sneaking && displacement.z.abs() > 1e-4 {
+            let mut stepped = false;
+            for &step in &[0.5_f32, 0.4, 0.3, 0.2, 0.1] {
+                let raised = Vec3::new(self.position.x, self.position.y + step, self.position.z);
+                let raised_aabb = Aabb::from_feet(raised, PLAYER_WIDTH, self.height());
+                if solids.iter().any(|s| s.intersects(raised_aabb)) {
+                    continue;
+                }
+                let (dz2, hit2) = resolve_axis(raised_aabb, displacement.z, 2, &solids, true);
+                if !hit2 {
+                    self.position.y += step;
+                    self.position.z += dz2;
+                    stepped = true;
+                    break;
+                }
+            }
+            if !stepped {
+                self.velocity.z = 0.0;
+            }
+        } else if hit_z || edge_z {
             self.velocity.z = 0.0;
         } else {
             self.position.z += dz;

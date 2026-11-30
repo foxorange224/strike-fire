@@ -278,7 +278,11 @@ impl App {
                 || self.input.is_down(KeyCode::ControlRight)
                 || self.input.is_down(KeyCode::KeyC)
                 || (self.sprint_latched && self.input.is_down(KeyCode::KeyW)),
-            yaw: self.camera.yaw,
+            yaw: if self.view_mode.is_reverse() {
+                wrap_yaw(self.camera.yaw + 180.0)
+            } else {
+                self.camera.yaw
+            },
         }
     }
 

@@ -47,11 +47,11 @@ const SHADE_Z: f32 = 0.90;
 const HAND_SHOULDER: Vec3 = Vec3::new(6.0, 19.0, 0.0);
 /// Punto de anclaje del hombro en espacio de cámara (derecha, abajo, delante).
 /// Queda pegado a la esquina inferior derecha, medio fuera de la pantalla.
-const HAND_OFFSET: Vec3 = Vec3::new(0.7, -0.25, -0.30);
+const HAND_OFFSET: Vec3 = Vec3::new(0.7, -0.45, -0.30);
 /// Elevación: 0 colgando, π/2 extendido en horizontal hacia delante. Algo por
 /// encima de π/2 el brazo sube de la esquina hacia el centro, como en
 /// Minecraft, en vez de salir de frente como una tabla.
-const HAND_RAISE: f32 = 1.75;
+const HAND_RAISE: f32 = 2.1;
 /// Guiñada hacia el centro de la pantalla, aplicada **después** de elevar.
 const HAND_YAW: f32 = 0.45;
 /// Escala relativa al modelo del cuerpo; la mano ya se ve cerca, no hace falta
