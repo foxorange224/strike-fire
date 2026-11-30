@@ -282,7 +282,11 @@ impl App {
                 || self.input.is_down(KeyCode::ControlRight)
                 || self.input.is_down(KeyCode::KeyC)
                 || (self.sprint_latched && self.input.is_down(KeyCode::KeyW)),
-            yaw: self.camera.yaw,
+            yaw: if self.view_mode.is_reverse() {
+                wrap_yaw(self.camera.yaw + 180.0)
+            } else {
+                self.camera.yaw
+            },
         }
     }
 
@@ -419,10 +423,8 @@ impl App {
         // Vista "cara": la cámara se clava mirando al jugador (guiñada y
         // cabeceo opuestos), no orbita libremente.
         let saved_yaw = self.camera.yaw;
-        let saved_pitch = self.camera.pitch;
         if self.view_mode.is_reverse() {
             self.camera.yaw = wrap_yaw(saved_yaw + 180.0);
-            self.camera.pitch = -8.0;
         }
 
         renderer.frame(
@@ -436,7 +438,6 @@ impl App {
 
         if self.view_mode.is_reverse() {
             self.camera.yaw = saved_yaw;
-            self.camera.pitch = saved_pitch;
         }
 
         if let Err(err) = gl_window.swap_buffers() {
