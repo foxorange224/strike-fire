@@ -189,6 +189,8 @@ pub struct PlayerModel {
     hand_sway: Vec3,
     hand_prev_yaw: f32,
     hand_prev_pitch: f32,
+    // Agachado suavizado para la mano.
+    hand_crouch_smooth: f32,
 }
 
 impl PlayerModel {
@@ -245,6 +247,7 @@ impl PlayerModel {
             hand_sway: Vec3::ZERO,
             hand_prev_yaw: 0.0,
             hand_prev_pitch: 0.0,
+            hand_crouch_smooth: 0.0,
         })
     }
 
@@ -288,8 +291,10 @@ impl PlayerModel {
         let bob_x = sway * 0.006;
         let bob_y = -bounce * 0.012;
 
-        // Sneak: baja y se mete hacia dentro.
-        let sneak = crouch.clamp(0.0, 1.0);
+        // Sneak suavizado: la mano baja y se mete hacia dentro.
+        let target = crouch.clamp(0.0, 1.0);
+        self.hand_crouch_smooth += (target - self.hand_crouch_smooth) * 0.18;
+        let sneak = self.hand_crouch_smooth;
         let sneak_offset = Vec3::new(-0.04 * sneak, -0.08 * sneak, 0.06 * sneak);
 
         let pos = HAND_BASE_POS
