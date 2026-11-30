@@ -385,9 +385,8 @@ impl App {
                 self.camera.position = position;
             }
             ViewMode::ThirdPersonFace => {
-                let yaw_rad = self.camera.yaw.to_radians();
-                let horizontal_forward = Vec3::new(yaw_rad.sin(), 0.0, -yaw_rad.cos());
-                let mut position = eye + horizontal_forward * THIRD_PERSON_DISTANCE + Vec3::Y * 0.5;
+                let forward = self.camera.forward();
+                let mut position = eye + forward * THIRD_PERSON_DISTANCE + Vec3::Y * 0.3;
                 position.y = position.y.max(0.3);
                 self.camera.position = position;
             }
@@ -430,7 +429,10 @@ impl App {
         let saved_pitch = self.camera.pitch;
         if self.view_mode.is_reverse() {
             self.camera.yaw = wrap_yaw(self.camera.yaw + 180.0);
-            self.camera.pitch = -8.0;
+            // Apuntar a la cabeza (eye): pitch dinamico segun posicion de camara.
+            let to_head = eye - self.camera.position;
+            let horiz = (to_head.x * to_head.x + to_head.z * to_head.z).sqrt();
+            self.camera.pitch = to_head.y.atan2(horiz).to_degrees();
         }
 
         renderer.frame(
