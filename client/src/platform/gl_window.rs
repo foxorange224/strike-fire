@@ -128,7 +128,9 @@ impl GlWindow {
         if width == 0 || height == 0 {
             return;
         }
-        self.window.resize_surface(&self.surface, &self.context);
+        let w = std::num::NonZeroU32::new(width).unwrap();
+        let h = std::num::NonZeroU32::new(height).unwrap();
+        self.surface.resize(&self.context, w, h);
     }
 
     pub fn swap_buffers(&self) -> Result<(), String> {
