@@ -337,6 +337,7 @@ impl App {
             gl_window.resize(w, h);
         }
         unsafe {
+            gl_window.gl.viewport(0, 0, width as i32, height as i32);
             gl_window.gl.clear_color(0.05, 0.06, 0.08, 1.0);
             gl_window.gl.clear(glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT);
         }
@@ -357,6 +358,7 @@ impl App {
         }
 
         unsafe {
+            gl_window.gl.viewport(0, 0, width as i32, height as i32);
             gl_window.gl.clear_color(0.05, 0.06, 0.08, 1.0);
             gl_window.gl.clear(glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT);
         }
