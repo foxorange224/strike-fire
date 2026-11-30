@@ -10,7 +10,7 @@ use glam::Vec3;
 use sf_common::consts::{
     MAX_CATCHUP_STEPS, PLAYER_EYE_HEIGHT, PLAYER_SNEAK_EYE_HEIGHT, TICK_DT, TICK_HZ,
 };
-use sf_common::math::{clamp_pitch, look_dir, wrap_yaw};
+use sf_common::math::{look_dir, wrap_yaw};
 use sf_common::physics::{InputCommand, PlayerState};
 use sf_common::tick::{FixedStepper, StepInfo};
 use sf_common::tuning::WALK_SPEED;
@@ -282,11 +282,7 @@ impl App {
                 || self.input.is_down(KeyCode::ControlRight)
                 || self.input.is_down(KeyCode::KeyC)
                 || (self.sprint_latched && self.input.is_down(KeyCode::KeyW)),
-            yaw: if self.view_mode.is_reverse() {
-                wrap_yaw(self.camera.yaw + 180.0)
-            } else {
-                self.camera.yaw
-            },
+            yaw: self.camera.yaw,
         }
     }
 
@@ -388,10 +384,15 @@ impl App {
 
         self.camera.fov_y_deg = BASE_FOV_Y + SLIDE_FOV_KICK * self.slide_amount;
 
+        let (view_yaw, view_body_yaw) = if self.view_mode.is_reverse() {
+            (wrap_yaw(self.camera.yaw + 180.0), wrap_yaw(self.body_yaw + 180.0))
+        } else {
+            (self.camera.yaw, self.body_yaw)
+        };
         let view = PlayerView {
             feet: self.player.position,
-            yaw_deg: self.camera.yaw,
-            body_yaw_deg: self.body_yaw,
+            yaw_deg: view_yaw,
+            body_yaw_deg: view_body_yaw,
             pitch_deg: self.camera.pitch,
             walk_phase: self.walk_phase,
             walk_amount: self.walk_amount,
@@ -421,7 +422,7 @@ impl App {
         let saved_pitch = self.camera.pitch;
         if self.view_mode.is_reverse() {
             self.camera.yaw = wrap_yaw(saved_yaw + 180.0);
-            self.camera.pitch = clamp_pitch(-saved_pitch);
+            self.camera.pitch = -8.0;
         }
 
         renderer.frame(
