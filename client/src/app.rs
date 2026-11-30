@@ -10,7 +10,7 @@ use glam::Vec3;
 use sf_common::consts::{
     MAX_CATCHUP_STEPS, PLAYER_EYE_HEIGHT, PLAYER_SNEAK_EYE_HEIGHT, TICK_DT, TICK_HZ,
 };
-use sf_common::math::{look_dir, wrap_yaw};
+use sf_common::math::{clamp_pitch, look_dir, wrap_yaw};
 use sf_common::physics::{InputCommand, PlayerState};
 use sf_common::tick::{FixedStepper, StepInfo};
 use sf_common::tuning::WALK_SPEED;
@@ -146,6 +146,8 @@ pub struct App {
     slide_amount: f32,
     /// Esprint activado por doble toque de `W`; se suelta al soltar `W`.
     sprint_latched: bool,
+    /// Suavizado vertical de la cámara (escalones).
+    cam_y_smooth: Option<f32>,
     dbg_sneak: bool,
     dbg_slide: bool,
     last_w_press: Option<Instant>,
@@ -176,6 +178,7 @@ impl App {
             body_yaw: 0.0,
             slide_amount: 0.0,
             sprint_latched: false,
+            cam_y_smooth: None,
             dbg_sneak: false,
             dbg_slide: false,
             last_w_press: None,
@@ -232,6 +235,7 @@ impl App {
             }
             KeyCode::F5 => {
                 self.view_mode = self.view_mode.toggled();
+                self.cam_y_smooth = None;
                 log::info!("vista: {}", self.view_mode.label());
             }
             KeyCode::KeyW => {
@@ -353,10 +357,16 @@ impl App {
         let forward = self.camera.forward();
         match self.view_mode {
             ViewMode::FirstPerson => {
+                let smooth_y = match self.cam_y_smooth {
+                    Some(v) => v + (eye.y - v) * (frame_dt * 14.0).clamp(0.0, 1.0),
+                    None => eye.y,
+                };
+                self.cam_y_smooth = Some(smooth_y);
+                let eye_smooth = Vec3::new(eye.x, smooth_y, eye.z);
                 let right = Vec3::new(-forward.z, 0.0, forward.x).normalize_or_zero();
                 let bob = right * (self.walk_phase.sin() * 0.02 * self.walk_amount)
                     + Vec3::Y * (-(self.walk_phase * 2.0).sin().abs() * 0.03 * self.walk_amount);
-                self.camera.position = eye + bob - Vec3::Y * (0.1 * self.slide_amount);
+                self.camera.position = eye_smooth + bob - Vec3::Y * (0.1 * self.slide_amount);
             }
             ViewMode::ThirdPersonClassic => {
                 let mut position = eye - forward * THIRD_PERSON_DISTANCE + Vec3::Y * 0.35;
@@ -405,10 +415,13 @@ impl App {
             return;
         }
 
-        // Vista "cara": la cámara mira hacia el jugador (guiñada opuesta).
+        // Vista "cara": la cámara se clava mirando al jugador (guiñada y
+        // cabeceo opuestos), no orbita libremente.
         let saved_yaw = self.camera.yaw;
+        let saved_pitch = self.camera.pitch;
         if self.view_mode.is_reverse() {
             self.camera.yaw = wrap_yaw(saved_yaw + 180.0);
+            self.camera.pitch = clamp_pitch(-saved_pitch);
         }
 
         renderer.frame(
@@ -422,6 +435,7 @@ impl App {
 
         if self.view_mode.is_reverse() {
             self.camera.yaw = saved_yaw;
+            self.camera.pitch = saved_pitch;
         }
 
         if let Err(err) = gl_window.swap_buffers() {
