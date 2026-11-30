@@ -114,6 +114,7 @@ pub enum MenuAction { None, Play, OpenPlay, OpenSettings, Back, CreateServer, Fi
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MenuScreen {
     Main,
+    Pause,
     Play,
     Settings,
 }
@@ -255,7 +256,13 @@ impl App {
 
         match code {
             KeyCode::Escape => {
-                if self.grabbed {
+                if self.app_state == AppState::Playing {
+                    self.app_state = AppState::Paused;
+                    self.release_cursor();
+                } else if self.app_state == AppState::Paused {
+                    self.app_state = AppState::Playing;
+                    self.grab_cursor();
+                } else if self.grabbed {
                     self.release_cursor();
                 } else {
                     event_loop.exit();
@@ -454,7 +461,7 @@ impl App {
             0.0
         };
         self.walk_amount += (target_amount - self.walk_amount) * (frame_dt * 10.0).clamp(0.0, 1.0);
-        if speed > 0.05 {
+        if self.app_state == AppState::Playing && speed > 0.05 {
             self.walk_phase = (self.walk_phase + speed * frame_dt * 3.4) % std::f32::consts::TAU;
         }
         let crouch = ((PLAYER_EYE_HEIGHT - self.player.eye_height)
@@ -570,6 +577,17 @@ impl App {
             &self.stats,
         );
 
+        let pause_action = if self.app_state == AppState::Paused {
+            let action = {
+                let gl = &gl_window.gl;
+                renderer.draw_pause_menu(gl, width, height, self.mouse_pos, self.menu_clicked)
+            };
+            self.menu_clicked = false;
+            Some(action)
+        } else {
+            None
+        };
+
         if self.view_mode.is_reverse() {
             self.camera.yaw = saved_yaw;
         }
@@ -579,6 +597,15 @@ impl App {
 
         if let Err(err) = gl_window.swap_buffers() {
             log::error!("swap_buffers: {err}");
+        }
+
+        if let Some(action) = pause_action {
+            match action {
+                MenuAction::Play => { self.app_state = AppState::Playing; self.grab_cursor(); }
+                MenuAction::OpenSettings => { }
+                MenuAction::Back | MenuAction::Quit => { self.app_state = AppState::Menu; self.menu_screen = MenuScreen::Main; }
+                _ => {}
+            }
         }
 
         self.input.take_mouse_delta();

@@ -136,7 +136,7 @@ impl Renderer {
                 buttons.push(("BUSCAR SERVIDOR", MenuAction::FindServer, 1.0));
                 buttons.push(("VOLVER", MenuAction::Back, 2.0));
             }
-            MenuScreen::Settings => {
+            MenuScreen::Settings | MenuScreen::Pause => {
                 hud.text(cx - 120.0 * px, h * 0.35, px, [0.8, 0.8, 0.8, 1.0], "Ajustes (proximamente)");
                 buttons.push(("VOLVER", MenuAction::Back, 0.0));
             }
@@ -179,6 +179,52 @@ impl Renderer {
         self.hud.rect(bx, by, bar_w, bar_h, [0.2, 0.2, 0.25, 0.9]);
         self.hud.rect(bx, by, bar_w * progress, bar_h, [0.3, 0.7, 0.4, 0.9]);
         let _ = self.hud.draw(gl);
+    }
+
+
+    pub fn draw_pause_menu(
+        &mut self,
+        gl: &glow::Context,
+        width: u32,
+        height: u32,
+        mouse: (f32, f32),
+        clicked: bool,
+    ) -> MenuAction {
+        self.hud.begin(width as f32, height as f32);
+        let px = self.hud.scale();
+        let (w, h) = (width as f32, height as f32);
+        let cx = w * 0.5;
+        // overlay oscuro
+        self.hud.rect(0.0, 0.0, w, h, [0.0, 0.0, 0.0, 0.55]);
+
+        let title = "MENU DEL JUEGO";
+        let tw = title.len() as f32 * 6.0 * px * 2.0;
+        self.hud.text(cx - tw * 0.5, h * 0.22, px * 2.0, [0.9, 0.95, 1.0, 1.0], title);
+
+        let mut action = MenuAction::None;
+        let btn_w = 320.0 * px;
+        let btn_h = 40.0 * px;
+        let gap = 16.0 * px;
+        let buttons = [
+            ("CONTINUAR CON EL JUEGO", MenuAction::Play, 0.0f32),
+            ("AJUSTES", MenuAction::OpenSettings, 1.0),
+            ("DESCONECTARSE / MENU PRINCIPAL", MenuAction::Back, 2.0),
+        ];
+        let start_y = h * 0.4;
+        for (label, act, idx) in &buttons {
+            let by = start_y + *idx * (btn_h + gap);
+            let bx = cx - btn_w * 0.5;
+            let hover = mouse.0 >= bx && mouse.0 <= bx + btn_w && mouse.1 >= by && mouse.1 <= by + btn_h;
+            let col = if hover { [0.3, 0.5, 0.8, 0.9] } else { [0.15, 0.2, 0.3, 0.85] };
+            self.hud.rect(bx, by, btn_w, btn_h, col);
+            let lw = label.len() as f32 * 6.0 * px * 1.3;
+            self.hud.text(bx + (btn_w - lw) * 0.5, by + btn_h * 0.3, px * 1.3, [1.0, 1.0, 1.0, 1.0], label);
+            if clicked && hover {
+                action = *act;
+            }
+        }
+        let _ = self.hud.draw(gl);
+        action
     }
 
     fn draw_hud(&mut self, gl: &glow::Context, width: u32, height: u32, stats: &FrameStats) {
