@@ -47,12 +47,10 @@ const SHADE_Z: f32 = 0.90;
 /// pantalla y no flote al rotar).
 const HAND_SHOULDER: Vec3 = Vec3::new(6.0, 10.0, 0.0);
 /// Pose base en espacio de cámara (Minecraft viewmodel).
-const HAND_BASE_POS: Vec3 = Vec3::new(0.56, -0.68, -0.82);
-const HAND_PITCH: f32 = -45.0_f32.to_radians();
-const HAND_YAW: f32 = -18.0_f32.to_radians();
-const HAND_ROLL: f32 = -10.0_f32.to_radians();
-/// Escala relativa al modelo del cuerpo.
-const HAND_SCALE: f32 = 10.0 / 9.0;
+const HAND_BASE_POS: Vec3 = Vec3::new(0.711, -1.135, -0.82);
+const HAND_PITCH: f32 = -37.7_f32.to_radians();
+const HAND_YAW: f32 = 16.0_f32.to_radians();
+const HAND_ROLL: f32 = -21.4_f32.to_radians();
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
@@ -299,12 +297,12 @@ impl PlayerModel {
             + sneak_offset
             + Vec3::new(self.hand_sway.x * 0.004, self.hand_sway.y * 0.004, 0.0);
 
-        let scale = MODEL_SCALE * HAND_SCALE;
+        let scale = Vec3::new(0.085, 0.0625, 0.085);
         let local = Mat4::from_translation(pos)
             * Mat4::from_rotation_y(HAND_YAW + self.hand_sway.x * 0.012)
             * Mat4::from_rotation_x(HAND_PITCH + self.hand_sway.y * 0.012)
             * Mat4::from_rotation_z(HAND_ROLL)
-            * Mat4::from_scale(Vec3::splat(scale))
+            * Mat4::from_scale(scale)
             * Mat4::from_translation(-HAND_SHOULDER);
         let world = camera.view_matrix().inverse() * local;
 
