@@ -376,11 +376,7 @@ impl App {
                 self.camera.position = position;
             }
             ViewMode::ThirdPersonFace => {
-                // Posición independiente del cabeceo: la cámara se queda fija
-                // frente al jugador y no sigue la mirada vertical.
-                let yaw_rad = self.camera.yaw.to_radians();
-                let hf = Vec3::new(yaw_rad.sin(), 0.0, -yaw_rad.cos());
-                let mut position = eye + hf * (THIRD_PERSON_DISTANCE * 1.0) + Vec3::Y * 0.6;
+                let mut position = eye + forward * (THIRD_PERSON_DISTANCE * 1.0) + Vec3::Y * 0.6;
                 position.y = position.y.max(0.5);
                 self.camera.position = position;
             }
