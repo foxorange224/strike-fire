@@ -110,6 +110,10 @@ impl Renderer {
     ) -> MenuAction {
         let mut hud = &mut self.hud;
         hud.begin(width as f32, height as f32);
+        unsafe {
+            gl.enable(glow::BLEND);
+            gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
+        }
         let px = hud.scale();
         let (w, h) = (width as f32, height as f32);
         let cx = w * 0.5;
@@ -160,6 +164,7 @@ impl Renderer {
         if let Err(e) = hud.draw(gl) {
             log::error!("hud: {e}");
         }
+        unsafe { gl.disable(glow::BLEND); }
         action
     }
 
@@ -194,8 +199,12 @@ impl Renderer {
         let px = self.hud.scale();
         let (w, h) = (width as f32, height as f32);
         let cx = w * 0.5;
-        // overlay oscuro
-        self.hud.rect(0.0, 0.0, w, h, [0.0, 0.0, 0.0, 0.55]);
+        // overlay semitransparente (blend activado)
+        unsafe {
+            gl.enable(glow::BLEND);
+            gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
+        }
+        self.hud.rect(0.0, 0.0, w, h, [0.05, 0.08, 0.12, 0.6]);
 
         let title = "MENU DEL JUEGO";
         let tw = title.len() as f32 * 6.0 * px * 2.0;
@@ -224,6 +233,7 @@ impl Renderer {
             }
         }
         let _ = self.hud.draw(gl);
+        unsafe { gl.disable(glow::BLEND); }
         action
     }
 
