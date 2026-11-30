@@ -329,9 +329,13 @@ impl App {
 
 
     fn render_loading(&mut self) {
+        if self.grabbed { self.release_cursor(); }
         let (width, height) = self.size;
         let Some(gl_window) = self.gl_window.as_ref() else { return; };
         let Some(renderer) = self.renderer.as_mut() else { return; };
+        if let Some((w, h)) = self.pending_resize.take() {
+            gl_window.resize(w, h);
+        }
         unsafe {
             gl_window.gl.clear_color(0.05, 0.06, 0.08, 1.0);
             gl_window.gl.clear(glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT);
@@ -341,9 +345,16 @@ impl App {
     }
 
     fn render_menu(&mut self) {
+        if self.grabbed {
+            self.release_cursor();
+        }
         let (width, height) = self.size;
         let Some(gl_window) = self.gl_window.as_ref() else { return; };
         let Some(renderer) = self.renderer.as_mut() else { return; };
+
+        if let Some((w, h)) = self.pending_resize.take() {
+            gl_window.resize(w, h);
+        }
 
         unsafe {
             gl_window.gl.clear_color(0.05, 0.06, 0.08, 1.0);
