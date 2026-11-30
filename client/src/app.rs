@@ -582,7 +582,9 @@ impl App {
                 let gl = &gl_window.gl;
                 renderer.draw_pause_menu(gl, width, height, self.mouse_pos, self.menu_clicked)
             };
-            self.menu_clicked = false;
+            if action != MenuAction::None {
+                self.menu_clicked = false;
+            }
             Some(action)
         } else {
             None
