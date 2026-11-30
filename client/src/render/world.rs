@@ -79,7 +79,7 @@ impl WorldRenderer {
         let floor_texture =
             Texture::new_mipmapped(gl, tile as u32, tile as u32, &texture::floor_tile())?;
         let block_texture =
-            Texture::new_mipmapped(gl, tile as u32, tile as u32, &texture::block_tile())?;
+            Texture::new_nearest(gl, tile as u32, tile as u32, &texture::block_tile())?;
 
         let mut floor_vertices = Vec::new();
         push_floor(&world.floor, &mut floor_vertices);

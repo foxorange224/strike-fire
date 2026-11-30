@@ -65,22 +65,36 @@ fn body_target_yaw(camera_yaw: f32, horizontal_velocity: Vec3, speed: f32) -> f3
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ViewMode {
     FirstPerson,
-    ThirdPerson,
+    ThirdPersonClassic,
+    ThirdPersonOverShoulder,
+    ThirdPersonFace,
 }
 
 impl ViewMode {
     fn toggled(self) -> Self {
         match self {
-            ViewMode::FirstPerson => ViewMode::ThirdPerson,
-            ViewMode::ThirdPerson => ViewMode::FirstPerson,
+            ViewMode::FirstPerson => ViewMode::ThirdPersonClassic,
+            ViewMode::ThirdPersonClassic => ViewMode::ThirdPersonOverShoulder,
+            ViewMode::ThirdPersonOverShoulder => ViewMode::ThirdPersonFace,
+            ViewMode::ThirdPersonFace => ViewMode::FirstPerson,
         }
     }
 
     fn label(self) -> &'static str {
         match self {
             ViewMode::FirstPerson => "primera persona",
-            ViewMode::ThirdPerson => "tercera persona",
+            ViewMode::ThirdPersonClassic => "tercera persona",
+            ViewMode::ThirdPersonOverShoulder => "tercera persona (hombro)",
+            ViewMode::ThirdPersonFace => "tercera persona (cara)",
         }
+    }
+
+    fn is_first_person(self) -> bool {
+        matches!(self, ViewMode::FirstPerson)
+    }
+
+    fn is_reverse(self) -> bool {
+        matches!(self, ViewMode::ThirdPersonFace)
     }
 }
 
@@ -340,8 +354,19 @@ impl App {
                     + Vec3::Y * (-(self.walk_phase * 2.0).sin().abs() * 0.03 * self.walk_amount);
                 self.camera.position = eye + bob - Vec3::Y * (0.1 * self.slide_amount);
             }
-            ViewMode::ThirdPerson => {
+            ViewMode::ThirdPersonClassic => {
                 let mut position = eye - forward * THIRD_PERSON_DISTANCE + Vec3::Y * 0.35;
+                position.y = position.y.max(0.3);
+                self.camera.position = position;
+            }
+            ViewMode::ThirdPersonOverShoulder => {
+                let right = Vec3::new(-forward.z, 0.0, forward.x).normalize_or_zero();
+                let mut position = eye - forward * (THIRD_PERSON_DISTANCE * 0.6) + right * 0.7 + Vec3::Y * 0.5;
+                position.y = position.y.max(0.3);
+                self.camera.position = position;
+            }
+            ViewMode::ThirdPersonFace => {
+                let mut position = eye + forward * (THIRD_PERSON_DISTANCE * 0.7) + Vec3::Y * 0.2;
                 position.y = position.y.max(0.3);
                 self.camera.position = position;
             }
@@ -358,7 +383,7 @@ impl App {
             walk_amount: self.walk_amount,
             crouch,
             slide: self.slide_amount,
-            first_person: self.view_mode == ViewMode::FirstPerson,
+            first_person: self.view_mode.is_first_person(),
         };
 
         let (width, height) = self.size;
@@ -376,6 +401,12 @@ impl App {
             return;
         }
 
+        // Vista "cara": la cámara mira hacia el jugador (guiñada opuesta).
+        let saved_yaw = self.camera.yaw;
+        if self.view_mode.is_reverse() {
+            self.camera.yaw = wrap_yaw(saved_yaw + 180.0);
+        }
+
         renderer.frame(
             &gl_window.gl,
             width,
@@ -384,6 +415,10 @@ impl App {
             &view,
             &self.stats,
         );
+
+        if self.view_mode.is_reverse() {
+            self.camera.yaw = saved_yaw;
+        }
 
         if let Err(err) = gl_window.swap_buffers() {
             log::error!("swap_buffers: {err}");
