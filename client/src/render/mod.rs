@@ -204,7 +204,7 @@ impl Renderer {
             gl.enable(glow::BLEND);
             gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
         }
-        self.hud.rect(0.0, 0.0, w, h, [0.05, 0.08, 0.12, 0.6]);
+        self.hud.rect(0.0, 0.0, w, h, [0.05, 0.08, 0.12, 0.85]);
 
         let title = "MENU DEL JUEGO";
         let tw = title.len() as f32 * 6.0 * px * 2.0;

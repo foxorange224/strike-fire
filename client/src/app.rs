@@ -237,6 +237,22 @@ impl App {
     }
 
     fn on_keyboard(&mut self, event_loop: &ActiveEventLoop, event: &winit::event::KeyEvent) {
+        if event.state == ElementState::Pressed && !event.repeat && self.app_state == AppState::Paused {
+            match event.physical_key {
+                PhysicalKey::Code(KeyCode::Enter) | PhysicalKey::Code(KeyCode::Space) => {
+                    self.app_state = AppState::Playing;
+                    self.menu_cooldown = 0.0;
+                    self.grab_cursor();
+                    return;
+                }
+                PhysicalKey::Code(KeyCode::KeyM) | PhysicalKey::Code(KeyCode::Backspace) => {
+                    self.app_state = AppState::Menu;
+                    self.menu_screen = MenuScreen::Main;
+                    return;
+                }
+                _ => {}
+            }
+        }
         self.input.on_key(event);
 
         let PhysicalKey::Code(code) = event.physical_key else {
@@ -258,9 +274,11 @@ impl App {
             KeyCode::Escape => {
                 if self.app_state == AppState::Playing {
                     self.app_state = AppState::Paused;
+                    self.menu_cooldown = 0.0;
                     self.release_cursor();
                 } else if self.app_state == AppState::Paused {
                     self.app_state = AppState::Playing;
+                    self.menu_cooldown = 0.0;
                     self.grab_cursor();
                 } else if self.grabbed {
                     self.release_cursor();
@@ -397,12 +415,14 @@ impl App {
     fn render_frame(&mut self) {
         let (frame_dt, info) = self.pump_time();
         self.stats.update(frame_dt as f32, info.tick);
+        self.menu_cooldown = (self.menu_cooldown - frame_dt as f32).max(0.0);
 
         if self.app_state == AppState::Loading {
             self.loading_timer += frame_dt as f32;
             self.render_loading();
             if self.loading_timer > 0.6 {
                 self.app_state = AppState::Playing;
+                self.menu_cooldown = 0.0;
                 self.grab_cursor();
             }
             if let Some(gl_window) = &self.gl_window {
