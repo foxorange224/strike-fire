@@ -434,7 +434,10 @@ impl App {
         let saved_pitch = self.camera.pitch;
         if self.view_mode.is_reverse() {
             self.camera.yaw = wrap_yaw(self.camera.yaw + 180.0);
-            // Apuntar a la cabeza (eye): pitch dinamico segun posicion de camara.
+        }
+        // En tercera persona la mira apunta a la cabeza del jugador (igual que
+        // la vista "cara"), sin seguir el pitch de la cabeza.
+        if !self.view_mode.is_first_person() {
             let to_head = eye - self.camera.position;
             let horiz = (to_head.x * to_head.x + to_head.z * to_head.z).sqrt();
             self.camera.pitch = to_head.y.atan2(horiz).to_degrees();
