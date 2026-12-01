@@ -28,7 +28,7 @@ use crate::render::Renderer;
 use crate::view::{camera::MOUSE_SENSITIVITY, Camera};
 use glow::HasContext;
 
-const WINDOW_TITLE: &str = "Strike Fire — Fase 1";
+const WINDOW_TITLE: &str = "Strike Fire";
 const WINDOW_WIDTH: u32 = 1280;
 const WINDOW_HEIGHT: u32 = 720;
 
@@ -181,6 +181,11 @@ pub struct App {
     dbg_sneak: bool,
     dbg_slide: bool,
     last_w_press: Option<Instant>,
+    pub dead: bool,
+    pub death_timer: f32,
+    pub death_revive_allowed: bool,
+    pub death_countdown: f32,
+    pub death_cam_dist: f32,
 }
 
 impl App {
@@ -220,6 +225,11 @@ impl App {
             dbg_sneak: false,
             dbg_slide: false,
             last_w_press: None,
+            dead: false,
+            death_timer: 0.0,
+            death_revive_allowed: false,
+            death_countdown: 3.0,
+            death_cam_dist: 0.0,
         }
     }
 
@@ -270,6 +280,11 @@ impl App {
             return;
         }
 
+        if self.dead && self.death_revive_allowed && event.state == ElementState::Pressed {
+            self.revive();
+            return;
+        }
+
         match code {
             KeyCode::Escape => {
                 if self.app_state == AppState::Playing {
@@ -315,6 +330,11 @@ impl App {
             }
             // Agacharse cancela el esprint de doble toque.
             KeyCode::ShiftLeft | KeyCode::ShiftRight => self.sprint_latched = false,
+            KeyCode::KeyK => {
+                if self.app_state == AppState::Playing && !self.dead {
+                    self.die();
+                }
+            }
             _ => {}
         }
     }
@@ -423,6 +443,36 @@ impl App {
         self.slide_amount = 0.0;
         self.sprint_latched = false;
         self.cam_y_smooth = None;
+        self.dead = false;
+        self.death_timer = 0.0;
+        self.death_revive_allowed = false;
+        self.death_countdown = 3.0;
+        self.death_cam_dist = 0.0;
+    }
+
+    fn die(&mut self) {
+        if self.dead {
+            return;
+        }
+        self.dead = true;
+        self.death_timer = 0.0;
+        self.death_revive_allowed = false;
+        self.death_countdown = 3.0;
+        self.death_cam_dist = 0.0;
+        self.player.health = 0.0;
+    }
+
+    fn revive(&mut self) {
+        if !self.dead {
+            return;
+        }
+        self.dead = false;
+        self.player.health = 100.0;
+        self.reset_player();
+        self.death_timer = 0.0;
+        self.death_revive_allowed = false;
+        self.death_countdown = 3.0;
+        self.death_cam_dist = 0.0;
     }
 
     fn render_frame(&mut self) {
@@ -459,29 +509,51 @@ impl App {
         // Física autoritativa en pasos fijos. El render usa el último estado
         // simulado; la interpolación con `alpha` llegará con la red (Paso 5).
         let input = self.build_input();
-        if input.sneak != self.dbg_sneak {
-            self.dbg_sneak = input.sneak;
-            log::info!(
-                "DEBUG sneak={} speed={:.2} on_ground={} sliding={} slide_timer={:.2}",
-                input.sneak,
-                self.player.horizontal_speed(),
-                self.player.on_ground,
-                self.player.sliding,
-                self.player.slide_timer
-            );
-        }
-        if self.player.sliding != self.dbg_slide {
-            self.dbg_slide = self.player.sliding;
-            log::info!(
-                "DEBUG sliding={} speed={:.2} timer={:.2}",
-                self.player.sliding,
-                self.player.horizontal_speed(),
-                self.player.slide_timer
-            );
+        if !self.dead {
+            if input.sneak != self.dbg_sneak {
+                self.dbg_sneak = input.sneak;
+                log::info!(
+                    "DEBUG sneak={} speed={:.2} on_ground={} sliding={} slide_timer={:.2}",
+                    input.sneak,
+                    self.player.horizontal_speed(),
+                    self.player.on_ground,
+                    self.player.sliding,
+                    self.player.slide_timer
+                );
+            }
+            if self.player.sliding != self.dbg_slide {
+                self.dbg_slide = self.player.sliding;
+                log::info!(
+                    "DEBUG sliding={} speed={:.2} timer={:.2}",
+                    self.player.sliding,
+                    self.player.horizontal_speed(),
+                    self.player.slide_timer
+                );
+            }
         }
         if self.app_state == AppState::Playing {
-            for _ in 0..info.steps {
-                self.player.step(&self.world, &input, TICK_DT);
+            if !self.dead && self.player.health <= 0.0 {
+                self.die();
+            }
+            if self.dead {
+                let dt = frame_dt as f32;
+                self.death_timer += dt;
+                if self.death_timer >= 1.0 {
+                    self.death_revive_allowed = true;
+                }
+                if self.death_revive_allowed {
+                    let remaining = 3.0 - (self.death_timer - 1.0);
+                    self.death_countdown = remaining.clamp(0.0, 3.0);
+                } else {
+                    self.death_countdown = 3.0;
+                }
+                if self.death_countdown <= 0.0 {
+                    self.revive();
+                }
+            } else {
+                for _ in 0..info.steps {
+                    self.player.step(&self.world, &input, TICK_DT);
+                }
             }
         }
 
@@ -518,36 +590,46 @@ impl App {
 
         // Cámara: en los ojos (con bobbing) o detrás del modelo (F5).
         let eye = self.player.eye_position();
-        let forward = self.camera.forward();
-        match self.view_mode {
-            ViewMode::FirstPerson => {
-                let smooth_y = match self.cam_y_smooth {
-                    Some(v) => v + (eye.y - v) * (frame_dt * 14.0).clamp(0.0, 1.0),
-                    None => eye.y,
-                };
-                self.cam_y_smooth = Some(smooth_y);
-                let eye_smooth = Vec3::new(eye.x, smooth_y, eye.z);
-                let right = Vec3::new(-forward.z, 0.0, forward.x).normalize_or_zero();
-                let bob = right * (self.walk_phase.sin() * 0.02 * self.walk_amount)
-                    + Vec3::Y * (-(self.walk_phase * 2.0).sin().abs() * 0.03 * self.walk_amount);
-                self.camera.position = eye_smooth + bob - Vec3::Y * (0.1 * self.slide_amount);
-            }
-            ViewMode::ThirdPersonClassic => {
-                let mut position = eye - forward * THIRD_PERSON_DISTANCE + Vec3::Y * 0.35;
-                position.y = position.y.max(0.3);
-                self.camera.position = position;
-            }
-            ViewMode::ThirdPersonOverShoulder => {
-                let right = Vec3::new(-forward.z, 0.0, forward.x).normalize_or_zero();
-                let mut position = eye - forward * (THIRD_PERSON_DISTANCE * 0.6) + right * 0.7 + Vec3::Y * 0.5;
-                position.y = position.y.max(0.3);
-                self.camera.position = position;
-            }
-            ViewMode::ThirdPersonFace => {
-                let forward = self.camera.forward();
-                let mut position = eye + forward * THIRD_PERSON_DISTANCE + Vec3::Y * 0.3;
-                position.y = position.y.max(0.3);
-                self.camera.position = position;
+        if self.dead {
+            let forward = self.camera.forward();
+            self.death_cam_dist += (6.0 - self.death_cam_dist) * (frame_dt * 3.0).clamp(0.0, 1.0);
+            let pos = eye - forward * self.death_cam_dist + Vec3::Y;
+            self.camera.position = pos;
+            let to_player = eye - pos;
+            let horiz = (to_player.x * to_player.x + to_player.z * to_player.z).sqrt();
+            self.camera.pitch = to_player.y.atan2(horiz).to_degrees();
+        } else {
+            let forward = self.camera.forward();
+            match self.view_mode {
+                ViewMode::FirstPerson => {
+                    let smooth_y = match self.cam_y_smooth {
+                        Some(v) => v + (eye.y - v) * (frame_dt * 14.0).clamp(0.0, 1.0),
+                        None => eye.y,
+                    };
+                    self.cam_y_smooth = Some(smooth_y);
+                    let eye_smooth = Vec3::new(eye.x, smooth_y, eye.z);
+                    let right = Vec3::new(-forward.z, 0.0, forward.x).normalize_or_zero();
+                    let bob = right * (self.walk_phase.sin() * 0.02 * self.walk_amount)
+                        + Vec3::Y * (-(self.walk_phase * 2.0).sin().abs() * 0.03 * self.walk_amount);
+                    self.camera.position = eye_smooth + bob - Vec3::Y * (0.1 * self.slide_amount);
+                }
+                ViewMode::ThirdPersonClassic => {
+                    let mut position = eye - forward * THIRD_PERSON_DISTANCE + Vec3::Y * 0.35;
+                    position.y = position.y.max(0.3);
+                    self.camera.position = position;
+                }
+                ViewMode::ThirdPersonOverShoulder => {
+                    let right = Vec3::new(-forward.z, 0.0, forward.x).normalize_or_zero();
+                    let mut position = eye - forward * (THIRD_PERSON_DISTANCE * 0.6) + right * 0.7 + Vec3::Y * 0.5;
+                    position.y = position.y.max(0.3);
+                    self.camera.position = position;
+                }
+                ViewMode::ThirdPersonFace => {
+                    let forward = self.camera.forward();
+                    let mut position = eye + forward * THIRD_PERSON_DISTANCE + Vec3::Y * 0.3;
+                    position.y = position.y.max(0.3);
+                    self.camera.position = position;
+                }
             }
         }
 
@@ -570,6 +652,7 @@ impl App {
             crouch,
             slide: self.slide_amount,
             first_person: self.view_mode.is_first_person(),
+            health: self.player.health,
         };
 
         let (width, height) = self.size;
@@ -591,17 +674,18 @@ impl App {
         // a su cabeza (pitch fijo), sin perder el pitch real del jugador.
         let saved_yaw = self.camera.yaw;
         let saved_pitch = self.camera.pitch;
-        if self.view_mode.is_reverse() {
+        if !self.dead && self.view_mode.is_reverse() {
             self.camera.yaw = wrap_yaw(self.camera.yaw + 180.0);
         }
         // En tercera persona la mira apunta a la cabeza del jugador (igual que
         // la vista "cara"), sin seguir el pitch de la cabeza.
-        if !self.view_mode.is_first_person() {
+        if !self.dead && !self.view_mode.is_first_person() {
             let to_head = eye - self.camera.position;
             let horiz = (to_head.x * to_head.x + to_head.z * to_head.z).sqrt();
             self.camera.pitch = to_head.y.atan2(horiz).to_degrees();
         }
 
+        let show_scoreboard = self.input.is_down(KeyCode::Tab);
         renderer.frame(
             &gl_window.gl,
             width,
@@ -609,7 +693,13 @@ impl App {
             &self.camera,
             &view,
             &self.stats,
+            show_scoreboard,
         );
+
+        if self.dead {
+            let n = self.death_countdown.ceil().clamp(0.0, 3.0) as i32;
+            renderer.draw_death_overlay(&gl_window.gl, width, height, self.death_revive_allowed, n);
+        }
 
         let pause_action = if self.app_state == AppState::Paused {
             let action = {
@@ -624,10 +714,10 @@ impl App {
             None
         };
 
-        if self.view_mode.is_reverse() {
+        if !self.dead && self.view_mode.is_reverse() {
             self.camera.yaw = saved_yaw;
         }
-        if !self.view_mode.is_first_person() {
+        if !self.dead && !self.view_mode.is_first_person() {
             self.camera.pitch = saved_pitch;
         }
 
@@ -739,7 +829,7 @@ impl ApplicationHandler for App {
         event: DeviceEvent,
     ) {
         if let DeviceEvent::MouseMotion { delta } = event {
-            if self.grabbed {
+            if self.grabbed && !self.dead {
                 self.camera.look_delta(
                     delta.0 as f32,
                     delta.1 as f32,

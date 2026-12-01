@@ -56,6 +56,7 @@ impl Renderer {
         camera: &Camera,
         view: &PlayerView,
         stats: &FrameStats,
+        show_scoreboard: bool,
     ) {
         let aspect = width as f32 / height.max(1) as f32;
         let view_projection = camera.view_projection(aspect);
@@ -95,7 +96,30 @@ impl Renderer {
             gl.disable(glow::DEPTH_TEST);
             gl.disable(glow::CULL_FACE);
         }
-        self.draw_hud(gl, width, height, stats);
+        self.draw_hud(gl, width, height, stats, view.health);
+
+        // Vignette roja en esquinas cuando health <= 15.
+        if view.health <= 15.0 {
+            unsafe {
+                gl.enable(glow::BLEND);
+                gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
+            }
+            let alpha = ((15.0 - view.health) / 15.0).clamp(0.0, 1.0) * 0.6;
+            let (w, h) = (width as f32, height as f32);
+            let size = (w.min(h) * 0.35).round();
+            let col = [1.0, 0.0, 0.0, alpha];
+            self.hud.begin(w, h);
+            self.hud.rect(0.0, 0.0, size, size, col);
+            self.hud.rect(w - size, 0.0, size, size, col);
+            self.hud.rect(0.0, h - size, size, size, col);
+            self.hud.rect(w - size, h - size, size, size, col);
+            let _ = self.hud.draw(gl);
+            unsafe { gl.disable(glow::BLEND); }
+        }
+
+        if show_scoreboard {
+            self.draw_scoreboard(gl, width, height, view.health);
+        }
     }
 
 
@@ -237,7 +261,7 @@ impl Renderer {
         action
     }
 
-    fn draw_hud(&mut self, gl: &glow::Context, width: u32, height: u32, stats: &FrameStats) {
+    fn draw_hud(&mut self, gl: &glow::Context, width: u32, height: u32, stats: &FrameStats, health: f32) {
         let (w, h) = (width as f32, height as f32);
         self.hud.begin(w, h);
         self.hud.crosshair();
@@ -255,8 +279,81 @@ impl Renderer {
         self.hud
             .text(x, y, pixel, [0.96, 0.98, 1.0, 1.0], &text);
 
+        // Barra de vida esquina inferior izquierda.
+        let px = self.hud.scale();
+        let bar_w = 160.0 * px;
+        let bar_h = 14.0 * px;
+        let bx = 16.0 * px;
+        let by = (height as f32) - (32.0 * px);
+        self.hud.rect(bx, by, bar_w, bar_h, [0.15, 0.15, 0.18, 0.9]);
+        let frac = (health / 100.0).clamp(0.0, 1.0);
+        let fill_col = if health > 60.0 {
+            [0.2, 0.8, 0.3, 0.95]
+        } else if health > 30.0 {
+            [0.85, 0.75, 0.2, 0.95]
+        } else {
+            [0.85, 0.2, 0.2, 0.95]
+        };
+        self.hud.rect(bx, by, bar_w * frac, bar_h, fill_col);
+        let label = format!("HP {:.0}", health);
+        self.hud.text(bx + 4.0 * px, by + 3.0 * px, px, [1.0, 1.0, 1.0, 1.0], &label);
+
         if let Err(err) = self.hud.draw(gl) {
             log::error!("no se pudo dibujar el HUD: {err}");
         }
+    }
+
+    pub fn draw_death_overlay(&mut self, gl: &glow::Context, width: u32, height: u32, revive_allowed: bool, countdown: i32) {
+        let (w, h) = (width as f32, height as f32);
+        unsafe {
+            gl.enable(glow::BLEND);
+            gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
+        }
+        self.hud.begin(w, h);
+        let px = self.hud.scale();
+        let bar_h = (h * 0.12).round().max(1.0);
+        self.hud.rect(0.0, 0.0, w, bar_h, [0.0, 0.0, 0.0, 1.0]);
+        self.hud.rect(0.0, h - bar_h, w, bar_h, [0.0, 0.0, 0.0, 1.0]);
+
+        if revive_allowed {
+            let text = format!("Pulsa Cualquer tecla para revivir. ({}s) <-- AUTO", countdown);
+            let text_px = px * 1.5;
+            let tw = text.len() as f32 * 6.0 * text_px;
+            let x = (w - tw) * 0.5;
+            let y = h * 0.5 - (7.0 * text_px) * 0.5;
+            self.hud.text(x, y, text_px, [1.0, 1.0, 1.0, 1.0], &text);
+        }
+
+        let _ = self.hud.draw(gl);
+        unsafe { gl.disable(glow::BLEND); }
+    }
+
+    fn draw_scoreboard(&mut self, gl: &glow::Context, width: u32, height: u32, health: f32) {
+        unsafe {
+            gl.enable(glow::BLEND);
+            gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
+        }
+        let (w, h) = (width as f32, height as f32);
+        self.hud.begin(w, h);
+        let px = self.hud.scale();
+        let panel_w = 360.0 * px;
+        let panel_h = 120.0 * px;
+        let bx = (w - panel_w) * 0.5;
+        let by = (h - panel_h) * 0.5;
+        self.hud.rect(bx, by, panel_w, panel_h, [0.05, 0.08, 0.12, 0.85]);
+        let title = "SCOREBOARD";
+        let tw = title.len() as f32 * 6.0 * px * 1.5;
+        self.hud.text(bx + (panel_w - tw) * 0.5, by + 8.0 * px, px * 1.5, [0.9, 0.95, 1.0, 1.0], title);
+        // header
+        self.hud.text(bx + 12.0 * px, by + 32.0 * px, px, [0.7, 0.75, 0.85, 1.0], "Jugador");
+        self.hud.text(bx + 180.0 * px, by + 32.0 * px, px, [0.7, 0.75, 0.85, 1.0], "Vida");
+        self.hud.text(bx + 260.0 * px, by + 32.0 * px, px, [0.7, 0.75, 0.85, 1.0], "Ping");
+        // row local
+        self.hud.text(bx + 12.0 * px, by + 52.0 * px, px, [1.0, 1.0, 1.0, 1.0], "Jugador");
+        let hp = format!("{:.0}", health);
+        self.hud.text(bx + 180.0 * px, by + 52.0 * px, px, [1.0, 1.0, 1.0, 1.0], &hp);
+        self.hud.text(bx + 260.0 * px, by + 52.0 * px, px, [1.0, 1.0, 1.0, 1.0], "--");
+        let _ = self.hud.draw(gl);
+        unsafe { gl.disable(glow::BLEND); }
     }
 }

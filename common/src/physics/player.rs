@@ -56,6 +56,8 @@ pub struct PlayerState {
     pub sliding: bool,
     /// Tiempo de deslizamiento restante (segundos).
     pub slide_timer: f32,
+    /// Vida del jugador.
+    pub health: f32,
 }
 
 impl PlayerState {
@@ -68,6 +70,7 @@ impl PlayerState {
             eye_height: PLAYER_EYE_HEIGHT,
             sliding: false,
             slide_timer: 0.0,
+            health: 100.0,
         }
     }
 

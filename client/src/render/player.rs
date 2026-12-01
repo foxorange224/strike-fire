@@ -110,6 +110,8 @@ pub struct PlayerView {
     pub slide: f32,
     /// En primera persona no se dibuja el cuerpo (solo la mano).
     pub first_person: bool,
+    /// Vida del jugador (para HUD).
+    pub health: f32,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
