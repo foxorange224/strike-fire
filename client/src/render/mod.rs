@@ -137,7 +137,7 @@ void main() {
             // estuviera en profundidad, una pared pegada la taparía.
             unsafe { gl.disable(glow::DEPTH_TEST) };
             self.player
-                .draw_hand(gl, &view_projection, camera, view.walk_phase, view.walk_amount, view.crouch);
+                .draw_hand(gl, &view_projection, camera, view.walk_phase, view.walk_amount, view.crouch, melee_flash);
         } else {
             self.player.draw(gl, &view_projection, view);
         }
@@ -166,21 +166,25 @@ void main() {
         // Minimapa: se dibuja despues del HUD, usando world y posicion/yaw del jugador.
         self.draw_minimap(gl, width, height, view, settings, server_mode);
 
-        // Vignette roja en esquinas cuando health <= 15.
+        // Vignette roja de pantalla completa cuando health <= 15.
         if view.health <= 15.0 {
             unsafe {
                 gl.enable(glow::BLEND);
                 gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
             }
-            let alpha = ((15.0 - view.health) / 15.0).clamp(0.0, 1.0) * 0.6;
+            let alpha = ((15.0 - view.health) / 15.0).clamp(0.0, 1.0) * 0.7;
             let (w, h) = (width as f32, height as f32);
-            let size = (w.min(h) * 0.35).round();
+            let t = 80.0_f32;
             let col = [1.0, 0.0, 0.0, alpha];
+            let soft = [1.0, 0.0, 0.0, alpha * 0.15];
             self.hud.begin(w, h);
-            self.hud.rect(0.0, 0.0, size, size, col);
-            self.hud.rect(w - size, 0.0, size, size, col);
-            self.hud.rect(0.0, h - size, size, size, col);
-            self.hud.rect(w - size, h - size, size, size, col);
+            // tiras en los 4 bordes
+            self.hud.rect(0.0, 0.0, w, t, col);
+            self.hud.rect(0.0, h - t, w, t, col);
+            self.hud.rect(0.0, 0.0, t, h, col);
+            self.hud.rect(w - t, 0.0, t, h, col);
+            // overlay central suave
+            self.hud.rect(0.0, 0.0, w, h, soft);
             let _ = self.hud.draw(gl);
             unsafe { gl.disable(glow::BLEND); }
         }
@@ -606,16 +610,10 @@ void main() {
         action
     }
 
-    fn draw_hud(&mut self, gl: &glow::Context, width: u32, height: u32, stats: &FrameStats, health: f32, melee_flash: f32) {
+    fn draw_hud(&mut self, gl: &glow::Context, width: u32, height: u32, stats: &FrameStats, health: f32, _melee_flash: f32) {
         let (w, h) = (width as f32, height as f32);
         self.hud.begin(w, h);
         self.hud.crosshair();
-        if melee_flash > 0.0 {
-            let s = self.hud.scale();
-            let (cx, cy) = (w * 0.5, h * 0.5);
-            let sz = 12.0 * s;
-            self.hud.rect(cx - sz * 0.5, cy - sz * 0.5, sz, sz, [1.0, 0.3, 0.2, melee_flash]);
-        }
 
         let pixel = self.hud.scale();
         let (x, y) = (16.0 * pixel, 16.0 * pixel);

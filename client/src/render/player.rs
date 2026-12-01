@@ -275,6 +275,7 @@ impl PlayerModel {
         walk_phase: f32,
         walk_amount: f32,
         crouch: f32,
+        melee_flash: f32,
     ) {
         let sway = walk_phase.sin() * walk_amount;
         let bounce = (walk_phase * 2.0).sin().abs() * walk_amount;
@@ -299,15 +300,20 @@ impl PlayerModel {
         let sneak = self.hand_crouch_smooth;
         let sneak_offset = Vec3::new(-0.04 * sneak, -0.08 * sneak, 0.06 * sneak);
 
+        let melee = melee_flash.clamp(0.0, 1.0);
+        let melee_offset = Vec3::new(0.0, -0.18 * melee, -0.22 * melee);
+        let melee_pitch = 1.0 * melee;
+
         let pos = HAND_BASE_POS
             + Vec3::new(bob_x, bob_y, 0.0)
             + sneak_offset
+            + melee_offset
             + Vec3::new(self.hand_sway.x * 0.004, self.hand_sway.y * 0.004, 0.0);
 
         let scale = Vec3::new(0.085, 0.0625, 0.085);
         let local = Mat4::from_translation(pos)
             * Mat4::from_rotation_y(HAND_YAW + self.hand_sway.x * 0.012)
-            * Mat4::from_rotation_x(HAND_PITCH + self.hand_sway.y * 0.012)
+            * Mat4::from_rotation_x(HAND_PITCH + self.hand_sway.y * 0.012 + melee_pitch)
             * Mat4::from_rotation_z(HAND_ROLL)
             * Mat4::from_scale(scale)
             * Mat4::from_translation(-HAND_SHOULDER);
