@@ -159,6 +159,50 @@ impl FrameStats {
     }
 }
 
+
+#[derive(Debug, Clone)]
+pub struct Grenade {
+    pub id: u32,
+    pub pos: glam::Vec3,
+    pub vel: glam::Vec3,
+    pub fuse: f32,
+    pub exploded: bool,
+    pub flash: f32,
+}
+
+impl Grenade {
+    pub fn new(id: u32, origin: glam::Vec3, dir: glam::Vec3) -> Self {
+        Self {
+            id,
+            pos: origin,
+            vel: dir * 12.0 + glam::Vec3::Y * 4.0,
+            fuse: 3.0,
+            exploded: false,
+            flash: 0.0,
+        }
+    }
+
+    pub fn step(&mut self, dt: f32) {
+        if self.exploded {
+            self.flash = (self.flash - dt).max(0.0);
+            return;
+        }
+        self.vel.y -= 20.0 * dt;
+        self.pos += self.vel * dt;
+        if self.pos.y < 0.1 {
+            self.pos.y = 0.1;
+            self.vel.y = 0.0;
+            self.vel.x *= 0.85;
+            self.vel.z *= 0.85;
+        }
+        self.fuse -= dt;
+        if self.fuse <= 0.0 {
+            self.exploded = true;
+            self.flash = 0.5;
+        }
+    }
+}
+
 pub struct App {
     gl_window: Option<GlWindow>,
     renderer: Option<Renderer>,
@@ -209,6 +253,13 @@ pub struct App {
     pub death_revive_allowed: bool,
     pub death_countdown: f32,
     pub death_cam_dist: f32,
+    pub grenades: Vec<Grenade>,
+    pub next_grenade_id: u32,
+    pub melee_flash: f32,
+    pub explosion_flash: f32,
+    pub camera_shake: f32,
+    pub shake_timer: f32,
+    pub net: Option<crate::net::NetClient>,
 }
 
 impl App {
@@ -262,6 +313,13 @@ impl App {
             death_revive_allowed: false,
             death_countdown: 3.0,
             death_cam_dist: 0.0,
+            grenades: Vec::new(),
+            next_grenade_id: 1,
+            melee_flash: 0.0,
+            explosion_flash: 0.0,
+            camera_shake: 0.0,
+            shake_timer: 0.0,
+            net: None,
         }
     }
 
@@ -515,6 +573,16 @@ impl App {
                     self.die();
                 }
             }
+            KeyCode::KeyF => {
+                if self.app_state == AppState::Playing && !self.dead {
+                    self.do_melee();
+                }
+            }
+            KeyCode::KeyG => {
+                if self.app_state == AppState::Playing && !self.dead {
+                    self.throw_grenade();
+                }
+            }
             _ => {}
         }
     }
@@ -557,6 +625,16 @@ impl App {
 
     fn render_loading(&mut self) {
         if self.grabbed { self.release_cursor(); }
+        if self.shake_timer > 0.0 {
+            let amp = self.camera_shake * (self.shake_timer / 0.5).max(0.0);
+            self.camera.position += Vec3::new(
+                (self.shake_timer * 97.0).sin() * amp,
+                (self.shake_timer * 131.0).cos() * amp * 0.5,
+                (self.shake_timer * 71.0).sin() * amp * 0.5,
+            );
+            self.shake_timer = (self.shake_timer - frame_dt).max(0.0);
+        }
+
         let (width, height) = self.size;
         let Some(gl_window) = self.gl_window.as_ref() else { return; };
         let Some(renderer) = self.renderer.as_mut() else { return; };
@@ -670,6 +748,7 @@ impl App {
         self.death_revive_allowed = false;
         self.death_countdown = 3.0;
         self.death_cam_dist = 0.0;
+        self.grenades.clear();
     }
 
     fn die(&mut self) {
@@ -695,6 +774,45 @@ impl App {
         self.death_revive_allowed = false;
         self.death_countdown = 3.0;
         self.death_cam_dist = 0.0;
+    }
+
+    fn do_melee(&mut self) {
+        let origin = self.player.eye_position();
+        let dir = self.camera.forward();
+        // raycast corto contra bloques
+        let mut hit = false;
+        for i in 0..31 {
+            let t = i as f32 / 10.0;
+            let p = origin + dir * t;
+            for block in &self.world.blocks {
+                if p.x >= block.min.x && p.x <= block.max.x
+                    && p.y >= block.min.y && p.y <= block.max.y
+                    && p.z >= block.min.z && p.z <= block.max.z
+                {
+                    hit = true;
+                    break;
+                }
+            }
+            if hit { break; }
+        }
+        self.melee_flash = 0.25;
+        if hit {
+            self.player.health = (self.player.health - 10.0).max(0.0);
+        }
+        if let Some(net) = &self.net {
+            net.send_melee(origin, dir);
+        }
+    }
+
+    fn throw_grenade(&mut self) {
+        let origin = self.player.eye_position();
+        let dir = self.camera.forward();
+        let id = self.next_grenade_id;
+        self.next_grenade_id += 1;
+        self.grenades.push(Grenade::new(id, origin, dir));
+        if let Some(net) = &self.net {
+            net.send_grenade(origin, dir);
+        }
     }
 
     fn render_frame(&mut self) {
@@ -782,6 +900,27 @@ impl App {
         // Animación: la fase avanza con la distancia recorrida, la amplitud se
         // suaviza para que el ciclo no salte al frenar o despegar.
         let frame_dt = frame_dt as f32;
+
+        if self.app_state == AppState::Playing {
+            for g in &mut self.grenades {
+                let was = g.exploded;
+                g.step(frame_dt);
+                if !was && g.exploded {
+                    self.explosion_flash = 1.0;
+                    self.shake_timer = 0.5;
+                    self.camera_shake = 0.5;
+                    let dist = (self.player.position - g.pos).length();
+                    if dist <= 5.0 {
+                        let dmg = 60.0 * (1.0 - dist / 5.0);
+                        self.player.health = (self.player.health - dmg).max(0.0);
+                    }
+                }
+            }
+            self.grenades.retain(|g| !(g.exploded && g.flash <= 0.0));
+        }
+        self.melee_flash = (self.melee_flash - frame_dt * 4.0).max(0.0);
+        self.explosion_flash = (self.explosion_flash - frame_dt * 2.0).max(0.0);
+
         let speed = self.player.horizontal_speed();
         let target_amount = if self.player.on_ground {
             (speed / WALK_SPEED).clamp(0.0, 1.35)
@@ -908,6 +1047,7 @@ impl App {
         }
 
         let show_scoreboard = self.input.is_down(KeyCode::Tab);
+        let grenade_positions: Vec<glam::Vec3> = self.grenades.iter().map(|g| g.pos).collect();
         renderer.frame(
             &gl_window.gl,
             width,
@@ -918,6 +1058,9 @@ impl App {
             show_scoreboard,
             &self.settings,
             self.server_mode,
+            &grenade_positions,
+            self.melee_flash,
+            self.explosion_flash,
         );
 
         if self.dead {
@@ -1035,7 +1178,9 @@ impl ApplicationHandler for App {
                 button: winit::event::MouseButton::Left,
                 ..
             } => {
-                if self.app_state != AppState::Playing || !self.grabbed {
+                if self.app_state == AppState::Playing && self.grabbed && !self.dead {
+                    self.do_melee();
+                } else if self.app_state != AppState::Playing || !self.grabbed {
                     if self.menu_cooldown <= 0.0 {
                         self.menu_clicked = true;
                     }

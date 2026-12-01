@@ -35,6 +35,9 @@ pub struct Renderer {
     world: world::WorldRenderer,
     world_data: World,
     player: player::PlayerModel,
+    grenade_shader: gl::Shader,
+    grenade_vbo: glow::Buffer,
+    u_vp_grenade: glow::UniformLocation,
 }
 
 impl Renderer {
@@ -43,12 +46,35 @@ impl Renderer {
         let sky = sky::Sky::new(gl, SKY_TOP, SKY_HORIZON)?;
         let world_renderer = world::WorldRenderer::new(gl, world)?;
         let player = player::PlayerModel::new(gl)?;
+        let grenade_shader = gl::Shader::new(
+            gl,
+            r#"#version 120
+uniform mat4 u_vp;
+attribute vec3 a_pos;
+attribute vec3 a_color;
+varying vec3 v_color;
+void main() {
+    v_color = a_color;
+    gl_Position = u_vp * vec4(a_pos, 1.0);
+}"#,
+            r#"#version 120
+varying vec3 v_color;
+void main() {
+    gl_FragColor = vec4(v_color, 1.0);
+}"#,
+            &["a_pos", "a_color"],
+        )?;
+        let u_vp_grenade = grenade_shader.uniform(gl, "u_vp")?;
+        let grenade_vbo = unsafe { gl.create_buffer()? };
         Ok(Self {
             hud,
             sky,
             world: world_renderer,
             world_data: world.clone(),
             player,
+            grenade_shader,
+            grenade_vbo,
+            u_vp_grenade,
         })
     }
 
@@ -63,6 +89,9 @@ impl Renderer {
         show_scoreboard: bool,
         settings: &Settings,
         server_mode: GameMode,
+        grenades: &[glam::Vec3],
+        melee_flash: f32,
+        explosion_flash: f32,
     ) {
         let aspect = width as f32 / height.max(1) as f32;
         let view_projection = camera.view_projection(aspect);
@@ -98,11 +127,26 @@ impl Renderer {
             self.player.draw(gl, &view_projection, view);
         }
 
+        // Granadas.
+        self.draw_grenades(gl, &view_projection, grenades);
+
         unsafe {
             gl.disable(glow::DEPTH_TEST);
             gl.disable(glow::CULL_FACE);
         }
-        self.draw_hud(gl, width, height, stats, view.health);
+        self.draw_hud(gl, width, height, stats, view.health, melee_flash);
+
+        // Flash de explosion.
+        if explosion_flash > 0.0 {
+            unsafe {
+                gl.enable(glow::BLEND);
+                gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
+            }
+            self.hud.begin(width as f32, height as f32);
+            self.hud.rect(0.0, 0.0, width as f32, height as f32, [1.0, 1.0, 1.0, explosion_flash * 0.7]);
+            let _ = self.hud.draw(gl);
+            unsafe { gl.disable(glow::BLEND); }
+        }
 
         // Minimapa: se dibuja despues del HUD, usando world y posicion/yaw del jugador.
         self.draw_minimap(gl, width, height, view, settings, server_mode);
@@ -131,6 +175,51 @@ impl Renderer {
         }
     }
 
+
+
+    pub fn draw_grenades(&mut self, gl: &glow::Context, view_projection: &glam::Mat4, grenades: &[glam::Vec3]) {
+        if grenades.is_empty() { return; }
+        let mut verts: Vec<f32> = Vec::new();
+        for pos in grenades {
+            let s = 0.2_f32;
+            let (x, y, z) = (pos.x, pos.y + 0.2, pos.z);
+            let color = [0.2, 0.8, 0.3];
+            // cube 12 triangles
+            let corners = [
+                [x-s, y-s, z-s], [x+s, y-s, z-s], [x+s, y+s, z-s], [x-s, y+s, z-s],
+                [x-s, y-s, z+s], [x+s, y-s, z+s], [x+s, y+s, z+s], [x-s, y+s, z+s],
+            ];
+            let idx = [
+                (0,1,2),(0,2,3),
+                (4,6,5),(4,7,6),
+                (0,4,5),(0,5,1),
+                (2,6,7),(2,7,3),
+                (0,3,7),(0,7,4),
+                (1,5,6),(1,6,2),
+            ];
+            for (a,b,c) in idx {
+                for ci in [a,b,c] {
+                    verts.extend_from_slice(&corners[ci]);
+                    verts.extend_from_slice(&color);
+                }
+            }
+        }
+        unsafe {
+            self.grenade_shader.bind(gl);
+            gl.uniform_matrix_4_f32_slice(Some(&self.u_vp_grenade), false, &view_projection.to_cols_array());
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.grenade_vbo));
+            gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytemuck::cast_slice(&verts), glow::DYNAMIC_DRAW);
+            let stride = 6 * 4;
+            gl.enable_vertex_attrib_array(0);
+            gl.vertex_attrib_pointer_f32(0, 3, glow::FLOAT, false, stride, 0);
+            gl.enable_vertex_attrib_array(1);
+            gl.vertex_attrib_pointer_f32(1, 3, glow::FLOAT, false, stride, 12);
+            gl.draw_arrays(glow::TRIANGLES, 0, (verts.len() / 6) as i32);
+            gl.disable_vertex_attrib_array(0);
+            gl.disable_vertex_attrib_array(1);
+            gl.bind_buffer(glow::ARRAY_BUFFER, None);
+        }
+    }
 
     pub fn draw_menu(
         &mut self,
@@ -466,10 +555,16 @@ impl Renderer {
         action
     }
 
-    fn draw_hud(&mut self, gl: &glow::Context, width: u32, height: u32, stats: &FrameStats, health: f32) {
+    fn draw_hud(&mut self, gl: &glow::Context, width: u32, height: u32, stats: &FrameStats, health: f32, melee_flash: f32) {
         let (w, h) = (width as f32, height as f32);
         self.hud.begin(w, h);
         self.hud.crosshair();
+        if melee_flash > 0.0 {
+            let s = self.hud.scale();
+            let (cx, cy) = (w * 0.5, h * 0.5);
+            let sz = 12.0 * s;
+            self.hud.rect(cx - sz * 0.5, cy - sz * 0.5, sz, sz, [1.0, 0.3, 0.2, melee_flash]);
+        }
 
         let pixel = self.hud.scale();
         let (x, y) = (16.0 * pixel, 16.0 * pixel);

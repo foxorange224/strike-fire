@@ -1,7 +1,9 @@
 use crate::net::{bind, send_msg, NetEvent};
 use crate::session::SessionTable;
 use sf_common::protocol::{ClientMsg, ServerMsg, Snapshot, PlayerState as NetPlayerState};
+use sf_common::grenade::Grenade;
 use sf_common::world::World;
+use glam::Vec3;
 use sf_common::physics::PlayerState;
 use sf_common::physics::input::InputCommand;
 use sf_common::tick::{FixedStepper, StepInfo};
@@ -20,6 +22,8 @@ pub fn run(bind_addr: SocketAddr) {
     let world = World::test_map();
     let _ = &world;
     let mut sessions = SessionTable::new();
+    let mut grenades: Vec<Grenade> = Vec::new();
+    let mut next_grenade_id: u32 = 1;
     let mut stepper = FixedStepper::new(TICK_HZ, 5);
     let mut last = Instant::now();
     let mut tick: u64 = 0;
@@ -51,6 +55,44 @@ pub fn run(bind_addr: SocketAddr) {
                     ClientMsg::Ping { t } => {
                         send_msg(&handle.socket, from, &ServerMsg::Pong { t });
                     }
+                    ClientMsg::MeleeAttack { origin, dir } => {
+                        // Determinar objetivo más cercano al rayo (simple).
+                        let mut best: Option<(u32, f32)> = None;
+                        for s in sessions.sessions.values() {
+                            if s.addr == from { continue; }
+                            let to = s.state.position + Vec3::Y * 0.9 - origin;
+                            let t = to.dot(dir);
+                            if t < 0.0 || t > 3.0 { continue; }
+                            let closest = origin + dir * t;
+                            let dist = (closest - (s.state.position + Vec3::Y * 0.9)).length();
+                            if dist <= 0.8 {
+                                let cand = (s.id, t);
+                                if best.map(|b| t < b.1).unwrap_or(true) { best = Some(cand); }
+                            }
+                        }
+                        if let Some((target, _)) = best {
+                            if let Some(s) = sessions.sessions.values_mut().find(|s| s.id == target) {
+                                s.state.health = (s.state.health - 25.0).max(0.0);
+                            }
+                            let hit = ServerMsg::MeleeHit { target, dmg: 25.0 };
+                            // broadcast to all
+                            for addr in sessions.sessions.keys().copied().collect::<Vec<_>>() {
+                                send_msg(&handle.socket, addr, &hit);
+                            }
+                        }
+                        let _ = (origin, dir);
+                    }
+                    ClientMsg::ThrowGrenade { origin, dir }
+                    | ClientMsg::GrenadeThrow { origin, dir } => {
+                        let id = next_grenade_id;
+                        next_grenade_id += 1;
+                        let g = Grenade::new(id, origin, dir);
+                        grenades.push(g.clone());
+                        let spawn = ServerMsg::GrenadeSpawn { id, origin, dir };
+                        for addr in sessions.sessions.keys().copied().collect::<Vec<_>>() {
+                            send_msg(&handle.socket, addr, &spawn);
+                        }
+                    }
                 },
             }
         }
@@ -61,6 +103,34 @@ pub fn run(bind_addr: SocketAddr) {
             for s in sessions.sessions.values_mut() {
                 s.state.step(&world, &s.input, 1.0 / TICK_HZ as f32);
             }
+            // simular granadas
+            let mut exploded = Vec::new();
+            for g in grenades.iter_mut() {
+                g.step(1.0 / TICK_HZ as f32);
+                if g.should_explode() {
+                    g.exploded = true;
+                    exploded.push((g.id, g.pos));
+                    // daño en radio
+                    for s in sessions.sessions.values_mut() {
+                        let dist = (s.state.position - g.pos).length();
+                        if dist <= Grenade::EXPLOSION_RADIUS {
+                            let dmg = 60.0 * (1.0 - dist / Grenade::EXPLOSION_RADIUS);
+                            s.state.health = (s.state.health - dmg).max(0.0);
+                        }
+                    }
+                }
+            }
+            for (id, pos) in exploded {
+                let msg = ServerMsg::GrenadeExplode { id, pos };
+                for addr in sessions.sessions.keys().copied().collect::<Vec<_>>() {
+                    send_msg(&handle.socket, addr, &msg);
+                }
+                let msg2 = ServerMsg::GrenadeExplosion { id, pos };
+                for addr in sessions.sessions.keys().copied().collect::<Vec<_>>() {
+                    send_msg(&handle.socket, addr, &msg2);
+                }
+            }
+            grenades.retain(|g| !g.exploded);
             // enviar snapshot
             let players: Vec<NetPlayerState> = sessions.sessions.values().map(|s| NetPlayerState {
                 id: s.id,
@@ -72,7 +142,7 @@ pub fn run(bind_addr: SocketAddr) {
                 sprinting: s.input.sprint,
                 on_ground: s.state.on_ground,
                 eye_height: s.state.eye_height,
-                health: 100.0,
+                health: s.state.health,
             }).collect();
             let snap = ServerMsg::Snapshot(Snapshot {
                 tick,
