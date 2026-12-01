@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io;
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub mouse_sensitivity: f32,
@@ -14,6 +14,7 @@ pub struct Settings {
     pub voice_volume: f32,
     pub voice_threshold: f32,
     pub push_to_talk: bool,
+    pub recent_server: String,
 }
 
 impl Default for Settings {
@@ -26,6 +27,7 @@ impl Default for Settings {
             voice_volume: 1.0,
             voice_threshold: 0.5,
             push_to_talk: false,
+            recent_server: String::new(),
         }
     }
 }

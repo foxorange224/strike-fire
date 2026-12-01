@@ -110,7 +110,7 @@ pub enum AppState {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MenuAction { None, Play, OpenPlay, OpenSettings, Back, CreateServer, FindServer, Quit }
+pub enum MenuAction { None, Play, OpenPlay, OpenSettings, Back, CreateServer, FindServer, Connect, ScanLan, Quit }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MenuScreen {
@@ -119,6 +119,7 @@ pub enum MenuScreen {
     Play,
     Settings,
     CreateServer,
+    FindServer,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -227,6 +228,10 @@ pub struct App {
     pub server_map: String,
     pub server_mode: GameMode,
     server_create_selected: usize,
+    find_servers: Vec<(String, std::net::SocketAddr)>,
+    find_server_selected: usize,
+    find_direct: String,
+    find_scanning: bool,
     mouse_pos: (f32, f32),
     menu_clicked: bool,
     menu_cooldown: f32,
@@ -296,6 +301,10 @@ impl App {
             server_map: "probe_map".to_string(),
             server_mode: GameMode::Ffa,
             server_create_selected: 0,
+            find_servers: Vec::new(),
+            find_server_selected: 0,
+            find_direct: String::new(),
+            find_scanning: false,
             mouse_pos: (0.0, 0.0),
             menu_clicked: false,
             menu_cooldown: 0.0,
@@ -484,6 +493,46 @@ impl App {
             }
         }
 
+        if self.app_state == AppState::Menu
+            && self.menu_screen == MenuScreen::FindServer
+            && event.state == ElementState::Pressed
+            && !event.repeat
+        {
+            match event.physical_key {
+                PhysicalKey::Code(KeyCode::ArrowUp) => {
+                    if self.find_server_selected > 0 {
+                        self.find_server_selected -= 1;
+                    }
+                    return;
+                }
+                PhysicalKey::Code(KeyCode::ArrowDown) => {
+                    let max = self.find_servers.len(); // direct row index = len
+                    if self.find_server_selected < max {
+                        self.find_server_selected += 1;
+                    }
+                    return;
+                }
+                PhysicalKey::Code(KeyCode::KeyR) => {
+                    self.scan_lan();
+                    return;
+                }
+                PhysicalKey::Code(KeyCode::Enter)
+                | PhysicalKey::Code(KeyCode::Space) => {
+                    self.connect_selected_find_server();
+                    return;
+                }
+                PhysicalKey::Code(KeyCode::Backspace) => {
+                    if self.find_server_selected == self.find_servers.len() && !self.find_direct.is_empty() {
+                        self.find_direct.pop();
+                    } else {
+                        self.menu_screen = MenuScreen::Play;
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
+
         // Texto para campos de nombre en la pantalla de creacion.
         if self.app_state == AppState::Menu
             && self.menu_screen == MenuScreen::CreateServer
@@ -499,6 +548,22 @@ impl App {
                             } else {
                                 self.server_map.push(ch);
                             }
+                        }
+                    }
+                    return;
+                }
+            }
+        }
+
+        if self.app_state == AppState::Menu
+            && self.menu_screen == MenuScreen::FindServer
+            && event.state == ElementState::Pressed
+        {
+            if let Some(text) = &event.text {
+                if self.find_server_selected == self.find_servers.len() {
+                    for ch in text.chars() {
+                        if !ch.is_control() {
+                            self.find_direct.push(ch);
                         }
                     }
                     return;
@@ -680,6 +745,17 @@ impl App {
                 &mut self.server_mode,
                 &mut self.server_create_selected,
             )
+        } else if self.menu_screen == MenuScreen::FindServer {
+            renderer.draw_find_server(
+                &gl_window.gl,
+                width,
+                height,
+                self.mouse_pos,
+                self.menu_clicked,
+                &mut self.find_servers,
+                &mut self.find_server_selected,
+                &mut self.find_direct,
+            )
         } else {
             renderer.draw_menu(&gl_window.gl, width, height, self.menu_time, self.mouse_pos, self.menu_screen, self.menu_clicked, &mut self.settings, &mut self.settings_selected)
         };
@@ -693,7 +769,7 @@ impl App {
             MenuAction::Play => { self.app_state = AppState::Loading; self.loading_timer = 0.0; }
             MenuAction::OpenPlay => { self.menu_screen = MenuScreen::Play; }
             MenuAction::OpenSettings => { self.menu_screen = MenuScreen::Settings; }
-            MenuAction::Back => { self.menu_screen = MenuScreen::Main; }
+            MenuAction::Back => { if self.menu_screen == MenuScreen::FindServer { self.menu_screen = MenuScreen::Play; } else { self.menu_screen = MenuScreen::Main; } }
             MenuAction::CreateServer => {
                 if self.menu_screen == MenuScreen::CreateServer {
                     self.start_server();
@@ -701,7 +777,9 @@ impl App {
                     self.menu_screen = MenuScreen::CreateServer;
                 }
             }
-            MenuAction::FindServer => { self.menu_screen = MenuScreen::Play; }
+            MenuAction::FindServer => { self.menu_screen = MenuScreen::FindServer; }
+            MenuAction::Connect => { self.connect_selected_find_server(); }
+            MenuAction::ScanLan => { self.scan_lan(); }
             MenuAction::Quit => { if let Some(gw)=&self.gl_window {} ; std::process::exit(0); }
         }
     }
@@ -725,6 +803,37 @@ impl App {
         }
         self.app_state = AppState::Loading;
         self.loading_timer = 0.0;
+    }
+
+    fn scan_lan(&mut self) {
+        self.find_servers = crate::net::discover_lan(1000);
+        if self.find_server_selected > self.find_servers.len() {
+            self.find_server_selected = self.find_servers.len();
+        }
+    }
+
+    fn connect_addr(&mut self, addr: std::net::SocketAddr) {
+        match crate::net::NetClient::connect(addr) {
+            Ok(nc) => {
+                self.net = Some(nc);
+                self.settings.recent_server = addr.to_string();
+                let _ = self.settings.save();
+                self.app_state = AppState::Loading;
+                self.loading_timer = 0.0;
+            }
+            Err(e) => log::warn!("connect failed: {e}"),
+        }
+    }
+
+    fn connect_selected_find_server(&mut self) {
+        if self.find_server_selected < self.find_servers.len() {
+            let addr = self.find_servers[self.find_server_selected].1;
+            self.connect_addr(addr);
+        } else if !self.find_direct.trim().is_empty() {
+            if let Ok(addr) = self.find_direct.trim().parse::<std::net::SocketAddr>() {
+                self.connect_addr(addr);
+            }
+        }
     }
 
     fn reset_player(&mut self) {

@@ -85,3 +85,38 @@ impl NetClient {
         *self.id.lock().unwrap()
     }
 }
+
+pub const DISCOVERY_PORT: u16 = 27016;
+
+pub fn discover_lan(timeout_ms: u64) -> Vec<(String, std::net::SocketAddr)> {
+    let mut out: Vec<(String, std::net::SocketAddr)> = Vec::new();
+    let sock = match std::net::UdpSocket::bind(format!("0.0.0.0:{}", DISCOVERY_PORT)) {
+        Ok(s) => s,
+        Err(_) => return out,
+    };
+    let _ = sock.set_read_timeout(Some(std::time::Duration::from_millis(timeout_ms)));
+    let mut buf = [0u8; 1024];
+    let start = std::time::Instant::now();
+    while start.elapsed() < std::time::Duration::from_millis(timeout_ms) {
+        match sock.recv_from(&mut buf) {
+            Ok((n, from)) => {
+                let text = String::from_utf8_lossy(&buf[..n]);
+                let parts: Vec<&str> = text.split_whitespace().collect();
+                if parts.len() >= 3 && parts[0] == "STRIKEFIRE_SERVER" {
+                    if let Ok(port) = parts[parts.len() - 1].parse::<u16>() {
+                        let name = parts[1..parts.len() - 1].join(" ");
+                        let addr = std::net::SocketAddr::new(from.ip(), port);
+                        if !out.iter().any(|(_, a)| *a == addr) {
+                            out.push((name, addr));
+                        }
+                    }
+                }
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut => {
+                break;
+            }
+            Err(_) => break,
+        }
+    }
+    out
+}

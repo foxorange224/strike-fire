@@ -321,6 +321,9 @@ void main() {
             MenuScreen::CreateServer => {
                 // handled below
             }
+            MenuScreen::FindServer => {
+                // handled below
+            }
             MenuScreen::Pause => {
                 hud.text(cx - 120.0 * px, h * 0.35, px, [0.8, 0.8, 0.8, 1.0], "Ajustes (proximamente)");
                 buttons.push(("VOLVER", MenuAction::Back, 0.0));
@@ -812,6 +815,115 @@ void main() {
         let _ = self.hud.draw(gl);
         unsafe { gl.disable(glow::BLEND); }
     }
+    pub fn draw_find_server(
+        &mut self,
+        gl: &glow::Context,
+        width: u32,
+        height: u32,
+        mouse: (f32, f32),
+        clicked: bool,
+        servers: &mut Vec<(String, std::net::SocketAddr)>,
+        selected: &mut usize,
+        direct: &mut String,
+    ) -> MenuAction {
+        let hud = &mut self.hud;
+        hud.begin(width as f32, height as f32);
+        unsafe {
+            gl.enable(glow::BLEND);
+            gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
+        }
+        let px = hud.scale();
+        let (w, h) = (width as f32, height as f32);
+        let cx = w * 0.5;
+
+        let title = "BUSCAR SERVIDOR";
+        let tw = title.len() as f32 * 6.0 * px * 2.0;
+        hud.text(cx - tw * 0.5, h * 0.12, px * 2.0, [0.9, 0.95, 1.0, 1.0], title);
+
+        let mut action = MenuAction::None;
+        let list_w = 520.0 * px;
+        let lx = cx - list_w * 0.5;
+        let row_h = 36.0 * px;
+        let row_gap = 6.0 * px;
+        let start_y = h * 0.22;
+        let max_rows = 8usize;
+        let n = servers.len().min(max_rows);
+
+        // Server list
+        if servers.is_empty() {
+            hud.text(lx, start_y, px * 1.2, [0.7, 0.7, 0.7, 1.0], "Sin servidores. Pulsa BUSCAR LAN.");
+        }
+        for i in 0..n {
+            let ry = start_y + i as f32 * (row_h + row_gap);
+            let hover = mouse.0 >= lx && mouse.0 <= lx + list_w && mouse.1 >= ry && mouse.1 <= ry + row_h;
+            if clicked && hover {
+                *selected = i;
+            }
+            let bg = if i == *selected { [0.25, 0.35, 0.55, 0.9] } else { [0.12, 0.16, 0.22, 0.85] };
+            hud.rect(lx, ry, list_w, row_h, bg);
+            let label = format!("{}  -  {}", servers[i].0, servers[i].1);
+            hud.text(lx + 10.0 * px, ry + row_h * 0.28, px * 1.1, [0.9, 0.95, 1.0, 1.0], &label);
+        }
+
+        // Direct IP row
+        let direct_idx = servers.len();
+        let direct_y = start_y + n as f32 * (row_h + row_gap) + 8.0 * px;
+        let direct_hover = mouse.0 >= lx && mouse.0 <= lx + list_w && mouse.1 >= direct_y && mouse.1 <= direct_y + row_h;
+        if clicked && direct_hover {
+            *selected = direct_idx;
+        }
+        let dbg = if *selected == direct_idx { [0.25, 0.35, 0.55, 0.9] } else { [0.12, 0.16, 0.22, 0.85] };
+        hud.rect(lx, direct_y, list_w, row_h, dbg);
+        let dlabel = if direct.is_empty() { "IP:puerto directo (ej. 127.0.0.1:27015)".to_string() } else { format!("IP:puerto: {}", direct) };
+        hud.text(lx + 10.0 * px, direct_y + row_h * 0.28, px * 1.1, [1.0, 0.9, 0.5, 1.0], &dlabel);
+
+        // Buttons
+        let btn_w = 200.0 * px;
+        let btn_h = 40.0 * px;
+        let gap = 12.0 * px;
+        let by = direct_y + row_h + 16.0 * px;
+        // Scan
+        let sx = cx - btn_w - gap * 0.5;
+        let scan_hover = mouse.0 >= sx && mouse.0 <= sx + btn_w && mouse.1 >= by && mouse.1 <= by + btn_h;
+        hud.rect(sx, by, btn_w, btn_h, if scan_hover { [0.3, 0.5, 0.8, 0.9] } else { [0.15, 0.2, 0.3, 0.8] });
+        let sl = "BUSCAR LAN";
+        let slw = sl.len() as f32 * 6.0 * px * 1.3;
+        hud.text(sx + (btn_w - slw) * 0.5, by + btn_h * 0.3, px * 1.3, [1.0, 1.0, 1.0, 1.0], sl);
+        if clicked && scan_hover {
+            action = MenuAction::ScanLan;
+        }
+        // Connect
+        let conn_x = cx + gap * 0.5;
+        let conn_hover = mouse.0 >= conn_x && mouse.0 <= conn_x + btn_w && mouse.1 >= by && mouse.1 <= by + btn_h;
+        hud.rect(conn_x, by, btn_w, btn_h, if conn_hover { [0.3, 0.6, 0.4, 0.95] } else { [0.18, 0.35, 0.25, 0.9] });
+        let cl = "CONECTAR";
+        let clw = cl.len() as f32 * 6.0 * px * 1.3;
+        hud.text(conn_x + (btn_w - clw) * 0.5, by + btn_h * 0.3, px * 1.3, [1.0, 1.0, 1.0, 1.0], cl);
+        if clicked && conn_hover {
+            action = MenuAction::Connect;
+        }
+        // Back
+        let back_y = by + btn_h + gap;
+        let bx = cx - btn_w * 0.5;
+        let back_hover = mouse.0 >= bx && mouse.0 <= bx + btn_w && mouse.1 >= back_y && mouse.1 <= back_y + btn_h;
+        hud.rect(bx, back_y, btn_w, btn_h, if back_hover { [0.3, 0.5, 0.8, 0.9] } else { [0.15, 0.2, 0.3, 0.8] });
+        let bl = "VOLVER";
+        let blw = bl.len() as f32 * 6.0 * px * 1.3;
+        hud.text(bx + (btn_w - blw) * 0.5, back_y + btn_h * 0.3, px * 1.3, [1.0, 1.0, 1.0, 1.0], bl);
+        if clicked && back_hover {
+            action = MenuAction::Back;
+        }
+
+        // hint
+        hud.text(lx, back_y + btn_h + 8.0 * px, px * 1.0, [0.6, 0.6, 0.6, 1.0], "R: buscar LAN. Enter: conectar. Backspace: volver.");
+
+        if let Err(e) = hud.draw(gl) {
+            log::error!("hud: {e}");
+        }
+        unsafe { gl.disable(glow::BLEND); }
+        action
+    }
+
 }
 
 fn draw_minimap_line(hud: &mut hud::Hud, x0: f32, y0: f32, x1: f32, y1: f32, thickness: f32, color: [f32; 4]) {
@@ -825,3 +937,4 @@ fn draw_minimap_line(hud: &mut hud::Hud, x0: f32, y0: f32, x1: f32, y1: f32, thi
         hud.rect(x - thickness * 0.5, y - thickness * 0.5, thickness, thickness, color);
     }
 }
+

@@ -11,7 +11,7 @@ use sf_common::consts::TICK_HZ;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
-pub fn run(bind_addr: SocketAddr) {
+pub fn run(bind_addr: SocketAddr, name: String) {
     let handle = match bind(bind_addr) {
         Ok(h) => h,
         Err(e) => {
@@ -27,6 +27,7 @@ pub fn run(bind_addr: SocketAddr) {
     let mut stepper = FixedStepper::new(TICK_HZ, 5);
     let mut last = Instant::now();
     let mut tick: u64 = 0;
+    let mut last_broadcast = Instant::now() - Duration::from_secs(10);
     log::info!("servidor UDP escuchando en {bind_addr}");
     loop {
         let now = Instant::now();
@@ -152,6 +153,13 @@ pub fn run(bind_addr: SocketAddr) {
             for addr in sessions.sessions.keys().copied().collect::<Vec<_>>() {
                 send_msg(&handle.socket, addr, &snap);
             }
+        }
+
+        // broadcast de descubrimiento LAN cada 2s
+        if last_broadcast.elapsed() >= Duration::from_secs(2) {
+            last_broadcast = Instant::now();
+            let msg = format!("STRIKEFIRE_SERVER {} {}", name, bind_addr.port());
+            let _ = handle.socket.send_to(msg.as_bytes(), "255.255.255.255:27016");
         }
 
         std::thread::sleep(Duration::from_millis(1));

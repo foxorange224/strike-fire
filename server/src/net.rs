@@ -15,6 +15,7 @@ pub struct NetHandle {
 pub fn bind(addr: SocketAddr) -> std::io::Result<NetHandle> {
     let socket = UdpSocket::bind(addr)?;
     socket.set_nonblocking(true)?;
+    let _ = socket.set_broadcast(true);
     let (tx, rx) = bounded(4096);
     let sock = socket.try_clone()?;
     std::thread::spawn(move || {
