@@ -117,6 +117,22 @@ pub enum MenuScreen {
     Pause,
     Play,
     Settings,
+    CreateServer,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GameMode {
+    Ffa,
+    Teams,
+}
+
+impl GameMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            GameMode::Ffa => "Todos contra todos",
+            GameMode::Teams => "Por dos equipos",
+        }
+    }
 }
 
 /// Estadísticas que consume el HUD.
@@ -161,6 +177,11 @@ pub struct App {
     menu_screen: MenuScreen,
     settings: Settings,
     settings_selected: usize,
+    pub server_name: String,
+    pub server_max_players: u32,
+    pub server_map: String,
+    pub server_mode: GameMode,
+    server_create_selected: usize,
     mouse_pos: (f32, f32),
     menu_clicked: bool,
     menu_cooldown: f32,
@@ -216,6 +237,11 @@ impl App {
             menu_screen: MenuScreen::Main,
             settings,
             settings_selected: 0,
+            server_name: "Strike Fire Server".to_string(),
+            server_max_players: 10,
+            server_map: "probe_map".to_string(),
+            server_mode: GameMode::Ffa,
+            server_create_selected: 0,
             mouse_pos: (0.0, 0.0),
             menu_clicked: false,
             menu_cooldown: 0.0,
@@ -304,6 +330,116 @@ impl App {
                     return;
                 }
                 _ => {}
+            }
+        }
+
+        if self.app_state == AppState::Menu
+            && self.menu_screen == MenuScreen::CreateServer
+            && event.state == ElementState::Pressed
+            && !event.repeat
+        {
+            match event.physical_key {
+                PhysicalKey::Code(KeyCode::ArrowUp) => {
+                    if self.server_create_selected > 0 {
+                        self.server_create_selected -= 1;
+                    }
+                    return;
+                }
+                PhysicalKey::Code(KeyCode::ArrowDown) => {
+                    if self.server_create_selected + 1 < 4 {
+                        self.server_create_selected += 1;
+                    }
+                    return;
+                }
+                PhysicalKey::Code(KeyCode::ArrowLeft) => {
+                    match self.server_create_selected {
+                        1 => {
+                            self.server_max_players = self.server_max_players.saturating_sub(1).max(1);
+                        }
+                        3 => {
+                            self.server_mode = match self.server_mode {
+                                GameMode::Ffa => GameMode::Teams,
+                                GameMode::Teams => GameMode::Ffa,
+                            };
+                        }
+                        _ => {}
+                    }
+                    return;
+                }
+                PhysicalKey::Code(KeyCode::ArrowRight)
+                | PhysicalKey::Code(KeyCode::Equal)
+                | PhysicalKey::Code(KeyCode::NumpadAdd) => {
+                    match self.server_create_selected {
+                        1 => {
+                            self.server_max_players = (self.server_max_players + 1).min(64);
+                        }
+                        3 => {
+                            self.server_mode = match self.server_mode {
+                                GameMode::Ffa => GameMode::Teams,
+                                GameMode::Teams => GameMode::Ffa,
+                            };
+                        }
+                        _ => {}
+                    }
+                    return;
+                }
+                PhysicalKey::Code(KeyCode::Minus)
+                | PhysicalKey::Code(KeyCode::NumpadSubtract) => {
+                    if self.server_create_selected == 1 {
+                        self.server_max_players = self.server_max_players.saturating_sub(1).max(1);
+                    }
+                    return;
+                }
+                PhysicalKey::Code(KeyCode::Enter)
+                | PhysicalKey::Code(KeyCode::Space) => {
+                    self.start_server();
+                    return;
+                }
+                PhysicalKey::Code(KeyCode::Backspace) => {
+                    match self.server_create_selected {
+                        0 => {
+                            if !self.server_name.is_empty() {
+                                self.server_name.pop();
+                            } else {
+                                self.menu_screen = MenuScreen::Play;
+                            }
+                        }
+                        2 => {
+                            if !self.server_map.is_empty() {
+                                self.server_map.pop();
+                            } else {
+                                self.menu_screen = MenuScreen::Play;
+                            }
+                        }
+                        _ => {
+                            self.menu_screen = MenuScreen::Play;
+                        }
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        // Texto para campos de nombre en la pantalla de creacion.
+        if self.app_state == AppState::Menu
+            && self.menu_screen == MenuScreen::CreateServer
+            && event.state == ElementState::Pressed
+        {
+            if let Some(text) = &event.text {
+                let field = self.server_create_selected;
+                if field == 0 || field == 2 {
+                    for ch in text.chars() {
+                        if !ch.is_control() {
+                            if field == 0 {
+                                self.server_name.push(ch);
+                            } else {
+                                self.server_map.push(ch);
+                            }
+                        }
+                    }
+                    return;
+                }
             }
         }
 
@@ -458,7 +594,22 @@ impl App {
         // Accedemos via renderer.hud? Renderer has hud field (pub?).
         // Renderer.hud is private. Instead draw through renderer? Need public accessor.
         // We'll add a public method on Renderer: draw_menu(gl, w, h, mouse, screen, clicked) -> chosen action.
-        let action = renderer.draw_menu(&gl_window.gl, width, height, self.mouse_pos, self.menu_screen, self.menu_clicked, &mut self.settings, &mut self.settings_selected);
+        let action = if self.menu_screen == MenuScreen::CreateServer {
+            renderer.draw_create_server(
+                &gl_window.gl,
+                width,
+                height,
+                self.mouse_pos,
+                self.menu_clicked,
+                &mut self.server_name,
+                &mut self.server_max_players,
+                &mut self.server_map,
+                &mut self.server_mode,
+                &mut self.server_create_selected,
+            )
+        } else {
+            renderer.draw_menu(&gl_window.gl, width, height, self.mouse_pos, self.menu_screen, self.menu_clicked, &mut self.settings, &mut self.settings_selected)
+        };
         if action != MenuAction::None {
             self.menu_clicked = false;
             self.menu_cooldown = 0.5;
@@ -470,12 +621,38 @@ impl App {
             MenuAction::OpenPlay => { self.menu_screen = MenuScreen::Play; }
             MenuAction::OpenSettings => { self.menu_screen = MenuScreen::Settings; }
             MenuAction::Back => { self.menu_screen = MenuScreen::Main; }
-            MenuAction::CreateServer => { self.app_state = AppState::Loading; self.loading_timer = 0.0; }
+            MenuAction::CreateServer => {
+                if self.menu_screen == MenuScreen::CreateServer {
+                    self.start_server();
+                } else {
+                    self.menu_screen = MenuScreen::CreateServer;
+                }
+            }
             MenuAction::FindServer => { self.menu_screen = MenuScreen::Play; }
             MenuAction::Quit => { if let Some(gw)=&self.gl_window {} ; std::process::exit(0); }
         }
     }
 
+
+    fn start_server(&mut self) {
+        log::info!(
+            "CREAR SERVIDOR: name={} max_players={} map={} mode={}",
+            self.server_name, self.server_max_players, self.server_map, self.server_mode.label()
+        );
+        for candidate in ["target/debug/sf-server", "target/release/sf-server", "sf-server"] {
+            if std::path::Path::new(candidate).exists() {
+                match std::process::Command::new(candidate).spawn() {
+                    Ok(_) => {
+                        log::info!("servidor lanzado: {candidate}");
+                        break;
+                    }
+                    Err(err) => log::warn!("no se pudo lanzar {candidate}: {err}"),
+                }
+            }
+        }
+        self.app_state = AppState::Loading;
+        self.loading_timer = 0.0;
+    }
 
     fn reset_player(&mut self) {
         let spawn = self.world.spawn();

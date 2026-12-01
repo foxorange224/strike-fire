@@ -18,6 +18,7 @@ use sf_common::world::World;
 use crate::app::FrameStats;
 use crate::app::MenuAction;
 use crate::app::MenuScreen;
+use crate::app::GameMode;
 use crate::view::Camera;
 use crate::settings::Settings;
 
@@ -135,7 +136,7 @@ impl Renderer {
         settings: &mut Settings,
         selected: &mut usize,
     ) -> MenuAction {
-        let mut hud = &mut self.hud;
+        let hud = &mut self.hud;
         hud.begin(width as f32, height as f32);
         unsafe {
             gl.enable(glow::BLEND);
@@ -168,6 +169,9 @@ impl Renderer {
                 buttons.push(("VOLVER", MenuAction::Back, 2.0));
             }
             MenuScreen::Settings => {
+                // handled below
+            }
+            MenuScreen::CreateServer => {
                 // handled below
             }
             MenuScreen::Pause => {
@@ -252,6 +256,132 @@ impl Renderer {
                     action = *act;
                 }
             }
+        }
+
+        if let Err(e) = hud.draw(gl) {
+            log::error!("hud: {e}");
+        }
+        unsafe { gl.disable(glow::BLEND); }
+        action
+    }
+
+    pub fn draw_create_server(
+        &mut self,
+        gl: &glow::Context,
+        width: u32,
+        height: u32,
+        mouse: (f32, f32),
+        clicked: bool,
+        server_name: &mut String,
+        server_max_players: &mut u32,
+        server_map: &mut String,
+        server_mode: &mut GameMode,
+        selected: &mut usize,
+    ) -> MenuAction {
+        let hud = &mut self.hud;
+        hud.begin(width as f32, height as f32);
+        unsafe {
+            gl.enable(glow::BLEND);
+            gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
+        }
+        let px = hud.scale();
+        let (w, h) = (width as f32, height as f32);
+        let cx = w * 0.5;
+
+        let title = "CREAR SERVIDOR";
+        let tw = title.len() as f32 * 6.0 * px * 2.0;
+        hud.text(cx - tw * 0.5, h * 0.16, px * 2.0, [0.9, 0.95, 1.0, 1.0], title);
+
+        let mut action = MenuAction::None;
+        let list_w = 460.0 * px;
+        let lx = cx - list_w * 0.5;
+        let row_h = 40.0 * px;
+        let row_gap = 10.0 * px;
+        let start_y = h * 0.30;
+
+        let labels = ["Nombre servidor", "Max jugadores", "Nombre mapa", "Modo de juego"];
+        for i in 0..4usize {
+            let ry = start_y + i as f32 * (row_h + row_gap);
+            let hover = mouse.0 >= lx && mouse.0 <= lx + list_w && mouse.1 >= ry && mouse.1 <= ry + row_h;
+            if clicked && hover {
+                *selected = i;
+            }
+            let bg = if i == *selected { [0.25, 0.35, 0.55, 0.9] } else { [0.12, 0.16, 0.22, 0.85] };
+            hud.rect(lx, ry, list_w, row_h, bg);
+            hud.text(lx + 10.0 * px, ry + row_h * 0.3, px * 1.2, [0.9, 0.95, 1.0, 1.0], labels[i]);
+
+            let val = match i {
+                0 => server_name.clone(),
+                1 => format!("{}", server_max_players),
+                2 => server_map.clone(),
+                3 => server_mode.label().to_string(),
+                _ => String::new(),
+            };
+            let val_x = lx + list_w * 0.5;
+            hud.text(val_x, ry + row_h * 0.3, px * 1.2, [1.0, 0.9, 0.5, 1.0], &val);
+
+            // +/- for numeric and mode fields
+            if i == 1 || i == 3 {
+                let btn_sz = 28.0 * px;
+                let minus_x = lx + list_w - 70.0 * px;
+                let plus_x = lx + list_w - 34.0 * px;
+                let by = ry + (row_h - btn_sz) * 0.5;
+                let minus_hover = mouse.0 >= minus_x && mouse.0 <= minus_x + btn_sz && mouse.1 >= by && mouse.1 <= by + btn_sz;
+                let plus_hover = mouse.0 >= plus_x && mouse.0 <= plus_x + btn_sz && mouse.1 >= by && mouse.1 <= by + btn_sz;
+                hud.rect(minus_x, by, btn_sz, btn_sz, if minus_hover { [0.4,0.4,0.6,0.9] } else { [0.2,0.2,0.3,0.9] });
+                hud.text(minus_x + 9.0*px, by + 5.0*px, px*1.2, [1.0,1.0,1.0,1.0], "-");
+                hud.rect(plus_x, by, btn_sz, btn_sz, if plus_hover { [0.4,0.4,0.6,0.9] } else { [0.2,0.2,0.3,0.9] });
+                hud.text(plus_x + 9.0*px, by + 5.0*px, px*1.2, [1.0,1.0,1.0,1.0], "+");
+                if clicked && minus_hover {
+                    *selected = i;
+                    if i == 1 {
+                        *server_max_players = server_max_players.saturating_sub(1).max(1);
+                    } else {
+                        *server_mode = match *server_mode {
+                            GameMode::Ffa => GameMode::Teams,
+                            GameMode::Teams => GameMode::Ffa,
+                        };
+                    }
+                }
+                if clicked && plus_hover {
+                    *selected = i;
+                    if i == 1 {
+                        *server_max_players = (*server_max_players + 1).min(64);
+                    } else {
+                        *server_mode = match *server_mode {
+                            GameMode::Ffa => GameMode::Teams,
+                            GameMode::Teams => GameMode::Ffa,
+                        };
+                    }
+                }
+            }
+        }
+
+        // Start button
+        let btn_w = 220.0 * px;
+        let btn_h = 44.0 * px;
+        let gap = 16.0 * px;
+        let start_by = start_y + 4.0 * (row_h + row_gap) + 10.0 * px;
+        let sx = cx - btn_w * 0.5;
+        let start_hover = mouse.0 >= sx && mouse.0 <= sx + btn_w && mouse.1 >= start_by && mouse.1 <= start_by + btn_h;
+        hud.rect(sx, start_by, btn_w, btn_h, if start_hover { [0.3, 0.6, 0.4, 0.95] } else { [0.18, 0.35, 0.25, 0.9] });
+        let lbl = "INICIAR";
+        let lw = lbl.len() as f32 * 6.0 * px * 1.5;
+        hud.text(sx + (btn_w - lw) * 0.5, start_by + btn_h * 0.3, px * 1.5, [1.0, 1.0, 1.0, 1.0], lbl);
+        if clicked && start_hover {
+            action = MenuAction::CreateServer;
+        }
+
+        // Back button
+        let back_by = start_by + btn_h + gap;
+        let bx = cx - btn_w * 0.5;
+        let back_hover = mouse.0 >= bx && mouse.0 <= bx + btn_w && mouse.1 >= back_by && mouse.1 <= back_by + btn_h;
+        hud.rect(bx, back_by, btn_w, btn_h, if back_hover { [0.3, 0.5, 0.8, 0.9] } else { [0.15, 0.2, 0.3, 0.8] });
+        let bl = "VOLVER";
+        let blw = bl.len() as f32 * 6.0 * px * 1.5;
+        hud.text(bx + (btn_w - blw) * 0.5, back_by + btn_h * 0.3, px * 1.5, [1.0, 1.0, 1.0, 1.0], bl);
+        if clicked && back_hover {
+            action = MenuAction::Back;
         }
 
         if let Err(e) = hud.draw(gl) {
