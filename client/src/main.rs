@@ -9,6 +9,7 @@ mod platform;
 mod render;
 mod view;
 mod net;
+mod settings;
 
 use std::env;
 

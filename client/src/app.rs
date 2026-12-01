@@ -14,6 +14,7 @@ use sf_common::math::{look_dir, wrap_yaw};
 use sf_common::physics::{InputCommand, PlayerState};
 use sf_common::tick::{FixedStepper, StepInfo};
 use sf_common::tuning::WALK_SPEED;
+use crate::settings::Settings;
 use sf_common::world::World;
 use winit::application::ApplicationHandler;
 use winit::event::{DeviceEvent, DeviceId, ElementState, WindowEvent};
@@ -25,7 +26,7 @@ use crate::input::InputState;
 use crate::platform::GlWindow;
 use crate::render::player::PlayerView;
 use crate::render::Renderer;
-use crate::view::{camera::MOUSE_SENSITIVITY, Camera};
+use crate::view::Camera;
 use glow::HasContext;
 
 const WINDOW_TITLE: &str = "Strike Fire";
@@ -38,9 +39,8 @@ const DOUBLE_TAP_WINDOW: Duration = Duration::from_millis(320);
 /// Distancia a la que se coloca la cámara en tercera persona (F5).
 const THIRD_PERSON_DISTANCE: f32 = 3.4;
 
-/// Campo de visión base (el mismo que `Camera::new`) y el extra que se abre
-/// mientras se desliza, para que el desplazamiento se note en primera persona.
-const BASE_FOV_Y: f32 = 75.0;
+/// Extra de campo de visión que se abre mientras se desliza, para que el
+/// desplazamiento se note en primera persona.
 const SLIDE_FOV_KICK: f32 = 5.0;
 
 /// Velocidad mínima para que el cuerpo se oriente hacia el movimiento.
@@ -159,6 +159,8 @@ pub struct App {
     view_mode: ViewMode,
     app_state: AppState,
     menu_screen: MenuScreen,
+    settings: Settings,
+    settings_selected: usize,
     mouse_pos: (f32, f32),
     menu_clicked: bool,
     menu_cooldown: f32,
@@ -192,7 +194,9 @@ impl App {
     pub fn new() -> Self {
         let world = World::test_map();
         let player = PlayerState::new(world.spawn());
-        let camera = Camera::new(player.eye_position(), 0.0, -4.0);
+        let settings = Settings::load();
+        let mut camera = Camera::new(player.eye_position(), 0.0, -4.0);
+        camera.fov_y_deg = settings.fov;
 
         Self {
             gl_window: None,
@@ -210,6 +214,8 @@ impl App {
             view_mode: ViewMode::FirstPerson,
             app_state: AppState::Menu,
             menu_screen: MenuScreen::Main,
+            settings,
+            settings_selected: 0,
             mouse_pos: (0.0, 0.0),
             menu_clicked: false,
             menu_cooldown: 0.0,
@@ -263,6 +269,44 @@ impl App {
                 _ => {}
             }
         }
+        if self.app_state == AppState::Menu
+            && self.menu_screen == MenuScreen::Settings
+            && event.state == ElementState::Pressed
+            && !event.repeat
+        {
+            match event.physical_key {
+                PhysicalKey::Code(KeyCode::ArrowUp) => {
+                    if self.settings_selected > 0 {
+                        self.settings_selected -= 1;
+                    }
+                    return;
+                }
+                PhysicalKey::Code(KeyCode::ArrowDown) => {
+                    if self.settings_selected + 1 < Settings::COUNT {
+                        self.settings_selected += 1;
+                    }
+                    return;
+                }
+                PhysicalKey::Code(KeyCode::ArrowLeft) => {
+                    self.settings.adjust(self.settings_selected, -1);
+                    let _ = self.settings.save();
+                    return;
+                }
+                PhysicalKey::Code(KeyCode::ArrowRight)
+                | PhysicalKey::Code(KeyCode::Enter)
+                | PhysicalKey::Code(KeyCode::Space) => {
+                    self.settings.adjust(self.settings_selected, 1);
+                    let _ = self.settings.save();
+                    return;
+                }
+                PhysicalKey::Code(KeyCode::Backspace) => {
+                    self.menu_screen = MenuScreen::Main;
+                    return;
+                }
+                _ => {}
+            }
+        }
+
         self.input.on_key(event);
 
         let PhysicalKey::Code(code) = event.physical_key else {
@@ -414,7 +458,7 @@ impl App {
         // Accedemos via renderer.hud? Renderer has hud field (pub?).
         // Renderer.hud is private. Instead draw through renderer? Need public accessor.
         // We'll add a public method on Renderer: draw_menu(gl, w, h, mouse, screen, clicked) -> chosen action.
-        let action = renderer.draw_menu(&gl_window.gl, width, height, self.mouse_pos, self.menu_screen, self.menu_clicked);
+        let action = renderer.draw_menu(&gl_window.gl, width, height, self.mouse_pos, self.menu_screen, self.menu_clicked, &mut self.settings, &mut self.settings_selected);
         if action != MenuAction::None {
             self.menu_clicked = false;
             self.menu_cooldown = 0.5;
@@ -437,6 +481,7 @@ impl App {
         let spawn = self.world.spawn();
         self.player = PlayerState::new(spawn);
         self.camera = Camera::new(self.player.eye_position(), 0.0, -4.0);
+        self.camera.fov_y_deg = self.settings.fov;
         self.body_yaw = 0.0;
         self.walk_phase = 0.0;
         self.walk_amount = 0.0;
@@ -633,7 +678,7 @@ impl App {
             }
         }
 
-        self.camera.fov_y_deg = BASE_FOV_Y + SLIDE_FOV_KICK * self.slide_amount;
+        self.camera.fov_y_deg = self.settings.fov + SLIDE_FOV_KICK * self.slide_amount;
 
         let view_yaw = self.camera.yaw;
         // En vista "cara" el cuerpo siempre sigue a la camara (mira de frente).
@@ -728,7 +773,7 @@ impl App {
         if let Some(action) = pause_action {
             match action {
                 MenuAction::Play => { self.app_state = AppState::Playing; self.grab_cursor(); }
-                MenuAction::OpenSettings => { }
+                MenuAction::OpenSettings => { self.app_state = AppState::Menu; self.menu_screen = MenuScreen::Settings; }
                 MenuAction::Back | MenuAction::Quit => { self.app_state = AppState::Menu; self.menu_screen = MenuScreen::Main; }
                 _ => {}
             }
@@ -833,7 +878,7 @@ impl ApplicationHandler for App {
                 self.camera.look_delta(
                     delta.0 as f32,
                     delta.1 as f32,
-                    MOUSE_SENSITIVITY,
+                    self.settings.mouse_sensitivity,
                 );
             }
         }

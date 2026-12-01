@@ -19,6 +19,7 @@ use crate::app::FrameStats;
 use crate::app::MenuAction;
 use crate::app::MenuScreen;
 use crate::view::Camera;
+use crate::settings::Settings;
 
 use self::player::PlayerView;
 
@@ -131,6 +132,8 @@ impl Renderer {
         mouse: (f32, f32),
         screen: MenuScreen,
         clicked: bool,
+        settings: &mut Settings,
+        selected: &mut usize,
     ) -> MenuAction {
         let mut hud = &mut self.hud;
         hud.begin(width as f32, height as f32);
@@ -164,24 +167,90 @@ impl Renderer {
                 buttons.push(("BUSCAR SERVIDOR", MenuAction::FindServer, 1.0));
                 buttons.push(("VOLVER", MenuAction::Back, 2.0));
             }
-            MenuScreen::Settings | MenuScreen::Pause => {
+            MenuScreen::Settings => {
+                // handled below
+            }
+            MenuScreen::Pause => {
                 hud.text(cx - 120.0 * px, h * 0.35, px, [0.8, 0.8, 0.8, 1.0], "Ajustes (proximamente)");
                 buttons.push(("VOLVER", MenuAction::Back, 0.0));
             }
         }
 
-        let start_y = h * 0.38;
-        for (label, act, idx) in &buttons {
-            let by = start_y + *idx * (btn_h + gap);
+        if screen == MenuScreen::Settings {
+            // Settings list
+            let start_y = h * 0.30;
+            let row_h = 34.0 * px;
+            let row_gap = 8.0 * px;
+            let list_w = 420.0 * px;
+            let lx = cx - list_w * 0.5;
+            for i in 0..Settings::COUNT {
+                let ry = start_y + i as f32 * (row_h + row_gap);
+                let hover = mouse.0 >= lx && mouse.0 <= lx + list_w && mouse.1 >= ry && mouse.1 <= ry + row_h;
+                if clicked && hover {
+                    *selected = i;
+                }
+                let bg = if i == *selected { [0.25, 0.35, 0.55, 0.9] } else { [0.12, 0.16, 0.22, 0.85] };
+                hud.rect(lx, ry, list_w, row_h, bg);
+                let label = Settings::label(i);
+                hud.text(lx + 10.0 * px, ry + row_h * 0.3, px * 1.2, [0.9, 0.95, 1.0, 1.0], label);
+                let val = settings.value(i);
+                let val_x = lx + list_w - 150.0 * px;
+                hud.text(val_x, ry + row_h * 0.3, px * 1.2, [1.0, 0.9, 0.5, 1.0], &val);
+
+                // +/- buttons (except device string and push_to_talk handled by click value)
+                let btn_sz = 24.0 * px;
+                let minus_x = lx + list_w - 60.0 * px;
+                let plus_x = lx + list_w - 30.0 * px;
+                let by = ry + (row_h - btn_sz) * 0.5;
+                let minus_hover = mouse.0 >= minus_x && mouse.0 <= minus_x + btn_sz && mouse.1 >= by && mouse.1 <= by + btn_sz;
+                let plus_hover = mouse.0 >= plus_x && mouse.0 <= plus_x + btn_sz && mouse.1 >= by && mouse.1 <= by + btn_sz;
+                hud.rect(minus_x, by, btn_sz, btn_sz, if minus_hover { [0.4,0.4,0.6,0.9] } else { [0.2,0.2,0.3,0.9] });
+                hud.text(minus_x + 7.0*px, by + 4.0*px, px*1.2, [1.0,1.0,1.0,1.0], "-");
+                hud.rect(plus_x, by, btn_sz, btn_sz, if plus_hover { [0.4,0.4,0.6,0.9] } else { [0.2,0.2,0.3,0.9] });
+                hud.text(plus_x + 7.0*px, by + 4.0*px, px*1.2, [1.0,1.0,1.0,1.0], "+");
+                if clicked && minus_hover {
+                    *selected = i;
+                    settings.adjust(i, -1);
+                    let _ = crate::settings::save(settings);
+                }
+                if clicked && plus_hover {
+                    *selected = i;
+                    settings.adjust(i, 1);
+                    let _ = crate::settings::save(settings);
+                }
+                // clicking value area toggles push_to_talk
+                let value_hover = mouse.0 >= val_x && mouse.0 <= val_x + 80.0*px && mouse.1 >= ry && mouse.1 <= ry + row_h;
+                if clicked && value_hover && i == 6 {
+                    *selected = i;
+                    settings.adjust(i, 1);
+                    let _ = crate::settings::save(settings);
+                }
+            }
+
+            // Back button
+            let by = start_y + Settings::COUNT as f32 * (row_h + row_gap) + 10.0 * px;
             let bx = cx - btn_w * 0.5;
             let hover = mouse.0 >= bx && mouse.0 <= bx + btn_w && mouse.1 >= by && mouse.1 <= by + btn_h;
             let col = if hover { [0.3, 0.5, 0.8, 0.9] } else { [0.15, 0.2, 0.3, 0.8] };
             hud.rect(bx, by, btn_w, btn_h, col);
-            let lw = label.len() as f32 * 6.0 * px * 1.5;
-            hud.text(bx + (btn_w - lw) * 0.5, by + btn_h * 0.3, px * 1.5, [1.0, 1.0, 1.0, 1.0], label);
+            let lw = "VOLVER".len() as f32 * 6.0 * px * 1.5;
+            hud.text(bx + (btn_w - lw) * 0.5, by + btn_h * 0.3, px * 1.5, [1.0, 1.0, 1.0, 1.0], "VOLVER");
             if clicked && hover {
-                action = *act;
-            } else if false {
+                action = MenuAction::Back;
+            }
+        } else {
+            let start_y = h * 0.38;
+            for (label, act, idx) in &buttons {
+                let by = start_y + *idx * (btn_h + gap);
+                let bx = cx - btn_w * 0.5;
+                let hover = mouse.0 >= bx && mouse.0 <= bx + btn_w && mouse.1 >= by && mouse.1 <= by + btn_h;
+                let col = if hover { [0.3, 0.5, 0.8, 0.9] } else { [0.15, 0.2, 0.3, 0.8] };
+                hud.rect(bx, by, btn_w, btn_h, col);
+                let lw = label.len() as f32 * 6.0 * px * 1.5;
+                hud.text(bx + (btn_w - lw) * 0.5, by + btn_h * 0.3, px * 1.5, [1.0, 1.0, 1.0, 1.0], label);
+                if clicked && hover {
+                    action = *act;
+                }
             }
         }
 
@@ -191,7 +260,6 @@ impl Renderer {
         unsafe { gl.disable(glow::BLEND); }
         action
     }
-
 
     pub fn draw_loading(&mut self, gl: &glow::Context, width: u32, height: u32, progress: f32) {
         self.hud.begin(width as f32, height as f32);
