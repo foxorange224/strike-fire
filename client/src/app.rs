@@ -1047,7 +1047,7 @@ impl App {
 
 
         let show_scoreboard = self.input.is_down(KeyCode::Tab);
-        let grenade_positions: Vec<glam::Vec3> = self.grenades.iter().map(|g| g.pos).collect();
+        let grenade_positions: Vec<glam::Vec3> = self.grenades.iter().filter(|g| !g.exploded).map(|g| g.pos).collect();
         renderer.frame_with_combat(
             &gl_window.gl,
             width,
