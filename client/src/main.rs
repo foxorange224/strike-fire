@@ -10,6 +10,7 @@ mod render;
 mod view;
 mod net;
 mod settings;
+mod voice;
 
 use std::env;
 

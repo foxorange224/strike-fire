@@ -15,6 +15,7 @@ use sf_common::physics::{InputCommand, PlayerState};
 use sf_common::tick::{FixedStepper, StepInfo};
 use sf_common::tuning::WALK_SPEED;
 use crate::settings::Settings;
+use crate::voice::VoiceChat;
 use sf_common::world::World;
 use winit::application::ApplicationHandler;
 use winit::event::{DeviceEvent, DeviceId, ElementState, WindowEvent};
@@ -229,6 +230,7 @@ pub struct App {
     mouse_pos: (f32, f32),
     menu_clicked: bool,
     menu_cooldown: f32,
+    menu_time: f32,
     loading_timer: f32,
     /// Fase del ciclo de caminar/brazos, en radianes.
     walk_phase: f32,
@@ -260,6 +262,7 @@ pub struct App {
     pub camera_shake: f32,
     pub shake_timer: f32,
     pub net: Option<crate::net::NetClient>,
+    pub voice: VoiceChat,
 }
 
 impl App {
@@ -296,6 +299,7 @@ impl App {
             mouse_pos: (0.0, 0.0),
             menu_clicked: false,
             menu_cooldown: 0.0,
+            menu_time: 0.0,
             loading_timer: 0.0,
             walk_phase: 0.0,
             walk_amount: 0.0,
@@ -320,6 +324,7 @@ impl App {
             camera_shake: 0.0,
             shake_timer: 0.0,
             net: None,
+            voice: VoiceChat::new(),
         }
     }
 
@@ -625,16 +630,6 @@ impl App {
 
     fn render_loading(&mut self) {
         if self.grabbed { self.release_cursor(); }
-        if self.shake_timer > 0.0 {
-            let amp = self.camera_shake * (self.shake_timer / 0.5).max(0.0);
-            self.camera.position += Vec3::new(
-                (self.shake_timer * 97.0).sin() * amp,
-                (self.shake_timer * 131.0).cos() * amp * 0.5,
-                (self.shake_timer * 71.0).sin() * amp * 0.5,
-            );
-            self.shake_timer = (self.shake_timer - frame_dt).max(0.0);
-        }
-
         let (width, height) = self.size;
         let Some(gl_window) = self.gl_window.as_ref() else { return; };
         let Some(renderer) = self.renderer.as_mut() else { return; };
@@ -686,7 +681,7 @@ impl App {
                 &mut self.server_create_selected,
             )
         } else {
-            renderer.draw_menu(&gl_window.gl, width, height, self.mouse_pos, self.menu_screen, self.menu_clicked, &mut self.settings, &mut self.settings_selected)
+            renderer.draw_menu(&gl_window.gl, width, height, self.menu_time, self.mouse_pos, self.menu_screen, self.menu_clicked, &mut self.settings, &mut self.settings_selected)
         };
         if action != MenuAction::None {
             self.menu_clicked = false;
@@ -838,7 +833,11 @@ impl App {
 
         if self.app_state == AppState::Menu {
             self.menu_cooldown = (self.menu_cooldown - frame_dt as f32).max(0.0);
+            self.menu_time += frame_dt as f32;
             self.render_menu();
+            self.voice.set_volume(self.settings.voice_volume);
+            self.voice.set_threshold(self.settings.voice_threshold);
+            self.voice.set_push_to_talk(self.settings.push_to_talk);
             if let Some(gl_window) = &self.gl_window {
                 let _ = gl_window.swap_buffers();
             }
@@ -1046,9 +1045,10 @@ impl App {
             self.camera.pitch = to_head.y.atan2(horiz).to_degrees();
         }
 
+
         let show_scoreboard = self.input.is_down(KeyCode::Tab);
         let grenade_positions: Vec<glam::Vec3> = self.grenades.iter().map(|g| g.pos).collect();
-        renderer.frame(
+        renderer.frame_with_combat(
             &gl_window.gl,
             width,
             height,

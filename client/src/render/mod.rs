@@ -89,6 +89,21 @@ void main() {
         show_scoreboard: bool,
         settings: &Settings,
         server_mode: GameMode,
+    ) {
+        self.frame_with_combat(gl, width, height, camera, view, stats, show_scoreboard, settings, server_mode, &[], 0.0, 0.0);
+    }
+
+    pub fn frame_with_combat(
+        &mut self,
+        gl: &glow::Context,
+        width: u32,
+        height: u32,
+        camera: &Camera,
+        view: &PlayerView,
+        stats: &FrameStats,
+        show_scoreboard: bool,
+        settings: &Settings,
+        server_mode: GameMode,
         grenades: &[glam::Vec3],
         melee_flash: f32,
         explosion_flash: f32,
@@ -226,6 +241,7 @@ void main() {
         gl: &glow::Context,
         width: u32,
         height: u32,
+        time: f32,
         mouse: (f32, f32),
         screen: MenuScreen,
         clicked: bool,
@@ -241,6 +257,37 @@ void main() {
         let px = hud.scale();
         let (w, h) = (width as f32, height as f32);
         let cx = w * 0.5;
+
+        // Fondo animado procedural (gradiente rotativo) detrás de los botones.
+        let bands = 60usize;
+        let band_h = (h / bands as f32).ceil().max(1.0);
+        for i in 0..bands {
+            let t = i as f32 / bands as f32;
+            let hue = (time * 0.12 + t * 0.75).fract() * 6.0;
+            let c = hue.fract();
+            // HSV -> RGB (s=0.55, v=0.22)
+            let (r, g, b) = if hue < 1.0 {
+                (1.0, c, 0.0)
+            } else if hue < 2.0 {
+                (1.0 - c, 1.0, 0.0)
+            } else if hue < 3.0 {
+                (0.0, 1.0, c)
+            } else if hue < 4.0 {
+                (0.0, 1.0 - c, 1.0)
+            } else if hue < 5.0 {
+                (c, 0.0, 1.0)
+            } else {
+                (1.0, 0.0, 1.0 - c)
+            };
+            let s = 0.55_f32;
+            let v = 0.22_f32;
+            let r = (r * s + (1.0 - s)) * v;
+            let g = (g * s + (1.0 - s)) * v;
+            let b = (b * s + (1.0 - s)) * v;
+            hud.rect(0.0, i as f32 * band_h, w, band_h, [r, g, b, 1.0]);
+        }
+        // Veladura para mantener legibles los botones.
+        hud.rect(0.0, 0.0, w, h, [0.02, 0.03, 0.06, 0.5]);
 
         // Title
         let title = "STRIKE FIRE";
@@ -327,8 +374,12 @@ void main() {
                 }
             }
 
+            // Estado de voz (stub)
+            let status_y = start_y + Settings::COUNT as f32 * (row_h + row_gap) + 2.0 * px;
+            hud.text(cx - 150.0 * px, status_y, px * 1.2, [0.7, 0.85, 1.0, 1.0], "Estado de voz: stub (sin captura)");
+
             // Back button
-            let by = start_y + Settings::COUNT as f32 * (row_h + row_gap) + 10.0 * px;
+            let by = status_y + 24.0 * px;
             let bx = cx - btn_w * 0.5;
             let hover = mouse.0 >= bx && mouse.0 <= bx + btn_w && mouse.1 >= by && mouse.1 <= by + btn_h;
             let col = if hover { [0.3, 0.5, 0.8, 0.9] } else { [0.15, 0.2, 0.3, 0.8] };
