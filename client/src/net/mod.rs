@@ -63,6 +63,20 @@ impl NetClient {
         }
     }
 
+    pub fn send_melee(&self, origin: glam::Vec3, dir: glam::Vec3) {
+        let msg = ClientMsg::MeleeAttack { origin, dir };
+        if let Ok(b) = postcard::to_allocvec(&msg) {
+            let _ = self.socket.send_to(&b, self.server);
+        }
+    }
+
+    pub fn send_grenade(&self, origin: glam::Vec3, dir: glam::Vec3) {
+        let msg = ClientMsg::ThrowGrenade { origin, dir };
+        if let Ok(b) = postcard::to_allocvec(&msg) {
+            let _ = self.socket.send_to(&b, self.server);
+        }
+    }
+
     pub fn latest_snapshot(&self) -> Option<sf_common::protocol::Snapshot> {
         self.latest.lock().unwrap().clone()
     }

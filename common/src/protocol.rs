@@ -21,6 +21,9 @@ pub enum ClientMsg {
     Hello { name: String, version: u8 },
     Input(InputCommand),
     Ping { t: u64 },
+    MeleeAttack { origin: glam::Vec3, dir: glam::Vec3 },
+    ThrowGrenade { origin: glam::Vec3, dir: glam::Vec3 },
+    GrenadeThrow { origin: glam::Vec3, dir: glam::Vec3 },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -28,6 +31,10 @@ pub enum ServerMsg {
     Welcome { id: u32, tick: u64 },
     Snapshot(Snapshot),
     Pong { t: u64 },
+    MeleeHit { target: u32, dmg: f32 },
+    GrenadeSpawn { id: u32, origin: glam::Vec3, dir: glam::Vec3 },
+    GrenadeExplode { id: u32, pos: glam::Vec3 },
+    GrenadeExplosion { id: u32, pos: glam::Vec3 },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

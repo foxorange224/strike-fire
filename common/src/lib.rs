@@ -12,4 +12,5 @@ pub mod tick;
 pub mod tuning;
 pub mod world;
 pub mod protocol;
+pub mod grenade;
 pub mod settings;
