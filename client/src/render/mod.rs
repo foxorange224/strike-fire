@@ -333,9 +333,9 @@ void main() {
         if screen == MenuScreen::Settings {
             // Settings list
             let start_y = h * 0.30;
-            let row_h = 34.0 * px;
+            let row_h = 36.0 * px;
             let row_gap = 8.0 * px;
-            let list_w = 420.0 * px;
+            let list_w = 460.0 * px;
             let lx = cx - list_w * 0.5;
             for i in 0..Settings::COUNT {
                 let ry = start_y + i as f32 * (row_h + row_gap);
@@ -348,13 +348,13 @@ void main() {
                 let label = Settings::label(i);
                 hud.text(lx + 10.0 * px, ry + row_h * 0.3, px * 1.2, [0.9, 0.95, 1.0, 1.0], label);
                 let val = settings.value(i);
-                let val_x = lx + list_w - 150.0 * px;
+                let val_x = lx + list_w - 180.0 * px;
                 hud.text(val_x, ry + row_h * 0.3, px * 1.2, [1.0, 0.9, 0.5, 1.0], &val);
 
                 // +/- buttons (except device string and push_to_talk handled by click value)
-                let btn_sz = 24.0 * px;
-                let minus_x = lx + list_w - 60.0 * px;
-                let plus_x = lx + list_w - 30.0 * px;
+                let btn_sz = 28.0 * px;
+                let minus_x = lx + list_w - 90.0 * px;
+                let plus_x = lx + list_w - 45.0 * px;
                 let by = ry + (row_h - btn_sz) * 0.5;
                 let minus_hover = mouse.0 >= minus_x && mouse.0 <= minus_x + btn_sz && mouse.1 >= by && mouse.1 <= by + btn_sz;
                 let plus_hover = mouse.0 >= plus_x && mouse.0 <= plus_x + btn_sz && mouse.1 >= by && mouse.1 <= by + btn_sz;
@@ -373,7 +373,7 @@ void main() {
                     let _ = crate::settings::save(settings);
                 }
                 // clicking value area toggles push_to_talk
-                let value_hover = mouse.0 >= val_x && mouse.0 <= val_x + 80.0*px && mouse.1 >= ry && mouse.1 <= ry + row_h;
+                let value_hover = mouse.0 >= val_x && mouse.0 <= val_x + 120.0*px && mouse.1 >= ry && mouse.1 <= ry + row_h;
                 if clicked && value_hover && i == 6 {
                     *selected = i;
                     settings.adjust(i, 1);

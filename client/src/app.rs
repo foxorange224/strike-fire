@@ -759,8 +759,9 @@ impl App {
         } else {
             renderer.draw_menu(&gl_window.gl, width, height, self.menu_time, self.mouse_pos, self.menu_screen, self.menu_clicked, &mut self.settings, &mut self.settings_selected)
         };
+        // Consumir el clic siempre (evita que hover reactive cambios)
+        self.menu_clicked = false;
         if action != MenuAction::None {
-            self.menu_clicked = false;
             self.menu_cooldown = 0.5;
         }
 

@@ -120,14 +120,14 @@ impl Settings {
 
     pub fn label(index: usize) -> &'static str {
         match index {
-            0 => "Sensibilidad raton",
+            0 => "Sensibilidad mouse",
             1 => "FOV",
             2 => "Minimapa X",
             3 => "Minimapa Y",
             4 => "Dispositivo de voz",
-            5 => "Volumen de voz",
-            6 => "Umbral de voz",
-            7 => "Push to talk",
+            5 => "Volumen voz",
+            6 => "Umbral voz",
+            7 => "Push-to-talk",
             _ => "",
         }
     }
