@@ -33,6 +33,7 @@ pub struct Renderer {
     hud: hud::Hud,
     sky: sky::Sky,
     world: world::WorldRenderer,
+    world_data: World,
     player: player::PlayerModel,
 }
 
@@ -40,12 +41,13 @@ impl Renderer {
     pub fn new(gl: &glow::Context, world: &World) -> Result<Self, String> {
         let hud = hud::Hud::new(gl)?;
         let sky = sky::Sky::new(gl, SKY_TOP, SKY_HORIZON)?;
-        let world = world::WorldRenderer::new(gl, world)?;
+        let world_renderer = world::WorldRenderer::new(gl, world)?;
         let player = player::PlayerModel::new(gl)?;
         Ok(Self {
             hud,
             sky,
-            world,
+            world: world_renderer,
+            world_data: world.clone(),
             player,
         })
     }
@@ -59,6 +61,8 @@ impl Renderer {
         view: &PlayerView,
         stats: &FrameStats,
         show_scoreboard: bool,
+        settings: &Settings,
+        server_mode: GameMode,
     ) {
         let aspect = width as f32 / height.max(1) as f32;
         let view_projection = camera.view_projection(aspect);
@@ -99,6 +103,9 @@ impl Renderer {
             gl.disable(glow::CULL_FACE);
         }
         self.draw_hud(gl, width, height, stats, view.health);
+
+        // Minimapa: se dibuja despues del HUD, usando world y posicion/yaw del jugador.
+        self.draw_minimap(gl, width, height, view, settings, server_mode);
 
         // Vignette roja en esquinas cuando health <= 15.
         if view.health <= 15.0 {
@@ -526,6 +533,113 @@ impl Renderer {
         unsafe { gl.disable(glow::BLEND); }
     }
 
+    fn draw_minimap(
+        &mut self,
+        gl: &glow::Context,
+        width: u32,
+        height: u32,
+        view: &PlayerView,
+        settings: &Settings,
+        server_mode: GameMode,
+    ) {
+        let (w, h) = (width as f32, height as f32);
+        self.hud.begin(w, h);
+        unsafe {
+            gl.enable(glow::BLEND);
+            gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
+        }
+        let scale = self.hud.scale();
+        let size = (128.0 * scale).round().max(1.0);
+        let avail_x = (w - size).max(0.0);
+        let avail_y = (h - size).max(0.0);
+        let mx = (settings.minimap_x.clamp(0.0, 1.0) * avail_x).round();
+        let my = (settings.minimap_y.clamp(0.0, 1.0) * avail_y).round();
+
+        // Panel de fondo.
+        self.hud.rect(mx, my, size, size, [0.05, 0.08, 0.12, 0.85]);
+        // Borde.
+        let b = scale.max(1.0);
+        self.hud.rect(mx, my, size, b, [0.8, 0.85, 0.95, 0.9]);
+        self.hud.rect(mx, my + size - b, size, b, [0.8, 0.85, 0.95, 0.9]);
+        self.hud.rect(mx, my, b, size, [0.8, 0.85, 0.95, 0.9]);
+        self.hud.rect(mx + size - b, my, b, size, [0.8, 0.85, 0.95, 0.9]);
+
+        // Terreno visto desde arriba: bloques solidos.
+        let floor = &self.world_data.floor;
+        let span_x = (floor.max.x - floor.min.x).max(0.001);
+        let span_z = (floor.max.y - floor.min.y).max(0.001);
+        for block in &self.world_data.blocks {
+            let x0 = block.min.x;
+            let x1 = block.max.x;
+            let z0 = block.min.z;
+            let z1 = block.max.z;
+            let px0 = mx + ((x0 - floor.min.x) / span_x) * size;
+            let py0 = my + ((z0 - floor.min.y) / span_z) * size;
+            let px1 = mx + ((x1 - floor.min.x) / span_x) * size;
+            let py1 = my + ((z1 - floor.min.y) / span_z) * size;
+            let t = block.material.tint();
+            let col = [t[0], t[1], t[2], 0.95];
+            self.hud.rect(
+                px0,
+                py0,
+                (px1 - px0).max(1.0),
+                (py1 - py0).max(1.0),
+                col,
+            );
+        }
+
+        // Jugador: posicion y direccion.
+        let p = view.feet;
+        let pcx = mx + ((p.x - floor.min.x) / span_x) * size;
+        let pcy = my + ((p.z - floor.min.y) / span_z) * size;
+        let yaw = view.yaw_deg.to_radians();
+        let fx = -yaw.sin();
+        let fy = -yaw.cos();
+        let len = size * 0.20;
+        let thickness = (2.0 * scale).max(1.0);
+        let arrow_col = [1.0, 0.9, 0.3, 1.0];
+
+        // Linea del mango.
+        let tail_x = pcx - fx * len * 0.6;
+        let tail_y = pcy - fy * len * 0.6;
+        let tip_x = pcx + fx * len;
+        let tip_y = pcy + fy * len;
+        draw_minimap_line(&mut self.hud, tail_x, tail_y, tip_x, tip_y, thickness, arrow_col);
+
+        // Punta.
+        let head_len = len * 0.45;
+        let perp_x = -fy;
+        let perp_y = fx;
+        let base_x = tip_x - fx * head_len;
+        let base_y = tip_y - fy * head_len;
+        let left_x = base_x + perp_x * (head_len * 0.5);
+        let left_y = base_y + perp_y * (head_len * 0.5);
+        let right_x = base_x - perp_x * (head_len * 0.5);
+        let right_y = base_y - perp_y * (head_len * 0.5);
+        draw_minimap_line(&mut self.hud, tip_x, tip_y, left_x, left_y, thickness, arrow_col);
+        draw_minimap_line(&mut self.hud, tip_x, tip_y, right_x, right_y, thickness, arrow_col);
+
+        // Punto del jugador.
+        let dot = (3.0 * scale).max(2.0);
+        self.hud.rect(pcx - dot * 0.5, pcy - dot * 0.5, dot, dot, [1.0, 1.0, 1.0, 1.0]);
+
+        // Indicadores de equipo (placeholder).
+        if server_mode == GameMode::Teams {
+            let colors = [[1.0, 0.25, 0.25, 0.95], [0.25, 0.45, 1.0, 0.95]];
+            for (i, c) in colors.iter().enumerate() {
+                let dx = mx + size * (0.2 + 0.6 * i as f32);
+                let dy = my + size * 0.12;
+                let d = (3.0 * scale).max(2.0);
+                self.hud.rect(dx, dy, d, d, *c);
+            }
+        }
+
+        if let Err(e) = self.hud.draw(gl) {
+            log::error!("minimapa: {e}");
+        }
+        unsafe { gl.disable(glow::BLEND); }
+    }
+
     fn draw_scoreboard(&mut self, gl: &glow::Context, width: u32, height: u32, health: f32) {
         unsafe {
             gl.enable(glow::BLEND);
@@ -553,5 +667,17 @@ impl Renderer {
         self.hud.text(bx + 260.0 * px, by + 52.0 * px, px, [1.0, 1.0, 1.0, 1.0], "--");
         let _ = self.hud.draw(gl);
         unsafe { gl.disable(glow::BLEND); }
+    }
+}
+
+fn draw_minimap_line(hud: &mut hud::Hud, x0: f32, y0: f32, x1: f32, y1: f32, thickness: f32, color: [f32; 4]) {
+    let dx = x1 - x0;
+    let dy = y1 - y0;
+    let steps = dx.abs().max(dy.abs()).ceil().max(1.0) as i32;
+    for i in 0..=steps {
+        let t = i as f32 / steps as f32;
+        let x = x0 + dx * t;
+        let y = y0 + dy * t;
+        hud.rect(x - thickness * 0.5, y - thickness * 0.5, thickness, thickness, color);
     }
 }

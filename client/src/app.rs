@@ -916,6 +916,8 @@ impl App {
             &view,
             &self.stats,
             show_scoreboard,
+            &self.settings,
+            self.server_mode,
         );
 
         if self.dead {
