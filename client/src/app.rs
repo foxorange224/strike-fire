@@ -223,6 +223,7 @@ pub struct App {
     menu_screen: MenuScreen,
     settings: Settings,
     settings_selected: usize,
+    settings_saved_timer: f32,
     pub server_name: String,
     pub server_max_players: u32,
     pub server_map: String,
@@ -296,6 +297,7 @@ impl App {
             menu_screen: MenuScreen::Main,
             settings,
             settings_selected: 0,
+            settings_saved_timer: 0.0,
             server_name: "Strike Fire Server".to_string(),
             server_max_players: 10,
             server_map: "probe_map".to_string(),
@@ -388,6 +390,7 @@ impl App {
                 PhysicalKey::Code(KeyCode::ArrowLeft) => {
                     self.settings.adjust(self.settings_selected, -1);
                     let _ = self.settings.save();
+                    self.settings_saved_timer = 2.0;
                     return;
                 }
                 PhysicalKey::Code(KeyCode::ArrowRight)
@@ -395,6 +398,7 @@ impl App {
                 | PhysicalKey::Code(KeyCode::Space) => {
                     self.settings.adjust(self.settings_selected, 1);
                     let _ = self.settings.save();
+                    self.settings_saved_timer = 2.0;
                     return;
                 }
                 PhysicalKey::Code(KeyCode::Backspace) => {
@@ -757,7 +761,7 @@ impl App {
                 &mut self.find_direct,
             )
         } else {
-            renderer.draw_menu(&gl_window.gl, width, height, self.menu_time, self.mouse_pos, self.menu_screen, self.menu_clicked, &mut self.settings, &mut self.settings_selected)
+            renderer.draw_menu(&gl_window.gl, width, height, self.menu_time, self.mouse_pos, self.menu_screen, self.menu_clicked, &mut self.settings, &mut self.settings_selected, &mut self.settings_saved_timer)
         };
         // Consumir el clic siempre (evita que hover reactive cambios)
         self.menu_clicked = false;
@@ -922,11 +926,12 @@ impl App {
 
     fn render_frame(&mut self) {
         let (frame_dt, info) = self.pump_time();
-        self.stats.update(frame_dt as f32, info.tick);
-        self.menu_cooldown = (self.menu_cooldown - frame_dt as f32).max(0.0);
+        let frame_dt = (frame_dt as f32).min(0.1);
+        self.stats.update(frame_dt, info.tick);
+        self.menu_cooldown = (self.menu_cooldown - frame_dt).max(0.0);
 
         if self.app_state == AppState::Loading {
-            self.loading_timer += frame_dt as f32;
+            self.loading_timer += frame_dt;
             self.render_loading();
             if self.loading_timer > 0.6 {
                 self.reset_player();
@@ -942,8 +947,9 @@ impl App {
         }
 
         if self.app_state == AppState::Menu {
-            self.menu_cooldown = (self.menu_cooldown - frame_dt as f32).max(0.0);
-            self.menu_time += frame_dt as f32;
+            self.menu_cooldown = (self.menu_cooldown - frame_dt).max(0.0);
+            self.menu_time += frame_dt;
+            self.settings_saved_timer = (self.settings_saved_timer - frame_dt).max(0.0);
             self.render_menu();
             self.voice.set_volume(self.settings.voice_volume);
             self.voice.set_threshold(self.settings.voice_threshold);
@@ -985,7 +991,7 @@ impl App {
                 self.die();
             }
             if self.dead {
-                let dt = frame_dt as f32;
+                let dt = frame_dt;
                 self.death_timer += dt;
                 if self.death_timer >= 1.0 {
                     self.death_revive_allowed = true;
@@ -1008,7 +1014,6 @@ impl App {
 
         // Animación: la fase avanza con la distancia recorrida, la amplitud se
         // suaviza para que el ciclo no salte al frenar o despegar.
-        let frame_dt = frame_dt as f32;
 
         if self.app_state == AppState::Playing {
             for g in &mut self.grenades {

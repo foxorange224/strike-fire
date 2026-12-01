@@ -76,6 +76,19 @@ impl Settings {
         }
     }
 
+    pub fn description(index: usize) -> &'static str {
+        match index {
+            0 => "Sensibilidad del ratón",
+            1 => "Campo de visión (FOV)",
+            2 => "Posición del minimapa X/Y",
+            3 => "Posición del minimapa X/Y",
+            4 => "Volumen y umbral de voz",
+            5 => "Volumen y umbral de voz",
+            6 => "Modo Push-to-Talk",
+            _ => "",
+        }
+    }
+
     pub fn label(index: usize) -> &'static str {
         match index {
             0 => "Sensibilidad mouse",

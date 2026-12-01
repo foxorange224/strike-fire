@@ -251,6 +251,7 @@ void main() {
         clicked: bool,
         settings: &mut Settings,
         selected: &mut usize,
+        settings_saved_timer: &mut f32,
     ) -> MenuAction {
         let hud = &mut self.hud;
         hud.begin(width as f32, height as f32);
@@ -298,6 +299,12 @@ void main() {
         let tw = title.len() as f32 * 6.0 * px * 2.5;
         hud.text(cx - tw * 0.5, h * 0.16, px * 2.5, [0.9, 0.95, 1.0, 1.0], title);
 
+        if screen == MenuScreen::Settings && *settings_saved_timer > 0.0 {
+            let saved_msg = "¡Ajustes guardados!";
+            let sw = saved_msg.len() as f32 * 6.0 * px * 1.2;
+            hud.text(cx - sw * 0.5, h * 0.22, px * 1.2, [0.3, 0.9, 0.4, 1.0], saved_msg);
+        }
+
         let mut action = MenuAction::None;
         let btn_w = 260.0 * px;
         let btn_h = 40.0 * px;
@@ -332,10 +339,10 @@ void main() {
 
         if screen == MenuScreen::Settings {
             // Settings list
-            let start_y = h * 0.30;
-            let row_h = 36.0 * px;
-            let row_gap = 8.0 * px;
-            let list_w = 460.0 * px;
+            let start_y = h * 0.28;
+            let row_h = 52.0 * px;
+            let row_gap = 10.0 * px;
+            let list_w = 580.0 * px;
             let lx = cx - list_w * 0.5;
             for i in 0..Settings::COUNT {
                 let ry = start_y + i as f32 * (row_h + row_gap);
@@ -346,31 +353,35 @@ void main() {
                 let bg = if i == *selected { [0.25, 0.35, 0.55, 0.9] } else { [0.12, 0.16, 0.22, 0.85] };
                 hud.rect(lx, ry, list_w, row_h, bg);
                 let label = Settings::label(i);
-                hud.text(lx + 10.0 * px, ry + row_h * 0.3, px * 1.2, [0.9, 0.95, 1.0, 1.0], label);
+                hud.text(lx + 14.0 * px, ry + 8.0 * px, px * 1.1, [0.9, 0.95, 1.0, 1.0], label);
+                let desc = Settings::description(i);
+                hud.text(lx + 14.0 * px, ry + 28.0 * px, px * 0.9, [0.7, 0.75, 0.85, 1.0], desc);
                 let val = settings.value(i);
-                let val_x = lx + list_w - 180.0 * px;
-                hud.text(val_x, ry + row_h * 0.3, px * 1.2, [1.0, 0.9, 0.5, 1.0], &val);
+                let val_x = lx + list_w - 200.0 * px;
+                hud.text(val_x, ry + 16.0 * px, px * 1.2, [1.0, 0.9, 0.5, 1.0], &val);
 
                 // +/- buttons (except device string and push_to_talk handled by click value)
-                let btn_sz = 28.0 * px;
-                let minus_x = lx + list_w - 90.0 * px;
-                let plus_x = lx + list_w - 45.0 * px;
+                let btn_sz = 30.0 * px;
+                let minus_x = lx + list_w - 95.0 * px;
+                let plus_x = lx + list_w - 50.0 * px;
                 let by = ry + (row_h - btn_sz) * 0.5;
                 let minus_hover = mouse.0 >= minus_x && mouse.0 <= minus_x + btn_sz && mouse.1 >= by && mouse.1 <= by + btn_sz;
                 let plus_hover = mouse.0 >= plus_x && mouse.0 <= plus_x + btn_sz && mouse.1 >= by && mouse.1 <= by + btn_sz;
                 hud.rect(minus_x, by, btn_sz, btn_sz, if minus_hover { [0.4,0.4,0.6,0.9] } else { [0.2,0.2,0.3,0.9] });
-                hud.text(minus_x + 7.0*px, by + 4.0*px, px*1.2, [1.0,1.0,1.0,1.0], "-");
+                hud.text(minus_x + 9.0*px, by + 5.0*px, px*1.2, [1.0,1.0,1.0,1.0], "-");
                 hud.rect(plus_x, by, btn_sz, btn_sz, if plus_hover { [0.4,0.4,0.6,0.9] } else { [0.2,0.2,0.3,0.9] });
-                hud.text(plus_x + 7.0*px, by + 4.0*px, px*1.2, [1.0,1.0,1.0,1.0], "+");
+                hud.text(plus_x + 9.0*px, by + 5.0*px, px*1.2, [1.0,1.0,1.0,1.0], "+");
                 if clicked && minus_hover {
                     *selected = i;
                     settings.adjust(i, -1);
                     let _ = crate::settings::save(settings);
+                    *settings_saved_timer = 2.0;
                 }
                 if clicked && plus_hover {
                     *selected = i;
                     settings.adjust(i, 1);
                     let _ = crate::settings::save(settings);
+                    *settings_saved_timer = 2.0;
                 }
                 // clicking value area toggles push_to_talk
                 let value_hover = mouse.0 >= val_x && mouse.0 <= val_x + 120.0*px && mouse.1 >= ry && mouse.1 <= ry + row_h;
@@ -378,15 +389,16 @@ void main() {
                     *selected = i;
                     settings.adjust(i, 1);
                     let _ = crate::settings::save(settings);
+                    *settings_saved_timer = 2.0;
                 }
             }
 
             // Estado de voz (stub)
-            let status_y = start_y + Settings::COUNT as f32 * (row_h + row_gap) + 2.0 * px;
-            hud.text(cx - 150.0 * px, status_y, px * 1.2, [0.7, 0.85, 1.0, 1.0], "Estado de voz: stub (sin captura)");
+            let status_y = start_y + Settings::COUNT as f32 * (row_h + row_gap) + 6.0 * px;
+            hud.text(cx - 150.0 * px, status_y, px * 1.1, [0.7, 0.85, 1.0, 1.0], "Estado de voz: stub (sin captura)");
 
             // Back button
-            let by = status_y + 24.0 * px;
+            let by = status_y + 28.0 * px;
             let bx = cx - btn_w * 0.5;
             let hover = mouse.0 >= bx && mouse.0 <= bx + btn_w && mouse.1 >= by && mouse.1 <= by + btn_h;
             let col = if hover { [0.3, 0.5, 0.8, 0.9] } else { [0.15, 0.2, 0.3, 0.8] };
