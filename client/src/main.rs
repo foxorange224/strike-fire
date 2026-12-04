@@ -12,6 +12,7 @@ mod chat;
 mod input;
 mod net;
 mod platform;
+mod ragdoll;
 mod render;
 mod settings;
 mod ui;

@@ -1,8 +1,18 @@
 use crate::chat::{ChatLine, ServerAction};
+use crate::combat::HitZone;
 use crate::physics::MovementFlags;
 use crate::physics::input::InputCommand;
 use crate::script::ScriptLog;
 use serde::{Deserialize, Serialize};
+
+/// Información autoritativa de una muerte. El cliente la usa para arrancar el
+/// ragdoll: la zona recibe el impulso y el resto del cuerpo sale arrastrado.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DeathInfo {
+    pub zone: HitZone,
+    /// Velocidad inicial en bloques/s aplicada a la zona impactada.
+    pub impulse: glam::Vec3,
+}
 
 /// Equipo de un jugador en los modos por equipos.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,6 +69,9 @@ pub struct PlayerState {
     pub movement: MovementFlags,
     pub eye_height: f32,
     pub health: f32,
+    /// Presente solo mientras el jugador está muerto. El cliente lo usa para
+    /// iniciar el ragdoll en la zona correcta.
+    pub death: Option<DeathInfo>,
     pub ping_ms: u32,
     pub kills: u32,
     pub deaths: u32,
@@ -144,6 +157,7 @@ pub enum ServerMsg {
         attacker: u32,
         target: u32,
         dmg: f32,
+        zone: HitZone,
     },
     GrenadeSpawn {
         id: u32,

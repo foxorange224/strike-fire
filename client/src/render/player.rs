@@ -25,7 +25,7 @@ use super::gl::Shader;
 use super::texture::{self, SKIN_SIZE, Texture};
 
 /// Escala de un píxel de modelo a bloques: 32 píxeles = 1,8 bloques.
-const MODEL_SCALE: f32 = PLAYER_HEIGHT / 32.0;
+pub(crate) const MODEL_SCALE: f32 = PLAYER_HEIGHT / 32.0;
 
 /// Sombreado por orientación de cara, igual que en el mundo: sin luces, pero
 /// con volúmenes legibles.
@@ -113,6 +113,18 @@ pub struct PlayerView {
     /// Progreso del colapso al morir (0 vivo, 1 en el suelo). Solo es visual;
     /// la muerte y el respawn son autoritativos del servidor.
     pub death: f32,
+    /// Pose de ragdoll ya resuelta, en espacio de mundo. Si está presente, el
+    /// renderer ignora la pose rígida de muerte y dibuja cada parte con su
+    /// matriz.
+    pub ragdoll: Option<RagdollPose>,
+}
+
+/// Matrices de las seis partes de un ragdoll, ya en espacio de mundo. El orden
+/// coincide con `PARTS`: cabeza, torso, brazo derecho, brazo izquierdo, pierna
+/// derecha, pierna izquierda.
+#[derive(Debug, Clone, Copy)]
+pub struct RagdollPose {
+    pub parts: [Mat4; 6],
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -256,12 +268,18 @@ impl PlayerModel {
 
     /// Dibuja el cuerpo entero (tercera persona).
     pub fn draw(&self, gl: &glow::Context, view_projection: &Mat4, view: &PlayerView) {
-        let root = self.root_matrix(view);
         unsafe {
             self.begin(gl, view_projection);
-            for part in PARTS {
-                let model = root * view.part_matrix(part);
-                self.draw_part(gl, part, &model);
+            if let Some(ragdoll) = view.ragdoll {
+                for part in PARTS {
+                    self.draw_part(gl, part, &ragdoll.parts[part.index()]);
+                }
+            } else {
+                let root = self.root_matrix(view);
+                for part in PARTS {
+                    let model = root * view.part_matrix(part);
+                    self.draw_part(gl, part, &model);
+                }
             }
             self.end(gl);
         }
@@ -277,7 +295,7 @@ impl PlayerModel {
         walk_phase: f32,
         walk_amount: f32,
         crouch: f32,
-        melee_flash: f32,
+        melee_anim: f32,
         time: f32,
         cinematic: f32,
         death: f32,
@@ -308,13 +326,20 @@ impl PlayerModel {
         let sneak = self.hand_crouch_smooth;
         let sneak_offset = Vec3::new(-0.04 * sneak, -0.08 * sneak, 0.06 * sneak);
 
-        // Golpe hacia delante: la mano avanza en -Z (hacia donde mira la
-        // cámara) y el brazo rota sobre X para acompañar el lanzamiento. El
-        // seno vuelve solo a 0, así que la pose base se recupera al terminar.
-        let melee = (melee_flash.clamp(0.0, 1.0) * std::f32::consts::PI).sin();
-        let melee_offset = Vec3::new(0.03 * melee, -0.10 * melee, -0.36 * melee);
-        let melee_pitch = 1.35 * melee;
-        let melee_roll = -0.18 * melee;
+        // Golpe hacia delante: la mano retrocede un instante, avanza en -Z
+        // (hacia donde mira la cámara) y vuelve. La rotación X negativa inclina
+        // el brazo hacia delante; el signo contrario parecía un autogolpe.
+        let t = 1.0 - melee_anim.clamp(0.0, 1.0);
+        let punch = if t < 0.12 {
+            -0.12 * smoothstep(t / 0.12)
+        } else if t < 0.30 {
+            smoothstep((t - 0.12) / 0.18)
+        } else {
+            (1.0 - (t - 0.30) / 0.70).powf(1.6)
+        };
+        let melee_offset = Vec3::new(-0.07 * punch, -0.02 * punch, -0.50 * punch);
+        let melee_pitch = -1.05 * punch;
+        let melee_roll = 0.20 * punch;
 
         // Modo cine (F1): la mano baja fuera de la pantalla en vez de
         // desaparecer de golpe; al desactivarlo vuelve a la pose base.
@@ -469,6 +494,25 @@ impl PlayerView {
 /// `T(pivote) * rotación * T(-pivote)`.
 fn rotate_about(pivot: Vec3, rotation: Mat4) -> Mat4 {
     Mat4::from_translation(pivot) * rotation * Mat4::from_translation(-pivot)
+}
+
+/// Curva de suavizado para el golpe: arranca y termina con pendiente cero.
+fn smoothstep(value: f32) -> f32 {
+    let value = value.clamp(0.0, 1.0);
+    value * value * (3.0 - 2.0 * value)
+}
+
+/// Matriz de una parte del ragdoll a partir de su centro y orientación en el
+/// mundo. La caja se centra en sus píxeles de modelo y se escala con el resto
+/// del cuerpo; el ragdoll solo aporta posición y rotación.
+pub(crate) fn ragdoll_part_matrix(index: usize, center: Vec3, rotation: Mat4) -> Mat4 {
+    let part = PARTS[index.min(PARTS.len() - 1)];
+    let (min, max, _) = part_spec(part);
+    let center_px = (min + max) * 0.5;
+    Mat4::from_translation(center)
+        * rotation
+        * Mat4::from_scale(Vec3::splat(MODEL_SCALE))
+        * Mat4::from_translation(-center_px)
 }
 
 /// Geometría y rectángulos de piel de cada parte, en píxeles de modelo. El

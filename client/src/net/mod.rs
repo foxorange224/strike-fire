@@ -1,3 +1,4 @@
+use sf_common::consts::PROTOCOL_VERSION;
 use sf_common::protocol::{ClientMsg, ServerMsg};
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -66,7 +67,7 @@ impl NetClient {
             // perderse y antes el cliente se quedaba sin sesión para siempre.
             let hello = ClientMsg::Hello {
                 name: hello_name,
-                version: 1u8,
+                version: PROTOCOL_VERSION,
             };
             let hello_bytes = postcard::to_allocvec(&hello).unwrap_or_default();
             let start = Instant::now();

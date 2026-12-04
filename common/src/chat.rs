@@ -41,10 +41,8 @@ impl ChatKind {
 
     pub fn tag(self) -> &'static str {
         match self {
-            ChatKind::Player => "",
-            ChatKind::System => "[SISTEMA] ",
+            ChatKind::Player | ChatKind::System | ChatKind::Command => "",
             ChatKind::Error => "[ERROR] ",
-            ChatKind::Command => "[CMD] ",
         }
     }
 }
@@ -332,6 +330,17 @@ mod tests {
         assert_eq!(
             sanitize_chat(&long).unwrap().chars().count(),
             MAX_CHAT_CHARS
+        );
+    }
+
+    #[test]
+    fn los_avisos_y_comandos_no_llevan_etiqueta() {
+        assert_eq!(ChatLine::system("hola").display(), "hola");
+        assert_eq!(ChatLine::command("hecho").display(), "hecho");
+        assert_eq!(ChatLine::error("", "fallo").display(), "[ERROR] fallo");
+        assert_eq!(
+            ChatLine::error("CHAT", "fallo").display(),
+            "[ERROR CHAT] fallo"
         );
     }
 

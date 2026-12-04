@@ -57,6 +57,11 @@ pub const MELEE_RANGE: f32 = 4.0;
 /// Daño de un golpe de melee.
 pub const MELEE_DAMAGE: f32 = 25.0;
 
+/// Cadencia mínima entre golpes, compartida por cliente y servidor. El cliente
+/// la usa para no encadenar animaciones ni paquetes; el servidor la vuelve a
+/// validar para que un cliente modificado no pueda golpear a 400 Hz.
+pub const MELEE_COOLDOWN_SECS: f32 = 0.35;
+
 /// Impulso vertical del salto en bloques/s. Minecraft usa `0.42` bloques/tick,
 /// pero su integración discreta aterriza en un ápice distinto que el modelo
 /// continuo; este valor está calibrado (medido, no estimado) para que con la

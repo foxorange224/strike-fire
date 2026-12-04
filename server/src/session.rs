@@ -2,13 +2,14 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
+use sf_common::protocol::DeathInfo;
+
 /// Sin paquetes durante este tiempo, la sesión se considera desconectada.
 /// El cliente envía un `Ping` cada 2 s como keepalive.
 pub const SESSION_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Cadencia máxima de ataques y granadas aceptada por el servidor. El cliente
-/// ya limita la entrada, pero un cliente modificado podría enviar ráfagas.
-pub const MELEE_COOLDOWN: Duration = Duration::from_millis(350);
+/// Cadencia máxima de granadas aceptada por el servidor. El melee usa
+/// `tuning::MELEE_COOLDOWN_SECS`, compartido con el cliente.
 pub const GRENADE_COOLDOWN: Duration = Duration::from_millis(800);
 
 /// Tiempo mínimo desde la muerte antes de aceptar un respawn manual. Evita
@@ -25,6 +26,9 @@ pub struct Session {
     pub name: String,
     pub last_seen: Instant,
     pub dead_since: Option<Instant>,
+    /// Zona e impulso de la última muerte; viaja en el snapshot para que el
+    /// cliente arranque el ragdoll en el sitio correcto. Se limpia al revivir.
+    pub death_info: Option<DeathInfo>,
     pub state: sf_common::physics::PlayerState,
     pub input: sf_common::physics::input::InputCommand,
     pub last_melee: Option<Instant>,
@@ -60,19 +64,27 @@ impl Session {
     /// de respawn: repetir K no debe alargar la espera ni contar otra muerte.
     /// Se comprueba `dead_since`, no la vida: varios caminos (melee, granada,
     /// caída) dejan la vida a 0 antes de llamar aquí.
-    pub fn mark_dead(&mut self) {
+    pub fn mark_dead(&mut self, info: DeathInfo) {
         if self.dead_since.is_some() {
             return;
         }
         self.state.health = 0.0;
         self.dead_since = Some(Instant::now());
+        self.death_info = Some(info);
         self.deaths = self.deaths.saturating_add(1);
-        self.input = sf_common::physics::InputCommand::default();
+        // Se detiene el movimiento, pero se conserva la orientación para que
+        // el ragdoll de los demás clientes nazca mirando hacia donde miraba.
+        self.input = sf_common::physics::InputCommand {
+            yaw: self.input.yaw,
+            pitch: self.input.pitch,
+            ..Default::default()
+        };
     }
 
     pub fn respawn(&mut self, world: &sf_common::world::World) {
         self.state = sf_common::physics::PlayerState::new(spawn_for(world, self.id));
         self.dead_since = None;
+        self.death_info = None;
         self.input = sf_common::physics::InputCommand::default();
     }
 
@@ -132,6 +144,7 @@ impl SessionTable {
                 name: format!("p{}", id),
                 last_seen: Instant::now(),
                 dead_since: None,
+                death_info: None,
                 state: st,
                 input: sf_common::physics::input::InputCommand::default(),
                 last_melee: None,

@@ -21,6 +21,7 @@ abierto a OpenGL ES 2.0 / Android.
 | **Ajustes/Controles** (dos columnas, panel desplazable, sliders arrastrables) | ✅ |
 | **Chat de voz** (captura, remuestreo, PTT/umbral/mic abierto, reproducción posicional) | ✅ |
 | **Scripts Lua** (intérprete `mlua`, puente `print`/`sf.log`, errores en rojo) | ✅ |
+| **Combate por zonas** (cabeza/torso/brazos/piernas, cooldown y ragdoll visual) | ✅ |
 
 ## Requisitos
 
@@ -69,8 +70,10 @@ desvanece con el tiempo y se desplaza con la rueda del ratón, `PageUp`/
 entrada; `Enter` envía, `Esc` lo cierra y vuelve a capturar el ratón.
 
 - Los mensajes de jugadores se envían al servidor, que los difunde a todos.
-- `"{jugador} se ha conectado."` / `"{jugador} se ha desconectado."` son
-  avisos del sistema (color azul), distintos de los errores (rojo).
+- Los avisos de conexión/desconexión se muestran en la esquina superior
+  izquierda del HUD, no en el chat. El chat solo conserva lo útil: mensajes,
+  resultados de comandos y errores en rojo con `[ERROR]`; los avisos del
+  sistema y los comandos no llevan etiqueta.
 - Los errores de comandos y excepciones de scripts Lua aparecen en rojo.
 
 ### Autocompletado (TAB)
@@ -186,6 +189,8 @@ Dentro de `client/src`:
 - `ui/text.rs` — campos de texto reutilizables (cursor, selección, portapapeles).
 - `chat.rs` — estado del chat (historial, desvanecimiento, scroll, autocompletado).
 - `voice.rs` — captura, remuestreo, PTT/umbral y mezcla de audio.
+- `ragdoll.rs` — simulación Verlet del cuerpo al morir (siete partículas con
+  masa, restricciones de distancia, gravedad y colisión con el mapa).
 
 Dentro de `common/src`:
 
@@ -193,6 +198,8 @@ Dentro de `common/src`:
   (`PlayerState::step`: integración exacta y colisiones por ejes).
 - `world.rs` — mapa y sólidos; `tuning.rs` — constantes de movimiento;
   `tick.rs` — acumulador de paso fijo.
+- `combat.rs` — zonas de impacto (`HitZone`), multiplicadores de daño, cajas
+  locales del jugador y raycast rayo-AABB para melee y explosiones.
 - `input.rs` — teclado/ratón.
 - `chat.rs`, `script.rs`, `voice.rs`, `lua.rs` — chat compartido, puente de
   logs Lua, constantes de voz y runtime Lua.
@@ -240,9 +247,17 @@ Dentro de `common/src`:
 - **Muerte cinematográfica**: al morir, la cámara baja hasta el suelo y ladea
   el horizonte durante 1,2 s, la mano se desliza fuera del encuadre y una
   viñeta oscura cierra la pantalla; el HUD normal se oculta y solo queda el
-  aviso de respawn. En tercera persona el modelo se desploma hacia delante y
-  los jugadores remotos caen con la misma pose. La muerte y el respawn siguen
-  siendo autoritativos del servidor: esto es solo presentación.
+  aviso de respawn. En tercera persona el cuerpo cae como un ragdoll de siete
+  partículas (cabeza, pecho, pelvis, manos y pies) con masas y restricciones
+  distintas; el impulso de muerte nace en la zona impactada y arrastra al
+  resto. La muerte y el respawn siguen siendo autoritativos del servidor:
+  esto es solo presentación.
+- **Combate por zonas**: el servidor lanza el rayo de melee contra cajas
+  locales de cabeza, torso, brazos y piernas. La cabeza hace `2×` de daño, el
+  torso `1×`, los brazos `0,5×` y las piernas `0,6×`; el cooldown de `0,35 s`
+  se valida también en el servidor para que no se pueda golpear a 400 Hz.
+  Las granadas mantienen su daño por radio y usan la zona más cercana solo
+  para el impulso del ragdoll.
 - **Texturas**: 16×16 procedurales, `MAG = NEAREST` y
   `MIN = NEAREST_MIPMAP_LINEAR` (nítidas de cerca, sin *aliasing*). Una
   textura por bloque (la rejilla mide 1 bloque y tiene subdivisión en 0,5), con

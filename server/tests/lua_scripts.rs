@@ -6,6 +6,7 @@ use std::net::UdpSocket;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+use sf_common::consts::PROTOCOL_VERSION;
 use sf_common::protocol::{ClientMsg, ServerMsg};
 
 struct ServerGuard(Child);
@@ -41,7 +42,7 @@ impl Probe {
     fn handshake(&mut self) {
         let hello = ClientMsg::Hello {
             name: "probe".into(),
-            version: 1,
+            version: PROTOCOL_VERSION,
         };
         let bytes = postcard::to_allocvec(&hello).unwrap();
         self.sock.send_to(&bytes, self.server_addr).unwrap();

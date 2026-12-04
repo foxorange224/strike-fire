@@ -32,10 +32,14 @@ use winit::window::WindowId;
 
 use crate::input::InputState;
 use crate::platform::GlWindow;
+use crate::ragdoll::Ragdoll;
 use crate::render::player::PlayerView;
 use crate::render::{MapAction, Renderer, ScoreboardData};
 use crate::view::Camera;
 use glow::HasContext;
+use sf_common::combat::{HitZone, closest_zone};
+use sf_common::protocol::DeathInfo;
+use sf_common::tuning::MELEE_COOLDOWN_SECS;
 
 const WINDOW_TITLE: &str = "Strike Fire";
 const WINDOW_WIDTH: u32 = 1280;
@@ -125,7 +129,6 @@ pub enum MenuAction {
     Play,
     OpenPlay,
     OpenSettings,
-    OpenControls,
     Back,
     CreateServer,
     FindServer,
@@ -140,7 +143,6 @@ pub enum MenuScreen {
     Main,
     Play,
     Settings,
-    Controls,
     CreateServer,
     FindServer,
 }
@@ -273,7 +275,7 @@ pub struct App {
     /// Último estado de pantalla completa aplicado a la ventana. Si el ajuste
     /// cambia con +/- o con F11, se sincroniza sin llamar a winit cada frame.
     applied_fullscreen: bool,
-    /// Índice de la acción que está esperando una tecla nueva en Controles.
+    /// Índice de la acción que espera una tecla nueva en Ajustes → Controles.
     rebinding: Option<usize>,
     pub server_max_players: u32,
     pub server_mode: GameMode,
@@ -330,7 +332,18 @@ pub struct App {
     death_pitch: f32,
     pub grenades: Vec<Grenade>,
     pub next_grenade_id: u32,
+    /// Destello de la mira y feedback al recibir un golpe. No controla la
+    /// animación del brazo: eso es `melee_anim`.
     pub melee_flash: f32,
+    /// Tiempo restante de la animación de golpe (1 → 0). Se separa del flash
+    /// para que un golpe recibido no haga que el jugador parezca pegar.
+    pub melee_anim: f32,
+    /// Cooldown local de ataque, alineado con el del servidor.
+    pub melee_cooldown: f32,
+    /// Ragdoll del jugador local mientras está muerto (visible en 3.ª persona).
+    local_ragdoll: Option<Ragdoll>,
+    /// Ragdolls de los jugadores remotos, indexados por id.
+    remote_ragdolls: HashMap<u32, Ragdoll>,
     pub explosion_flash: f32,
     pub camera_shake: f32,
     pub shake_timer: f32,
@@ -456,6 +469,10 @@ impl App {
             grenades: Vec::new(),
             next_grenade_id: 1,
             melee_flash: 0.0,
+            melee_anim: 0.0,
+            melee_cooldown: 0.0,
+            local_ragdoll: None,
+            remote_ragdolls: HashMap::new(),
             explosion_flash: 0.0,
             camera_shake: 0.0,
             shake_timer: 0.0,
@@ -616,7 +633,6 @@ impl App {
                 }
             }
             Some(ChatCommand::Help) => {
-                self.chat.system("Comandos disponibles:");
                 for spec in COMMANDS {
                     self.chat.system(format!(
                         "{} {} — {}",
@@ -646,6 +662,7 @@ impl App {
         self.net_players.clear();
         self.remote_players.clear();
         self.remote_poses.clear();
+        self.remote_ragdolls.clear();
         self.notices.clear();
         self.grenades.clear();
         self.map_open = false;
@@ -665,7 +682,6 @@ impl App {
         self.settings_return_pause = false;
         self.menu_cooldown = 0.0;
         self.release_cursor();
-        self.chat.system("Te has desconectado del servidor.");
     }
 
     fn chat_players(&self) -> Vec<String> {
@@ -885,7 +901,7 @@ impl App {
             return;
         }
 
-        // Navegación de Ajustes/Controles/Crear/Buscar con teclado.
+        // Navegación de Ajustes/Crear/Buscar con teclado.
         if pressed
             && !event.repeat
             && self.app_state == AppState::Menu
@@ -943,10 +959,7 @@ impl App {
                 AppState::Menu => {
                     // Escape vuelve atrás; solo sale del juego desde el menú
                     // principal. Antes cerraba el proceso desde cualquier menú.
-                    if (self.menu_screen == MenuScreen::Settings
-                        || self.menu_screen == MenuScreen::Controls)
-                        && self.settings_return_pause
-                    {
+                    if self.menu_screen == MenuScreen::Settings && self.settings_return_pause {
                         self.settings_return_pause = false;
                         self.menu_screen = MenuScreen::Main;
                         self.app_state = AppState::Paused;
@@ -1056,7 +1069,7 @@ impl App {
     fn menu_text_field(&self) -> Option<TextFieldId> {
         match self.menu_screen {
             MenuScreen::Main => Some(TextFieldId::Nickname),
-            MenuScreen::Settings | MenuScreen::Controls => {
+            MenuScreen::Settings => {
                 if self.settings_ui.selected_id() == Some(SettingId::PlayerName) {
                     Some(TextFieldId::Nickname)
                 } else {
@@ -1167,7 +1180,7 @@ impl App {
             return false;
         };
         match self.menu_screen {
-            MenuScreen::Settings | MenuScreen::Controls => {
+            MenuScreen::Settings => {
                 match code {
                     KeyCode::Tab => {
                         let index = SettingsCategory::ALL
@@ -1404,8 +1417,8 @@ impl App {
             return;
         };
 
-        // La escena 3D solo se dibuja en el menú principal. Ajustes y
-        // Controles lo usan un fondo oscuro: no tiene sentido animar el
+        // La escena 3D solo se dibuja en el menú principal. Ajustes usa
+        // un fondo oscuro: no tiene sentido animar el
         // mundo detrás de una pantalla de configuración y así no consume
         // GPU. Desde el pausa se usa el fondo semitransparente del
         // overlay para mantener la escena visible debajo.
@@ -1467,10 +1480,7 @@ impl App {
         if action != MenuAction::None {
             self.menu_cooldown = 0.5;
         }
-        if matches!(
-            self.menu_screen,
-            MenuScreen::Main | MenuScreen::Settings | MenuScreen::Controls
-        ) {
+        if matches!(self.menu_screen, MenuScreen::Main | MenuScreen::Settings) {
             self.sync_nickname();
         }
 
@@ -1493,23 +1503,12 @@ impl App {
                 self.refresh_voice_devices();
                 self.settings_ui.select_category(SettingsCategory::General);
                 self.menu_screen = MenuScreen::Settings;
-                self.settings_return_pause = false;
-            }
-            MenuAction::OpenControls => {
-                self.rebinding = None;
-                self.text_fields.blur();
-                self.refresh_voice_devices();
-                self.settings_ui.select_category(SettingsCategory::Controls);
-                self.menu_screen = MenuScreen::Settings;
                 self.settings_return_pause = self.app_state == AppState::Paused;
             }
             MenuAction::Back => {
                 self.rebinding = None;
                 self.text_fields.blur();
-                if (self.menu_screen == MenuScreen::Settings
-                    || self.menu_screen == MenuScreen::Controls)
-                    && self.settings_return_pause
-                {
+                if self.menu_screen == MenuScreen::Settings && self.settings_return_pause {
                     self.settings_return_pause = false;
                     self.menu_screen = MenuScreen::Main;
                     self.app_state = AppState::Paused;
@@ -1731,6 +1730,7 @@ impl App {
                 self.net_players.clear();
                 self.remote_players.clear();
                 self.remote_poses.clear();
+                self.remote_ragdolls.clear();
                 self.notices.clear();
                 self.cinematic = false;
                 self.cinematic_amount = 0.0;
@@ -1784,6 +1784,7 @@ impl App {
                 self.net_players.clear();
                 self.remote_players.clear();
                 self.remote_poses.clear();
+                self.remote_ragdolls.clear();
                 self.net_aligned = false;
                 self.net_generation = 0;
                 self.assigned_name = None;
@@ -1800,6 +1801,7 @@ impl App {
             self.net_generation = generation;
             self.net_aligned = false;
             self.remote_poses.clear();
+            self.remote_ragdolls.clear();
             if let Some(name) = welcome_name {
                 if self.assigned_name.as_deref() != Some(name.as_str()) {
                     // El aviso visible llega con PlayerJoined; aquí solo se
@@ -1821,10 +1823,31 @@ impl App {
                 // estado de muerte (salvo el breve margen tras revivir, para
                 // descartar snapshots antiguos con health=0).
                 if !self.dead && self.net_health_grace <= 0.0 {
-                    self.die();
+                    // El servidor es la autoridad: el ragdoll nace en la
+                    // posición y altura de ojos confirmadas en el snapshot.
+                    self.player.position = me.pos;
+                    self.player.velocity = me.vel;
+                    self.player.eye_height = me.eye_height;
+                    let info = me.death.unwrap_or(DeathInfo {
+                        zone: HitZone::Torso,
+                        impulse: Vec3::new(0.0, -1.5, 0.0),
+                    });
+                    self.die_with(info);
                 }
                 if self.dead {
                     self.player.health = 0.0;
+                    // Si el ragdoll no pudo arrancar con el primer snapshot,
+                    // se recupera en cuanto llegue la información de muerte.
+                    if self.local_ragdoll.is_none() {
+                        if let Some(info) = me.death {
+                            self.local_ragdoll = Some(Ragdoll::from_death(
+                                self.player.position,
+                                self.body_yaw,
+                                self.player.eye_height,
+                                info,
+                            ));
+                        }
+                    }
                 }
             } else {
                 if self.dead {
@@ -2000,6 +2023,7 @@ impl App {
                     attacker,
                     target,
                     dmg,
+                    zone,
                 } => {
                     if Some(attacker) == my_id {
                         // Pequeño golpe de cámara al acertar; el daño real
@@ -2014,10 +2038,11 @@ impl App {
                         self.camera_shake = self.camera_shake.max(0.25);
                     }
                     log::debug!(
-                        "melee: atacante={} objetivo={} daño={}",
+                        "melee: atacante={} objetivo={} daño={} zona={}",
                         attacker,
                         target,
-                        dmg
+                        dmg,
+                        zone.label()
                     );
                 }
                 _ => {}
@@ -2033,6 +2058,7 @@ impl App {
     fn smooth_remotes(&mut self, dt: f32) {
         if self.remote_players.is_empty() {
             self.remote_poses.clear();
+            self.remote_ragdolls.clear();
             return;
         }
         let ids: Vec<u32> = self.remote_players.iter().map(|p| p.id).collect();
@@ -2077,6 +2103,43 @@ impl App {
         }
     }
 
+    /// Avanza el ragdoll local y los remotos. Los cuerpos muertos se quedan
+    /// simulando mientras el servidor no confirme el respawn; al revivir se
+    /// eliminan para que el modelo vuelva a su pose normal.
+    fn update_ragdolls(&mut self, dt: f32) {
+        if self.dead {
+            if let Some(ragdoll) = &mut self.local_ragdoll {
+                ragdoll.step(&self.world, dt);
+            }
+        } else {
+            self.local_ragdoll = None;
+        }
+
+        let dead: Vec<(u32, Vec3, f32, f32, DeathInfo)> = self
+            .remote_players
+            .iter()
+            .filter_map(|p| {
+                if p.health > 0.0 {
+                    return None;
+                }
+                let info = p.death?;
+                let pose = self.remote_poses.get(&p.id).copied();
+                let feet = pose.map(|pose| pose.pos).unwrap_or(p.pos);
+                let yaw = pose.map(|pose| pose.yaw).unwrap_or(p.yaw);
+                Some((p.id, feet, yaw, p.eye_height, info))
+            })
+            .collect();
+        self.remote_ragdolls
+            .retain(|id, _| dead.iter().any(|(dead_id, ..)| dead_id == id));
+        for (id, feet, yaw, eye_height, info) in dead {
+            let ragdoll = self
+                .remote_ragdolls
+                .entry(id)
+                .or_insert_with(|| Ragdoll::from_death(feet, yaw, eye_height, info));
+            ragdoll.step(&self.world, dt);
+        }
+    }
+
     fn connect_selected_find_server(&mut self) {
         if self.find_server_selected < self.find_servers.len() {
             let addr = self.find_servers[self.find_server_selected].addr;
@@ -2118,9 +2181,21 @@ impl App {
         self.death_yaw = 0.0;
         self.death_pitch = 0.0;
         self.grenades.clear();
+        self.local_ragdoll = None;
+        self.melee_anim = 0.0;
+        self.melee_cooldown = 0.0;
     }
 
     fn die(&mut self) {
+        self.die_with(DeathInfo {
+            zone: HitZone::Torso,
+            impulse: Vec3::new(0.0, -1.5, 0.0),
+        });
+    }
+
+    /// Muerte con la información autoritativa del servidor (o una estimación
+    /// local si se juega sin red). Arranca el ragdoll una sola vez.
+    fn die_with(&mut self, info: DeathInfo) {
         if self.dead {
             return;
         }
@@ -2133,6 +2208,13 @@ impl App {
         self.death_yaw = self.camera.yaw;
         self.death_pitch = self.camera.pitch.clamp(-60.0, 45.0);
         self.player.health = 0.0;
+        self.melee_anim = 0.0;
+        self.local_ragdoll = Some(Ragdoll::from_death(
+            self.player.position,
+            self.body_yaw,
+            self.player.eye_height,
+            info,
+        ));
     }
 
     /// Progreso del colapso visual (0 vivo, 1 en el suelo), con una curva que
@@ -2193,10 +2275,15 @@ impl App {
     }
 
     fn do_melee(&mut self) {
+        if self.dead || self.melee_cooldown > 0.0 {
+            return;
+        }
         let (origin, dir) = self.aim_ray();
         // El daño y el alcance son autoridad del servidor. El cliente solo
         // reproduce la animación; el servidor valida distancia, cooldown y
-        // bloqueo con paredes.
+        // zona impactada. El cooldown local evita enviar ráfagas inútiles.
+        self.melee_cooldown = MELEE_COOLDOWN_SECS;
+        self.melee_anim = 1.0;
         self.melee_flash = 1.0;
         if let Some(net) = &self.net {
             net.send_melee(origin, dir);
@@ -2378,6 +2465,9 @@ impl App {
         self.handle_net_events();
         self.sync_net();
         self.smooth_remotes(frame_dt);
+        if self.app_state == AppState::Playing {
+            self.update_ragdolls(frame_dt);
+        }
         if !self.dead {
             if input.sneak != self.dbg_sneak {
                 self.dbg_sneak = input.sneak;
@@ -2462,12 +2552,29 @@ impl App {
                 // Online la vida es del servidor: el daño ya vendrá en el
                 // snapshot. Aplicarlo también aquí lo duplicaría.
                 if self.net.is_none() && !self.dead {
-                    let dist = (self.player.position - pos).length();
+                    // Mismo centro y distancia que usa el servidor: el daño
+                    // offline debe coincidir con el online.
+                    let center = self.player.position + Vec3::Y * 0.9;
+                    let dist = (center - pos).length();
                     if dist <= Grenade::EXPLOSION_RADIUS {
                         let dmg = 60.0 * (1.0 - dist / Grenade::EXPLOSION_RADIUS);
                         self.player.health = (self.player.health - dmg).max(0.0);
                         if self.player.health <= 0.0 {
-                            self.die();
+                            // La zona y el impulso se calculan igual que en el
+                            // servidor para que el ragdoll local arranque del
+                            // punto de la explosión.
+                            let (zone, _) = closest_zone(
+                                self.player.position,
+                                self.body_yaw,
+                                self.player.eye_height,
+                                pos,
+                            );
+                            let radial = (center - pos).normalize_or_zero();
+                            let strength = 6.0 + 8.0 * (1.0 - dist / Grenade::EXPLOSION_RADIUS);
+                            self.die_with(DeathInfo {
+                                zone,
+                                impulse: radial * strength + Vec3::Y * 3.0,
+                            });
                         }
                     }
                 }
@@ -2475,6 +2582,8 @@ impl App {
             self.grenades.retain(|g| !(g.exploded && g.flash <= 0.0));
         }
         self.melee_flash = (self.melee_flash - frame_dt * 3.2).max(0.0);
+        self.melee_cooldown = (self.melee_cooldown - frame_dt).max(0.0);
+        self.melee_anim = (self.melee_anim - frame_dt / 0.40).max(0.0);
         self.explosion_flash = (self.explosion_flash - frame_dt * 2.0).max(0.0);
 
         let speed = self.player.horizontal_speed();
@@ -2626,6 +2735,7 @@ impl App {
             first_person: self.view_mode.is_first_person(),
             health: self.player.health,
             death,
+            ragdoll: self.local_ragdoll.as_ref().map(|ragdoll| ragdoll.pose()),
         };
 
         let (width, height) = self.size;
@@ -2703,6 +2813,10 @@ impl App {
                     first_person: false,
                     health: p.health,
                     death: pose.death,
+                    ragdoll: self
+                        .remote_ragdolls
+                        .get(&p.id)
+                        .map(|ragdoll| ragdoll.pose()),
                 }
             })
             .collect();
@@ -2729,6 +2843,7 @@ impl App {
             self.server_mode,
             &grenade_positions,
             self.melee_flash,
+            self.melee_anim,
             self.explosion_flash,
             self.anim_time,
             scoreboard,
@@ -2828,15 +2943,6 @@ impl App {
                     self.menu_screen = MenuScreen::Settings;
                     self.settings_return_pause = true;
                 }
-                MenuAction::OpenControls => {
-                    self.rebinding = None;
-                    self.text_fields.blur();
-                    self.settings_ui.select_category(SettingsCategory::Controls);
-                    self.refresh_voice_devices();
-                    self.app_state = AppState::Menu;
-                    self.menu_screen = MenuScreen::Controls;
-                    self.settings_return_pause = true;
-                }
                 MenuAction::Back | MenuAction::Quit => {
                     self.app_state = AppState::Menu;
                     self.menu_screen = MenuScreen::Main;
@@ -2847,6 +2953,7 @@ impl App {
                     self.net_players.clear();
                     self.remote_players.clear();
                     self.remote_poses.clear();
+                    self.remote_ragdolls.clear();
                     self.notices.clear();
                     self.grenades.clear();
                     self.map_open = false;
@@ -2945,7 +3052,7 @@ impl ApplicationHandler for App {
         self.last_frame = Some(Instant::now());
 
         log::info!(
-            "mundo: {} bloques — tick fijo a {TICK_HZ} Hz — WASD mover, Espacio saltar, Shift/doble W esprintar, Ctrl agacharse/deslizar, F5 vista, F11 pantalla completa (remapeable en Controles)",
+            "mundo: {} bloques — tick fijo a {TICK_HZ} Hz — WASD mover, Espacio saltar, Shift/doble W esprintar, Ctrl agacharse/deslizar, F5 vista, F11 pantalla completa (remapeable en Ajustes → Controles)",
             self.world.blocks.len()
         );
     }
@@ -3002,10 +3109,7 @@ impl ApplicationHandler for App {
                         self.chat.scroll_by(lines * 3);
                     }
                 } else if self.app_state == AppState::Menu
-                    && matches!(
-                        self.menu_screen,
-                        MenuScreen::Settings | MenuScreen::Controls
-                    )
+                    && self.menu_screen == MenuScreen::Settings
                 {
                     self.settings_ui.scroll =
                         (self.settings_ui.scroll - lines as f32 * 34.0).max(0.0);

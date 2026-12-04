@@ -6,6 +6,7 @@
 //! servidor para predecir y reconciliar.
 
 pub mod chat;
+pub mod combat;
 pub mod consts;
 pub mod grenade;
 pub mod lua;

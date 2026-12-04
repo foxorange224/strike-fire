@@ -9,6 +9,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use glam::Vec3;
+use sf_common::consts::PROTOCOL_VERSION;
 use sf_common::physics::InputCommand;
 use sf_common::protocol::{ClientMsg, PlayerState, ServerMsg, Snapshot};
 
@@ -74,7 +75,7 @@ impl Probe {
     fn handshake(&mut self) {
         let hello = ClientMsg::Hello {
             name: "probe".into(),
-            version: 1,
+            version: PROTOCOL_VERSION,
         };
         let deadline = Instant::now() + Duration::from_secs(2);
         while Instant::now() < deadline {

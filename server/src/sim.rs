@@ -1,16 +1,17 @@
 use crate::net::{NetEvent, bind, send_msg};
-use crate::session::{
-    AUTO_RESPAWN_DELAY, GRENADE_COOLDOWN, MANUAL_RESPAWN_DELAY, MELEE_COOLDOWN, SessionTable,
-};
+use crate::session::{AUTO_RESPAWN_DELAY, GRENADE_COOLDOWN, MANUAL_RESPAWN_DELAY, SessionTable};
 use glam::Vec3;
 use sf_common::chat::{ChatCommand, ChatLine, ServerAction, parse_command, sanitize_chat};
-use sf_common::consts::TICK_HZ;
+use sf_common::combat::{HitZone, closest_zone, raycast_player};
+use sf_common::consts::{PROTOCOL_VERSION, TICK_HZ};
 use sf_common::grenade::Grenade;
 use sf_common::nickname::sanitize_nickname;
 use sf_common::physics::MovementFlags;
-use sf_common::protocol::{ClientMsg, PlayerState as NetPlayerState, ServerMsg, Snapshot, Team};
+use sf_common::protocol::{
+    ClientMsg, DeathInfo, PlayerState as NetPlayerState, ServerMsg, Snapshot, Team,
+};
 use sf_common::tick::{FixedStepper, StepInfo};
-use sf_common::tuning::{MELEE_DAMAGE, MELEE_RANGE};
+use sf_common::tuning::{MELEE_COOLDOWN_SECS, MELEE_DAMAGE, MELEE_RANGE};
 use sf_common::world::World;
 use std::net::{SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
@@ -23,8 +24,6 @@ pub enum RunOutcome {
     Restart,
 }
 
-/// Grosor del cono de golpe cuerpo a cuerpo, en bloques.
-const MELEE_RADIUS: f32 = 0.8;
 /// Granadas simultáneas como máximo; evita que un cliente spammee el bucle.
 const MAX_GRENADES: usize = 64;
 
@@ -104,7 +103,16 @@ pub fn run(
         while let Ok(ev) = handle.rx.try_recv() {
             match ev {
                 NetEvent::Packet { from, msg } => match msg {
-                    ClientMsg::Hello { name, version: _ } => {
+                    ClientMsg::Hello { name, version } => {
+                        if version != PROTOCOL_VERSION {
+                            let reject = ServerMsg::Reject {
+                                reason: format!(
+                                    "Versión incompatible: servidor {PROTOCOL_VERSION}, cliente {version}."
+                                ),
+                            };
+                            send_msg(&handle.socket, from, &reject);
+                            continue;
+                        }
                         if !sessions.sessions.contains_key(&from)
                             && sessions.sessions.len() >= max_players as usize
                         {
@@ -152,11 +160,6 @@ pub fn run(
                                 team: Team::for_player(id, teams),
                             };
                             broadcast(&handle.socket, &sessions, &joined);
-                            broadcast_chat(
-                                &handle.socket,
-                                &sessions,
-                                ChatLine::system(format!("{assigned} se ha conectado.")),
-                            );
                             if host_id.is_none() {
                                 host_id = Some(id);
                                 broadcast_chat(
@@ -234,11 +237,6 @@ pub fn run(
                                 };
                             }
                             Some(ChatCommand::Help) => {
-                                send_chat(
-                                    &handle.socket,
-                                    from,
-                                    ChatLine::system("Comandos disponibles:"),
-                                );
                                 for spec in sf_common::chat::COMMANDS {
                                     send_chat(
                                         &handle.socket,
@@ -361,7 +359,10 @@ pub fn run(
                     ClientMsg::Kill => {
                         sessions.touch(from);
                         if let Some(s) = sessions.sessions.get_mut(&from) {
-                            s.mark_dead();
+                            s.mark_dead(DeathInfo {
+                                zone: HitZone::Torso,
+                                impulse: Vec3::new(0.0, -1.5, 0.0),
+                            });
                         }
                     }
                     ClientMsg::MeleeAttack { dir, .. } => {
@@ -369,53 +370,57 @@ pub fn run(
                         let Some(dir) = clean_dir(dir) else { continue };
                         // Origen autoritativo: se ignora el que manda el
                         // cliente y se usa el ojo del jugador en el servidor.
-                        let Some(attacker) = sessions.sessions.get_mut(&from) else {
-                            continue;
-                        };
-                        if attacker.state.health <= 0.0 {
-                            continue;
-                        }
                         let now = Instant::now();
-                        if attacker
-                            .last_melee
-                            .map(|t| now.duration_since(t) < MELEE_COOLDOWN)
-                            .unwrap_or(false)
-                        {
-                            continue;
-                        }
-                        attacker.last_melee = Some(now);
-                        let origin = attacker.state.eye_position();
-                        let attacker_id = attacker.id;
+                        let (attacker_id, origin) = {
+                            let Some(attacker) = sessions.sessions.get_mut(&from) else {
+                                continue;
+                            };
+                            if attacker.state.health <= 0.0 {
+                                continue;
+                            }
+                            if attacker
+                                .last_melee
+                                .map(|t| now.duration_since(t).as_secs_f32() < MELEE_COOLDOWN_SECS)
+                                .unwrap_or(false)
+                            {
+                                continue;
+                            }
+                            attacker.last_melee = Some(now);
+                            (attacker.id, attacker.state.eye_position())
+                        };
 
-                        // Objetivo más cercano al rayo, solo entre vivos.
-                        let mut best: Option<(u32, f32)> = None;
+                        // Objetivo y zona más cercanos al rayo, solo entre
+                        // vivos. Las cajas se giran con la guiñada del cuerpo
+                        // que el servidor ya conoce.
+                        let mut best: Option<(u32, HitZone, f32)> = None;
                         for s in sessions.sessions.values() {
                             if s.id == attacker_id || s.state.health <= 0.0 {
                                 continue;
                             }
-                            let center = s.state.position + Vec3::Y * 0.9;
-                            let to = center - origin;
-                            let t = to.dot(dir);
-                            if t < 0.0 || t > MELEE_RANGE {
+                            let Some(hit) = raycast_player(
+                                s.state.position,
+                                s.input.yaw,
+                                s.state.eye_height,
+                                origin,
+                                dir,
+                                MELEE_RANGE,
+                            ) else {
                                 continue;
-                            }
-                            let closest = origin + dir * t;
-                            let dist = (closest - center).length();
-                            if dist <= MELEE_RADIUS {
-                                let cand = (s.id, t);
-                                if best.map(|b| t < b.1).unwrap_or(true) {
-                                    best = Some(cand);
-                                }
+                            };
+                            if best.map(|b| hit.distance < b.2).unwrap_or(true) {
+                                best = Some((s.id, hit.zone, hit.distance));
                             }
                         }
-                        if let Some((target, _)) = best {
+                        if let Some((target, zone, _)) = best {
+                            let dmg = MELEE_DAMAGE * zone.multiplier();
+                            let impulse = dir * 7.0 + Vec3::Y * 2.0;
                             let mut killed = false;
                             if let Some(s) = sessions.sessions.values_mut().find(|s| s.id == target)
                             {
                                 let was_alive = s.state.health > 0.0;
-                                s.state.health = (s.state.health - MELEE_DAMAGE).max(0.0);
+                                s.state.health = (s.state.health - dmg).max(0.0);
                                 if was_alive && s.state.health <= 0.0 {
-                                    s.mark_dead();
+                                    s.mark_dead(DeathInfo { zone, impulse });
                                     killed = true;
                                 }
                             }
@@ -429,7 +434,8 @@ pub fn run(
                             let hit = ServerMsg::MeleeHit {
                                 attacker: attacker_id,
                                 target,
-                                dmg: MELEE_DAMAGE,
+                                dmg,
+                                zone,
                             };
                             broadcast(&handle.socket, &sessions, &hit);
                         }
@@ -481,11 +487,6 @@ pub fn run(
                 name: session.name.clone(),
             };
             broadcast(&handle.socket, &sessions, &left);
-            broadcast_chat(
-                &handle.socket,
-                &sessions,
-                ChatLine::system(format!("{} se ha desconectado.", session.name)),
-            );
             if host_id == Some(session.id) {
                 host_id = None;
             }
@@ -520,14 +521,20 @@ pub fn run(
                 }
                 let events = s.state.step(&world, &s.input, 1.0 / TICK_HZ as f32);
                 if events.fell_out {
-                    s.mark_dead();
+                    s.mark_dead(DeathInfo {
+                        zone: HitZone::Torso,
+                        impulse: Vec3::NEG_Y * 2.0,
+                    });
                     continue;
                 }
                 let fall = sf_common::tuning::fall_damage(events.fall_distance);
                 if fall > 0.0 {
                     s.state.health = (s.state.health - fall).max(0.0);
                     if s.state.health <= 0.0 {
-                        s.mark_dead();
+                        s.mark_dead(DeathInfo {
+                            zone: HitZone::Torso,
+                            impulse: Vec3::NEG_Y * 2.5,
+                        });
                     }
                 }
             }
@@ -541,12 +548,24 @@ pub fn run(
                         if s.is_dead() {
                             continue;
                         }
-                        let dist = (s.state.position - g.pos).length();
+                        let center = s.state.position + Vec3::Y * 0.9;
+                        let dist = (center - g.pos).length();
                         if dist <= Grenade::EXPLOSION_RADIUS {
+                            let (zone, _) = closest_zone(
+                                s.state.position,
+                                s.input.yaw,
+                                s.state.eye_height,
+                                g.pos,
+                            );
                             let dmg = 60.0 * (1.0 - dist / Grenade::EXPLOSION_RADIUS);
                             s.state.health = (s.state.health - dmg).max(0.0);
                             if s.state.health <= 0.0 {
-                                s.mark_dead();
+                                let radial = (center - g.pos).normalize_or_zero();
+                                let strength = 6.0 + 8.0 * (1.0 - dist / Grenade::EXPLOSION_RADIUS);
+                                s.mark_dead(DeathInfo {
+                                    zone,
+                                    impulse: radial * strength + Vec3::Y * 3.0,
+                                });
                                 killed = true;
                             }
                         }
@@ -587,6 +606,7 @@ pub fn run(
                     ),
                     eye_height: s.state.eye_height,
                     health: s.state.health,
+                    death: s.death_info,
                     ping_ms: s.ping_ms,
                     kills: s.kills,
                     deaths: s.deaths,

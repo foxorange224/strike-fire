@@ -139,6 +139,7 @@ void main() {
         server_mode: GameMode,
         grenades: &[glam::Vec3],
         melee_flash: f32,
+        melee_anim: f32,
         explosion_flash: f32,
         time: f32,
         scoreboard: ScoreboardData<'_>,
@@ -193,9 +194,15 @@ void main() {
         // dibujan después del mundo (para que el depth test las recorte contra
         // paredes) y antes de los modelos.
         let mut shadows: Vec<(glam::Vec3, f32)> = Vec::with_capacity(remotes.len() + 1);
-        shadows.push((view.feet + glam::Vec3::Y * 0.02, 0.55));
+        shadows.push((
+            shadow_anchor(&self.world_data, view.feet, view.ragdoll.as_ref()),
+            0.55,
+        ));
         for remote in remotes {
-            shadows.push((remote.feet + glam::Vec3::Y * 0.02, 0.55));
+            shadows.push((
+                shadow_anchor(&self.world_data, remote.feet, remote.ragdoll.as_ref()),
+                0.55,
+            ));
         }
         for pos in grenades {
             let floor_y = if self.world_data.is_hole(glam::Vec2::new(pos.x, pos.z)) {
@@ -228,7 +235,7 @@ void main() {
                 view.walk_phase,
                 view.walk_amount,
                 view.crouch,
-                melee_flash,
+                melee_anim,
                 time,
                 cinematic,
                 view.death,
@@ -483,6 +490,7 @@ void main() {
             first_person: false,
             health: 100.0,
             death: 0.0,
+            ragdoll: None,
         };
         self.player.draw(gl, &view_projection, &model);
         unsafe {
@@ -491,7 +499,7 @@ void main() {
         }
     }
 
-    /// Limpia la pantalla con un fondo oscuro. Ajustes y Controles lo usan en
+    /// Limpia la pantalla con un fondo oscuro. Ajustes lo usa en
     /// vez de la escena 3D del menú principal: no tiene sentido animar el
     /// mundo detrás de una pantalla de configuración y así no consume GPU.
     pub fn draw_dark_background(&self, gl: &glow::Context, width: u32, height: u32) {
@@ -507,7 +515,7 @@ void main() {
 
     /// Fondo oscuro semitransparente tipo pausa, sin limpiar el buffer:
     /// deja visible el frame anterior (la escena del juego) bajo una capa
-    /// oscura. Se usa al abrir Ajustes/Controles desde el pausa.
+    /// oscura. Se usa al abrir Ajustes desde el pausa.
     pub fn draw_dark_overlay(&mut self, gl: &glow::Context, width: u32, height: u32) {
         if width == 0 || height == 0 {
             return;
@@ -589,7 +597,7 @@ void main() {
         let mpx = px.max(2.0);
         let (w, h) = (width as f32, height as f32);
         let cx = (w * 0.5).round();
-        let settings_screen = matches!(screen, MenuScreen::Settings | MenuScreen::Controls);
+        let settings_screen = screen == MenuScreen::Settings;
         let left_layout = matches!(screen, MenuScreen::Main | MenuScreen::Play);
 
         let panel_w = (w * 0.46).min(470.0 * px).max(270.0 * px);
@@ -629,7 +637,7 @@ void main() {
         }
 
         let title = match screen {
-            MenuScreen::Settings | MenuScreen::Controls => "AJUSTES",
+            MenuScreen::Settings => "AJUSTES",
             _ => "STRIKE FIRE",
         };
         let title_px = mpx * 2.0;
@@ -1626,8 +1634,7 @@ void main() {
         let buttons = [
             ("CONTINUAR CON EL JUEGO", MenuAction::Play, 0.0f32),
             ("AJUSTES", MenuAction::OpenSettings, 1.0),
-            ("CONTROLES", MenuAction::OpenControls, 2.0),
-            ("DESCONECTARSE / MENU PRINCIPAL", MenuAction::Back, 3.0),
+            ("DESCONECTARSE / MENU PRINCIPAL", MenuAction::Back, 2.0),
         ];
         let start_y = (h * 0.4).round();
         for (label, act, idx) in &buttons {
@@ -1743,18 +1750,19 @@ void main() {
             &label,
         );
 
-        // Feed de conexión/desconexión, encima de la barra de vida. Se
-        // muestran los últimos cinco avisos y el más reciente queda abajo.
+        // Feed de conexión/desconexión en la esquina superior izquierda,
+        // debajo de FPS y del estado de conexión. Así no compite con el chat
+        // ni con la barra de vida, que viven en la parte inferior.
         if !notices.is_empty() {
             let shown: Vec<&(String, f32)> = notices.iter().rev().take(5).collect();
             let line_h = 9.0 * px;
             for (i, (text, ttl)) in shown.iter().rev().enumerate() {
                 let alpha = (ttl / 0.6).clamp(0.0, 1.0);
-                let y = (by - 10.0 * px - (shown.len() - i) as f32 * line_h).round();
+                let ny = (y + 20.0 * px + i as f32 * line_h).round();
                 let color = [0.92, 0.95, 1.0, alpha];
                 let shadow = [0.0, 0.0, 0.0, 0.65 * alpha];
-                self.hud.text(bx + px, y + px, px, shadow, text);
-                self.hud.text(bx, y, px, color, text);
+                self.hud.text(x + px, ny + px, px, shadow, text);
+                self.hud.text(x, ny, px, color, text);
             }
         }
 
@@ -2001,6 +2009,7 @@ void main() {
                 movement: Default::default(),
                 eye_height: 1.62,
                 health: data.my_health,
+                death: None,
                 ping_ms: data.my_ping,
                 kills: 0,
                 deaths: 0,
@@ -2647,6 +2656,9 @@ void main() {
         let (w, h) = (width as f32, height as f32);
         let box_w = (w * 0.58).min(820.0 * px).max(300.0 * px);
         let box_x = 8.0 * px;
+        // El chat se ancla por encima de la barra de vida (que ocupa los
+        // últimos 32 px). Antes llegaba hasta el borde inferior y tapaba el HP.
+        let chat_bottom = 44.0 * px;
         let line_h = 9.0 * text_px;
         let max_chars = ((box_w - 16.0 * px) / (6.0 * text_px)).floor().max(8.0) as usize;
         let visible = chat.visible(if chat.open {
@@ -2665,7 +2677,7 @@ void main() {
 
         if chat.open {
             let box_h = (h * 0.46).min(380.0 * px).max(170.0 * px);
-            let box_y = (h - box_h - 8.0 * px).max(0.0);
+            let box_y = (h - box_h - chat_bottom).max(0.0);
             hud.rect(box_x, box_y, box_w, box_h, [0.0, 0.0, 0.0, 0.58]);
             hud.rect(box_x, box_y, box_w, 2.0 * px, [0.35, 0.55, 0.85, 0.7]);
             let input_h = 16.0 * px.max(2.0);
@@ -2734,7 +2746,7 @@ void main() {
         } else {
             let max_lines = crate::chat::CLOSED_LINES * 2;
             let start = wrapped.len().saturating_sub(max_lines);
-            let mut y = h - 10.0 * px - (wrapped.len() - start) as f32 * line_h;
+            let mut y = h - chat_bottom - (wrapped.len() - start) as f32 * line_h;
             for (text, color, alpha) in &wrapped[start..] {
                 hud.text_shadow(
                     box_x,
@@ -2754,6 +2766,25 @@ void main() {
             gl.disable(glow::BLEND);
         }
     }
+}
+
+/// Punto donde se dibuja la sombra blob de un jugador. Si está en ragdoll,
+/// sigue al torso en horizontal y se apoya en el suelo real (incluida la fosa).
+fn shadow_anchor(
+    world: &World,
+    feet: glam::Vec3,
+    ragdoll: Option<&player::RagdollPose>,
+) -> glam::Vec3 {
+    let Some(ragdoll) = ragdoll else {
+        return feet + glam::Vec3::Y * 0.02;
+    };
+    let torso = ragdoll.parts[1].w_axis.truncate();
+    let floor_y = if world.is_hole(glam::Vec2::new(torso.x, torso.z)) {
+        -2.86
+    } else {
+        0.02
+    };
+    glam::Vec3::new(torso.x, floor_y, torso.z)
 }
 
 /// Parte una línea de chat en trozos que caben en el ancho del panel. Respeta

@@ -45,4 +45,4 @@ pub const COLLISION_EPSILON: f32 = 1e-3;
 pub const STEP_HEIGHT: f32 = 0.6;
 
 /// Versión del protocolo de red.
-pub const PROTOCOL_VERSION: u8 = 1;
+pub const PROTOCOL_VERSION: u8 = 2;
