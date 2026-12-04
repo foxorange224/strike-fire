@@ -8,6 +8,7 @@ use std::ffi::CString;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
+use glow::HasContext;
 use glutin::config::{Config, ConfigTemplateBuilder, GlConfig};
 use glutin::context::{
     ContextApi, ContextAttributesBuilder, NotCurrentGlContext, PossiblyCurrentContext, Version,
@@ -15,11 +16,70 @@ use glutin::context::{
 use glutin::display::{GetGlDisplay, GlDisplay};
 use glutin::surface::{GlSurface, Surface, SwapInterval, WindowSurface};
 use glutin_winit::{DisplayBuilder, GlWindow as GlWindowExt};
-use glow::HasContext;
 use winit::dpi::LogicalSize;
 use winit::event_loop::ActiveEventLoop;
 use winit::raw_window_handle::HasWindowHandle;
-use winit::window::{CursorGrabMode, Fullscreen, Window, WindowAttributes};
+use winit::window::{CursorGrabMode, Fullscreen, Icon, Window, WindowAttributes};
+
+/// Icono pixel-art de 16×16 escalado a 32×32. Se usa tanto en la ventana como,
+/// en Windows, para generar el `.ico` del ejecutable.
+const ICON_PATTERN: [&str; 16] = [
+    "................",
+    "......oo........",
+    ".....oooo.......",
+    "....oooooo......",
+    "...oooooOo......",
+    "...ooooOOo......",
+    "..oooOOOOoo.....",
+    "..ooOOOOOOo.....",
+    ".oooOOOOOOoo....",
+    ".ooOOOOOOOOo....",
+    ".ooOOOOOOOOo....",
+    "..oOOOOOOOOo....",
+    "..ooOOOOOOoo....",
+    "...oooooooo.....",
+    "....oooooo......",
+    "................",
+];
+
+fn icon_rgba(size: usize) -> Vec<u8> {
+    let mut rgba = vec![0u8; size * size * 4];
+    // Fondo azul oscuro con un borde sutil, para que el icono se lea en
+    // cualquier barra de tareas.
+    for y in 0..size {
+        for x in 0..size {
+            let i = (y * size + x) * 4;
+            let edge = x == 0 || y == 0 || x + 1 == size || y + 1 == size;
+            let (r, g, b) = if edge { (18, 22, 34) } else { (28, 34, 52) };
+            rgba[i..i + 4].copy_from_slice(&[r, g, b, 255]);
+        }
+    }
+    let cell = (size / 16).max(1);
+    for (py, row) in ICON_PATTERN.iter().enumerate() {
+        for (px, ch) in row.chars().enumerate() {
+            let color = match ch {
+                'o' => [235, 96, 24, 255],
+                'O' => [255, 214, 64, 255],
+                _ => continue,
+            };
+            for dy in 0..cell {
+                for dx in 0..cell {
+                    let x = px * cell + dx;
+                    let y = py * cell + dy;
+                    if x < size && y < size {
+                        let i = (y * size + x) * 4;
+                        rgba[i..i + 4].copy_from_slice(&color);
+                    }
+                }
+            }
+        }
+    }
+    rgba
+}
+
+fn window_icon() -> Option<Icon> {
+    Icon::from_rgba(icon_rgba(32), 32, 32).ok()
+}
 
 /// Puntúa las configuraciones que ofrece el driver: queremos depth de 24 bits
 /// y **cero multisampling** (el MSAA emborrona el pixel-art).
@@ -41,9 +101,26 @@ impl GlWindow {
         width: u32,
         height: u32,
     ) -> Result<Self, String> {
+        // El tamaño pedido es lógico, pero en pantallas pequeñas (o con
+        // escala 125 %) una ventana de 1280×720 puede acabar siendo mayor que
+        // el monitor y dejar el menú centrado fuera de la vista. Se recorta al
+        // espacio lógico disponible dejando margen para decoraciones.
+        let (mut target_w, mut target_h) = (width as f64, height as f64);
+        if let Some(monitor) = event_loop.primary_monitor() {
+            let scale = monitor.scale_factor().max(0.5);
+            let size = monitor.size();
+            let avail_w = (size.width as f64 / scale - 64.0).max(640.0);
+            let avail_h = (size.height as f64 / scale - 120.0).max(360.0);
+            target_w = target_w.min(avail_w);
+            target_h = target_h.min(avail_h);
+        }
         let attributes: WindowAttributes = Window::default_attributes()
             .with_title(title)
-            .with_inner_size(LogicalSize::new(width, height))
+            .with_window_icon(window_icon())
+            .with_inner_size(LogicalSize::new(
+                target_w.round() as u32,
+                target_h.round() as u32,
+            ))
             .with_min_inner_size(LogicalSize::new(640u32, 360u32));
 
         let template = ConfigTemplateBuilder::new()
@@ -67,9 +144,8 @@ impl GlWindow {
             })
             .map_err(|err| format!("no se pudo crear la ventana / plataforma GL: {err}"))?;
 
-        let window = Arc::new(
-            window.ok_or_else(|| "la plataforma GL no devolvió una ventana".to_string())?,
-        );
+        let window =
+            Arc::new(window.ok_or_else(|| "la plataforma GL no devolvió una ventana".to_string())?);
 
         let raw_window_handle = window.window_handle().ok().map(|handle| handle.as_raw());
         let display = gl_config.display();
@@ -157,20 +233,28 @@ impl GlWindow {
         self.window.set_cursor_visible(true);
     }
 
+    /// Activa o desactiva la pantalla completa sin bordes.
+    pub fn set_fullscreen(&self, enabled: bool) -> Result<(), String> {
+        if enabled {
+            if self.window.fullscreen().is_none() {
+                let monitor = self
+                    .window
+                    .current_monitor()
+                    .ok_or_else(|| "no hay un monitor actual".to_string())?;
+                self.window
+                    .set_fullscreen(Some(Fullscreen::Borderless(Some(monitor))));
+            }
+        } else {
+            self.window.set_fullscreen(None);
+        }
+        Ok(())
+    }
+
     /// Alterna pantalla completa sin bordes (F11). Devuelve el modo nuevo.
     pub fn toggle_fullscreen(&self) -> Result<bool, String> {
-        if self.window.fullscreen().is_some() {
-            self.window.set_fullscreen(None);
-            Ok(false)
-        } else {
-            let monitor = self
-                .window
-                .current_monitor()
-                .ok_or_else(|| "no hay un monitor actual".to_string())?;
-            self.window
-                .set_fullscreen(Some(Fullscreen::Borderless(Some(monitor))));
-            Ok(true)
-        }
+        let enabled = self.window.fullscreen().is_none();
+        self.set_fullscreen(enabled)?;
+        Ok(enabled)
     }
 
     pub fn gl_version(&self) -> String {

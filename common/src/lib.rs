@@ -5,12 +5,17 @@
 //! protocolo. El cliente nunca implementa su propia física: reutiliza la del
 //! servidor para predecir y reconciliar.
 
+pub mod chat;
 pub mod consts;
+pub mod grenade;
+pub mod lua;
 pub mod math;
+pub mod nickname;
 pub mod physics;
+pub mod protocol;
+pub mod script;
+pub mod settings;
 pub mod tick;
 pub mod tuning;
+pub mod voice;
 pub mod world;
-pub mod protocol;
-pub mod grenade;
-pub mod settings;

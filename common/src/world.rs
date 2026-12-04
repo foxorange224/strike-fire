@@ -165,6 +165,10 @@ impl World {
         ));
 
         // Fosa: hueco en el piso más paredes y fondo, para que se vea profunda.
+        // Las paredes terminan un pelín por debajo del plano del piso: si su
+        // cara superior quedara exactamente en y = 0, competiría con la
+        // baldosa que tiene encima y el borde parpadearía (z-fighting).
+        const PIT_WALL_TOP: f32 = -0.02;
         let (pit_min, pit_max) = (Vec2::new(6.0, 2.0), Vec2::new(10.0, 6.0));
         blocks.push(Block::new(
             Vec3::new(pit_min.x, -3.0, pit_min.y),
@@ -174,22 +178,22 @@ impl World {
         // Paredes justo por fuera del hueco (quedan bajo el piso).
         blocks.push(Block::new(
             Vec3::new(pit_min.x, -3.0, pit_min.y - 0.1),
-            Vec3::new(pit_max.x, 0.0, pit_min.y),
+            Vec3::new(pit_max.x, PIT_WALL_TOP, pit_min.y),
             Material::Stone,
         ));
         blocks.push(Block::new(
             Vec3::new(pit_min.x, -3.0, pit_max.y),
-            Vec3::new(pit_max.x, 0.0, pit_max.y + 0.1),
+            Vec3::new(pit_max.x, PIT_WALL_TOP, pit_max.y + 0.1),
             Material::Stone,
         ));
         blocks.push(Block::new(
             Vec3::new(pit_min.x - 0.1, -3.0, pit_min.y),
-            Vec3::new(pit_min.x, 0.0, pit_max.y),
+            Vec3::new(pit_min.x, PIT_WALL_TOP, pit_max.y),
             Material::Stone,
         ));
         blocks.push(Block::new(
             Vec3::new(pit_max.x, -3.0, pit_min.y),
-            Vec3::new(pit_max.x + 0.1, 0.0, pit_max.y),
+            Vec3::new(pit_max.x + 0.1, PIT_WALL_TOP, pit_max.y),
             Material::Stone,
         ));
 
@@ -216,7 +220,10 @@ mod tests {
         let world = World::test_map();
         assert!(world.is_hole(Vec2::new(8.0, 4.0)), "centro de la fosa");
         assert!(!world.is_hole(Vec2::new(0.0, 0.0)), "centro del mapa");
-        assert!(!world.is_hole(Vec2::new(8.0, 7.0)), "justo al lado de la fosa");
+        assert!(
+            !world.is_hole(Vec2::new(8.0, 7.0)),
+            "justo al lado de la fosa"
+        );
     }
 
     #[test]

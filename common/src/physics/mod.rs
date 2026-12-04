@@ -10,9 +10,12 @@
 //! misma velocidad de crucero. Es la base de la reconciliación del Paso 5.
 
 pub mod aabb;
+pub mod collision;
 pub mod input;
+pub mod movement;
 pub mod player;
 
 pub use aabb::Aabb;
 pub use input::InputCommand;
-pub use player::PlayerState;
+pub use movement::MovementFlags;
+pub use player::{PlayerState, StepEvents};

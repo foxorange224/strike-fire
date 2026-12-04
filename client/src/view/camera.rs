@@ -9,9 +9,6 @@ use glam::camera::rh::{proj::opengl, view};
 use glam::{Mat4, Vec3};
 use sf_common::math::{clamp_pitch, look_dir, wrap_yaw};
 
-/// Grados de giro por píxel de ratón.
-pub const MOUSE_SENSITIVITY: f32 = 0.095;
-
 pub struct Camera {
     /// Posición de los ojos, en bloques.
     pub position: Vec3,
@@ -19,6 +16,10 @@ pub struct Camera {
     pub yaw: f32,
     /// Grados; positivo mira hacia arriba.
     pub pitch: f32,
+    /// Grados de alabeo alrededor de la dirección de vista. Solo se usa en la
+    /// animación de muerte: el horizonte se ladea sin cambiar hacia dónde se
+    /// mira.
+    pub roll: f32,
     pub fov_y_deg: f32,
     pub near: f32,
     pub far: f32,
@@ -30,6 +31,7 @@ impl Camera {
             position,
             yaw: wrap_yaw(yaw),
             pitch: clamp_pitch(pitch),
+            roll: 0.0,
             fov_y_deg: 75.0,
             near: 0.05,
             far: 400.0,
@@ -49,8 +51,18 @@ impl Camera {
     }
 
     /// Matriz de vista (mundo → cámara).
+    ///
+    /// `roll` ladea el horizonte girando el vector "arriba" alrededor de la
+    /// dirección de vista. La cámara sigue mirando al mismo punto; solo cambia
+    /// la orientación de la pantalla.
     pub fn view_matrix(&self) -> Mat4 {
-        view::look_to_mat4(self.position, self.forward(), Vec3::Y)
+        let forward = self.forward();
+        let up = if self.roll.abs() > 1e-4 {
+            glam::Quat::from_axis_angle(forward, self.roll.to_radians()) * Vec3::Y
+        } else {
+            Vec3::Y
+        };
+        view::look_to_mat4(self.position, forward, up)
     }
 
     /// Matriz `proyección * vista`, con clip space de OpenGL (z en [-1, 1]).
@@ -95,5 +107,17 @@ mod tests {
         let clip = vp * Vec4::new(2.0, 0.0, -10.0, 1.0);
         let ndc = clip.truncate() / clip.w;
         assert!(ndc.x > 0.0, "x: {}", ndc.x);
+    }
+
+    /// El alabeo de la muerte no debe cambiar hacia dónde se mira, solo cómo
+    /// se orienta la pantalla; la matriz sigue siendo finita y usable.
+    #[test]
+    fn el_alabeo_conserva_la_direccion_de_mirada() {
+        let mut camera = Camera::new(Vec3::new(1.0, 1.62, 2.0), -35.0, 12.0);
+        let before = camera.forward();
+        camera.roll = 72.0;
+        assert!((camera.forward() - before).length() < 1e-6);
+        let vp = camera.view_projection(16.0 / 9.0);
+        assert!(vp.to_cols_array().iter().all(|v| v.is_finite()));
     }
 }

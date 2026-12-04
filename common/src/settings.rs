@@ -76,8 +76,7 @@ pub fn save(settings: &Settings) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    let json = serde_json::to_string_pretty(settings)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+    let json = serde_json::to_string_pretty(settings).map_err(std::io::Error::other)?;
     fs::write(path, json)
 }
 
@@ -141,7 +140,13 @@ impl Settings {
             4 => self.voice_input_device.clone(),
             5 => format!("{:.2}", self.voice_volume),
             6 => format!("{:.2}", self.voice_threshold),
-            7 => if self.push_to_talk { "Si".to_string() } else { "No".to_string() },
+            7 => {
+                if self.push_to_talk {
+                    "Si".to_string()
+                } else {
+                    "No".to_string()
+                }
+            }
             _ => String::new(),
         }
     }

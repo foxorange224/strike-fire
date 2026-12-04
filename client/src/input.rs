@@ -40,6 +40,12 @@ impl InputState {
         self.keys.contains(&code)
     }
 
+    /// Olvida todas las teclas pulsadas. Al perder el foco no llegan los
+    /// eventos de release y el jugador seguiría andando solo al volver.
+    pub fn clear(&mut self) {
+        self.keys.clear();
+    }
+
     pub fn add_mouse_delta(&mut self, dx: f32, dy: f32) {
         self.mouse_delta.0 += dx;
         self.mouse_delta.1 += dy;

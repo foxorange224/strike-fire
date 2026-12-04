@@ -19,6 +19,102 @@ struct HudVertex {
     color: [f32; 4],
 }
 
+/// Estado resumido del jugador que alimenta la animación de la mira.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CrosshairState {
+    /// 0 quieto, 1 caminando, >1 esprintando.
+    pub walk: f32,
+    /// 0 sin esprintar, 1 esprintando a tope.
+    pub sprint: f32,
+    /// 0 de pie, 1 totalmente agachado.
+    pub crouch: f32,
+    /// 0 sin deslizar, 1 deslizándose.
+    pub slide: f32,
+    /// Fase del ciclo de caminar, en radianes.
+    pub phase: f32,
+    /// Tiempo acumulado para la respiración en reposo.
+    pub time: f32,
+    /// Golpe de melee reciente, de 0 a 1.
+    pub melee_flash: f32,
+}
+
+/// Pose ya resuelta de la mira, en píxeles de pantalla.
+#[derive(Debug, Clone, Copy)]
+pub struct CrosshairPose {
+    pub gap: f32,
+    pub arm: f32,
+    pub thickness: f32,
+    pub tilt_deg: f32,
+    pub offset: [f32; 2],
+    pub color: [f32; 4],
+    /// 0 oculto, 1 punto central visible (al agacharse).
+    pub dot_alpha: f32,
+}
+
+impl CrosshairPose {
+    /// Traduce el estado del jugador a una pose sutil: el centro queda fijo
+    /// (solo un balanceo de como máximo un píxel), y lo que cambia sobre todo
+    /// es la separación, el largo de los brazos, la inclinación y el color.
+    pub fn from_state(state: CrosshairState, scale: f32) -> Self {
+        let s = scale.max(1.0);
+        let walk = state.walk.clamp(0.0, 1.35);
+        let sprint = state.sprint.clamp(0.0, 1.0);
+        let crouch = state.crouch.clamp(0.0, 1.0);
+        let slide = state.slide.clamp(0.0, 1.0);
+        let melee = state.melee_flash.clamp(0.0, 1.0);
+
+        let breathing = (state.time * 2.1).sin() * 0.35 * s;
+        let step = (state.phase * 2.0).sin() * 0.8 * walk * s;
+        let gap = ((4.0 + walk * 3.2 + sprint * 2.4 + slide * 10.0 - crouch * 0.8) * s
+            + breathing
+            + step
+            + melee * 3.0 * s)
+            .max(2.0 * s);
+        let arm = ((8.0 + crouch * 2.5 - sprint * 1.5 - slide - melee * 1.5) * s).max(5.0 * s);
+        let thickness = (2.0 * s).max(1.0);
+
+        // Al deslizar la mira se inclina y oscila un poco, como si derrapara.
+        let tilt_deg = slide * (6.0 + 2.5 * (state.phase * 1.6).sin());
+
+        let max_bob = 1.2 * s;
+        let offset = [
+            ((state.phase.sin() * 0.45 * walk * s + (state.time * 0.9).sin() * 0.15 * s)
+                .clamp(-max_bob, max_bob)),
+            ((-(state.phase * 2.0).sin().abs() * 0.4 * walk * s
+                + (state.time * 0.7).cos() * 0.1 * s)
+                .clamp(-max_bob, max_bob)),
+        ];
+
+        let mut color = [0.92, 0.96, 1.0, 0.95];
+        color = mix_color(color, [0.55, 1.0, 0.9, 0.95], crouch * 0.65);
+        color = mix_color(color, [1.0, 0.82, 0.5, 0.9], sprint * 0.55);
+        color = mix_color(color, [1.0, 0.6, 0.3, 0.95], slide * 0.8);
+        color = mix_color(color, [1.0, 1.0, 1.0, 1.0], melee * 0.4);
+
+        Self {
+            gap,
+            arm,
+            thickness,
+            tilt_deg,
+            offset,
+            color,
+            // El punto es de precisión: desaparece al deslizar, que es todo lo
+            // contrario a un estado de puntería estable.
+            dot_alpha: ((crouch - 0.55) / 0.45).clamp(0.0, 1.0) * (1.0 - slide),
+        }
+    }
+}
+
+fn mix_color(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
+    let t = t.clamp(0.0, 1.0);
+    [
+        a[0] + (b[0] - a[0]) * t,
+        a[1] + (b[1] - a[1]) * t,
+        a[2] + (b[2] - a[2]) * t,
+        a[3] + (b[3] - a[3]) * t,
+    ]
+}
+
 const VERTEX_SHADER: &str = r#"
 #version 120
 attribute vec2 a_pos;
@@ -63,12 +159,33 @@ impl Hud {
     pub fn begin(&mut self, width: f32, height: f32) {
         self.screen = (width.max(1.0), height.max(1.0));
         self.vertices.clear();
-        // Escala entera del HUD: 1x a 720p, 2x a 1440p. Nunca fracciones.
-        self.scale = (height / 760.0).round().max(1.0);
+        // `ui_scale`: entero y dependiente de ambas dimensiones para que en
+        // ventanas estrechas el HUD no crezca de más. 1x hasta 1080p, 2x a
+        // partir de 1440p. Nunca fracciones: la fuente pixel-art quedaría
+        // borrosa y los rectángulos caerían en medios píxeles.
+        let by_height = height / 760.0;
+        let by_width = width / 1280.0;
+        self.scale = by_height.min(by_width).round().clamp(1.0, 3.0);
     }
 
     pub fn scale(&self) -> f32 {
         self.scale
+    }
+
+    /// Ancho exacto de un texto, contando caracteres (no bytes UTF-8) y con
+    /// el mismo redondeo que usa `text`. Es la base de todos los centrados.
+    pub fn text_width(&self, pixel: f32, text: &str) -> f32 {
+        let pixel = pixel.round().max(1.0);
+        text.chars().count() as f32 * font::ADVANCE as f32 * pixel
+    }
+
+    /// Mayor tamaño de píxel de glifo que cabe en `max_width`, manteniendo la
+    /// escala entera. Evita que una etiqueta larga se salga de su botón.
+    pub fn text_pixel_to_fit(&self, max_width: f32, text: &str) -> f32 {
+        let chars = text.chars().count().max(1) as f32;
+        (max_width / (chars * font::ADVANCE as f32))
+            .floor()
+            .max(1.0)
     }
 
     /// Rectángulo en píxeles de pantalla, origen arriba-izquierda.
@@ -97,9 +214,32 @@ impl Hud {
         ]);
     }
 
+    /// Triángulo relleno en píxeles de pantalla, sin redondear. Se usa para
+    /// formas con diagonales (la flecha del minimapa) y para los brazos
+    /// rotados de la mira.
+    pub fn triangle(&mut self, a: [f32; 2], b: [f32; 2], c: [f32; 2], color: [f32; 4]) {
+        let (sw, sh) = self.screen;
+        let v = |p: [f32; 2]| HudVertex {
+            pos: [p[0] / sw * 2.0 - 1.0, 1.0 - p[1] / sh * 2.0],
+            color,
+        };
+        self.vertices.extend_from_slice(&[v(a), v(b), v(c)]);
+    }
+
+    /// Quad convexo o cóncavo formado por dos triángulos. El orden de los
+    /// puntos debe recorrer el contorno; el culling está desactivado en el HUD.
+    pub fn quad(&mut self, points: [[f32; 2]; 4], color: [f32; 4]) {
+        self.triangle(points[0], points[1], points[2], color);
+        self.triangle(points[0], points[2], points[3], color);
+    }
+
     /// Texto con la fuente 5×7. `pixel` es el tamaño de un píxel de glifo.
+    /// Se fuerza a píxeles enteros para que el texto se vea nítido sin
+    /// subpixel blur ni aliasing.
     pub fn text(&mut self, x: f32, y: f32, pixel: f32, color: [f32; 4], text: &str) {
-        let mut cursor = x;
+        let pixel = pixel.round().max(1.0);
+        let mut cursor = x.round();
+        let y = y.round();
         for ch in text.chars() {
             if let Some(rows) = font::glyph(ch) {
                 debug_assert_eq!(rows.len(), GLYPH_H);
@@ -122,37 +262,84 @@ impl Hud {
         }
     }
 
+    /// Texto con sombra de 1 píxel para legibilidad sobre fondos oscuros o
+    /// con colores. Dibuja primero una sombra negra translúcida desplazada
+    /// (1,1) y luego el texto real encima.
+    pub fn text_shadow(&mut self, x: f32, y: f32, pixel: f32, color: [f32; 4], text: &str) {
+        self.text(x + pixel, y + pixel, pixel, [0.0, 0.0, 0.0, 0.6], text);
+        self.text(x, y, pixel, color, text);
+    }
+
     /// Crosshair centrada con contorno oscuro para que se lea sobre cualquier
-    /// fondo.
-    pub fn crosshair(&mut self) {
+    /// fondo. La pose llega ya calculada; aquí solo se dibujan cuatro brazos
+    /// rotados alrededor del centro.
+    pub fn crosshair(&mut self, pose: CrosshairPose) {
         let s = self.scale;
-        let (cx, cy) = (self.screen.0 * 0.5, self.screen.1 * 0.5);
-        let gap = 3.0 * s;
-        let arm = 8.0 * s;
-        let thick = 2.0 * s;
+        let (cx, cy) = (
+            self.screen.0 * 0.5 + pose.offset[0],
+            self.screen.1 * 0.5 + pose.offset[1],
+        );
+        let (sin, cos) = pose.tilt_deg.to_radians().sin_cos();
+        let directions = [[0.0, -1.0], [0.0, 1.0], [-1.0, 0.0], [1.0, 0.0]];
         let outline = s;
-
-        let arms = [
-            (cx - thick * 0.5, cy - gap - arm, thick, arm),
-            (cx - thick * 0.5, cy + gap, thick, arm),
-            (cx - gap - arm, cy - thick * 0.5, arm, thick),
-            (cx + gap, cy - thick * 0.5, arm, thick),
-        ];
-
         let dark = [0.02, 0.03, 0.05, 0.65];
-        let light = [0.92, 0.96, 1.0, 0.95];
 
-        for (x, y, w, h) in arms {
-            self.rect(
-                x - outline,
-                y - outline,
-                w + outline * 2.0,
-                h + outline * 2.0,
-                dark,
-            );
+        // Primero todos los contornos y después todos los brazos claros: así
+        // los segundos no quedan tapados por el contorno de otro brazo.
+        for pass in 0..2 {
+            let (color, gap, arm, thick) = if pass == 0 {
+                (
+                    dark,
+                    (pose.gap - outline).max(0.0),
+                    pose.arm + outline * 2.0,
+                    pose.thickness + outline * 2.0,
+                )
+            } else {
+                (pose.color, pose.gap, pose.arm, pose.thickness)
+            };
+            let half = thick * 0.5;
+            for d in directions {
+                let dx = d[0] * cos - d[1] * sin;
+                let dy = d[0] * sin + d[1] * cos;
+                let perp_x = -dy;
+                let perp_y = dx;
+                let inner_x = cx + dx * gap;
+                let inner_y = cy + dy * gap;
+                let outer_x = cx + dx * (gap + arm);
+                let outer_y = cy + dy * (gap + arm);
+                self.quad(
+                    [
+                        [inner_x + perp_x * half, inner_y + perp_y * half],
+                        [outer_x + perp_x * half, outer_y + perp_y * half],
+                        [outer_x - perp_x * half, outer_y - perp_y * half],
+                        [inner_x - perp_x * half, inner_y - perp_y * half],
+                    ],
+                    color,
+                );
+            }
         }
-        for (x, y, w, h) in arms {
-            self.rect(x, y, w, h, light);
+
+        if pose.dot_alpha > 0.01 {
+            let dot = (2.0 * s).max(1.0);
+            self.rect(
+                cx - dot * 0.5 - outline,
+                cy - dot * 0.5 - outline,
+                dot + outline * 2.0,
+                dot + outline * 2.0,
+                [dark[0], dark[1], dark[2], dark[3] * pose.dot_alpha],
+            );
+            self.rect(
+                cx - dot * 0.5,
+                cy - dot * 0.5,
+                dot,
+                dot,
+                [
+                    pose.color[0],
+                    pose.color[1],
+                    pose.color[2],
+                    pose.color[3] * pose.dot_alpha,
+                ],
+            );
         }
     }
 
@@ -182,5 +369,80 @@ impl Hud {
             gl.bind_buffer(glow::ARRAY_BUFFER, None);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pose(state: CrosshairState) -> CrosshairPose {
+        CrosshairPose::from_state(state, 1.0)
+    }
+
+    #[test]
+    fn crouching_tightens_the_crosshair_and_shows_the_center_dot() {
+        let idle = pose(CrosshairState::default());
+        let crouched = pose(CrosshairState {
+            crouch: 1.0,
+            ..CrosshairState::default()
+        });
+
+        assert!(crouched.gap < idle.gap);
+        assert!(crouched.arm > idle.arm);
+        assert_eq!(idle.dot_alpha, 0.0);
+        assert_eq!(crouched.dot_alpha, 1.0);
+    }
+
+    #[test]
+    fn movement_opens_the_crosshair_and_sliding_opens_it_the_most() {
+        let idle = pose(CrosshairState::default());
+        let walking = pose(CrosshairState {
+            walk: 1.0,
+            ..CrosshairState::default()
+        });
+        let sprinting = pose(CrosshairState {
+            walk: 1.35,
+            sprint: 1.0,
+            ..CrosshairState::default()
+        });
+        let sliding = pose(CrosshairState {
+            walk: 1.35,
+            sprint: 1.0,
+            slide: 1.0,
+            phase: 0.7,
+            ..CrosshairState::default()
+        });
+
+        assert!(walking.gap > idle.gap);
+        assert!(sprinting.gap > walking.gap);
+        assert!(sliding.gap > sprinting.gap);
+        assert!(sliding.tilt_deg.abs() > 0.0);
+        assert_eq!(sprinting.tilt_deg, 0.0);
+        assert_eq!(sliding.dot_alpha, 0.0);
+    }
+
+    #[test]
+    fn melee_flash_kicks_the_crosshair_open() {
+        let idle = pose(CrosshairState::default());
+        let hit = pose(CrosshairState {
+            melee_flash: 1.0,
+            ..CrosshairState::default()
+        });
+
+        assert!(hit.gap > idle.gap);
+        assert!(hit.arm < idle.arm);
+    }
+
+    #[test]
+    fn idle_bob_stays_within_one_pixel() {
+        for step in 0..240 {
+            let p = pose(CrosshairState {
+                time: step as f32 / 60.0,
+                ..CrosshairState::default()
+            });
+            assert!(p.offset[0].abs() <= 1.2);
+            assert!(p.offset[1].abs() <= 1.2);
+        }
     }
 }

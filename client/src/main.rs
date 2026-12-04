@@ -3,24 +3,45 @@
 //! Fase 1, Pasos 0-1: ventana con contexto OpenGL 2.1, cielo sólido,
 //! crosshair y contador de FPS con fuente bitmap propia.
 
+// En Windows el juego se distribuye sin ventana de consola. Los logs van a
+// `sf-client.log` junto al ejecutable para poder diagnosticar fallos.
+#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+
 mod app;
+mod chat;
 mod input;
+mod net;
 mod platform;
 mod render;
-mod view;
-mod net;
 mod settings;
+mod ui;
+mod view;
 mod voice;
 
 use std::env;
 
 use winit::event_loop::{ControlFlow, EventLoop};
 
-fn main() {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+#[cfg(target_os = "windows")]
+fn init_logging() {
+    let mut builder =
+        env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"));
+    match std::fs::File::create("sf-client.log") {
+        Ok(file) => builder
+            .target(env_logger::Target::Pipe(Box::new(file)))
+            .init(),
+        Err(_) => builder.init(),
+    }
+}
 
-    // `--connect` se parsea ya para fijar la interfaz de línea de comandos,
-    // aunque el transporte llegue en el Paso 5.
+#[cfg(not(target_os = "windows"))]
+fn init_logging() {
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+}
+
+fn main() {
+    init_logging();
+
     let mut connect: Option<String> = None;
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -35,9 +56,19 @@ fn main() {
         }
     }
 
-    if let Some(addr) = &connect {
-        log::info!("objetivo de red: {addr} (el transporte llega en el Paso 5)");
-    }
+    let connect_addr = match connect {
+        Some(raw) => match raw.parse::<std::net::SocketAddr>() {
+            Ok(addr) => {
+                log::info!("conectando a {addr} al arrancar");
+                Some(addr)
+            }
+            Err(err) => {
+                eprintln!("dirección inválida para --connect ({raw}): {err}");
+                std::process::exit(2);
+            }
+        },
+        None => None,
+    };
 
     let event_loop = match EventLoop::new() {
         Ok(event_loop) => event_loop,
@@ -49,6 +80,9 @@ fn main() {
     event_loop.set_control_flow(ControlFlow::Wait);
 
     let mut app = app::App::new();
+    if let Some(addr) = connect_addr {
+        app.connect_to(addr);
+    }
     if let Err(err) = event_loop.run_app(&mut app) {
         eprintln!("el bucle de eventos terminó con error: {err}");
         std::process::exit(1);

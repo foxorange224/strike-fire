@@ -22,9 +22,7 @@ use glow::HasContext;
 use sf_common::consts::PLAYER_HEIGHT;
 
 use super::gl::Shader;
-use super::texture::{
-    self, SKIN_SIZE, Texture,
-};
+use super::texture::{self, SKIN_SIZE, Texture};
 
 /// Escala de un píxel de modelo a bloques: 32 píxeles = 1,8 bloques.
 const MODEL_SCALE: f32 = PLAYER_HEIGHT / 32.0;
@@ -112,6 +110,9 @@ pub struct PlayerView {
     pub first_person: bool,
     /// Vida del jugador (para HUD).
     pub health: f32,
+    /// Progreso del colapso al morir (0 vivo, 1 en el suelo). Solo es visual;
+    /// la muerte y el respawn son autoritativos del servidor.
+    pub death: f32,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -267,6 +268,7 @@ impl PlayerModel {
     }
 
     /// Dibuja solo el brazo derecho anclado a la cámara (primera persona).
+    #[allow(clippy::too_many_arguments)]
     pub fn draw_hand(
         &mut self,
         gl: &glow::Context,
@@ -276,6 +278,9 @@ impl PlayerModel {
         walk_amount: f32,
         crouch: f32,
         melee_flash: f32,
+        time: f32,
+        cinematic: f32,
+        death: f32,
     ) {
         let sway = walk_phase.sin() * walk_amount;
         let bounce = (walk_phase * 2.0).sin().abs() * walk_amount;
@@ -290,9 +295,12 @@ impl PlayerModel {
         self.hand_prev_yaw = camera.yaw;
         self.hand_prev_pitch = camera.pitch;
 
-        // Bobbing al caminar, proporcional a la velocidad (walk_amount).
-        let bob_x = sway * 0.006;
-        let bob_y = -bounce * 0.012;
+        // Bobbing al caminar, proporcional a la velocidad (walk_amount). La
+        // amplitud sube y la fase ya viene más lenta desde app.rs.
+        let bob_x = sway * 0.012;
+        let bob_y = -bounce * 0.02;
+        let idle = (1.0 - walk_amount.clamp(0.0, 1.0)).max(0.0);
+        let breathe = (time * 1.7).sin() * 0.008 * idle;
 
         // Sneak suavizado: la mano baja y se mete hacia dentro.
         let target = crouch.clamp(0.0, 1.0);
@@ -300,21 +308,42 @@ impl PlayerModel {
         let sneak = self.hand_crouch_smooth;
         let sneak_offset = Vec3::new(-0.04 * sneak, -0.08 * sneak, 0.06 * sneak);
 
-        let melee = melee_flash.clamp(0.0, 1.0);
-        let melee_offset = Vec3::new(0.0, -0.18 * melee, -0.22 * melee);
-        let melee_pitch = 1.0 * melee;
+        // Golpe hacia delante: la mano avanza en -Z (hacia donde mira la
+        // cámara) y el brazo rota sobre X para acompañar el lanzamiento. El
+        // seno vuelve solo a 0, así que la pose base se recupera al terminar.
+        let melee = (melee_flash.clamp(0.0, 1.0) * std::f32::consts::PI).sin();
+        let melee_offset = Vec3::new(0.03 * melee, -0.10 * melee, -0.36 * melee);
+        let melee_pitch = 1.35 * melee;
+        let melee_roll = -0.18 * melee;
+
+        // Modo cine (F1): la mano baja fuera de la pantalla en vez de
+        // desaparecer de golpe; al desactivarlo vuelve a la pose base.
+        let cine = cinematic.clamp(0.0, 1.0);
+        let cine_offset = Vec3::new(0.0, -1.75 * cine, 0.08 * cine);
+
+        // Muerte: el brazo se suelta y resbala fuera del encuadre mientras la
+        // cámara cae. La pose base se recupera sola al revivir porque el
+        // factor vuelve a 0.
+        let dying = death.clamp(0.0, 1.0);
+        let death_offset = Vec3::new(0.20 * dying, -1.95 * dying, 0.22 * dying);
+        let death_pitch = -1.15 * dying;
+        let death_roll = 0.85 * dying;
 
         let pos = HAND_BASE_POS
-            + Vec3::new(bob_x, bob_y, 0.0)
+            + Vec3::new(bob_x, bob_y + breathe, 0.0)
             + sneak_offset
             + melee_offset
+            + cine_offset
+            + death_offset
             + Vec3::new(self.hand_sway.x * 0.004, self.hand_sway.y * 0.004, 0.0);
 
         let scale = Vec3::new(0.085, 0.0625, 0.085);
         let local = Mat4::from_translation(pos)
             * Mat4::from_rotation_y(HAND_YAW + self.hand_sway.x * 0.012)
-            * Mat4::from_rotation_x(HAND_PITCH + self.hand_sway.y * 0.012 + melee_pitch)
-            * Mat4::from_rotation_z(HAND_ROLL)
+            * Mat4::from_rotation_x(
+                HAND_PITCH + self.hand_sway.y * 0.012 + melee_pitch + 0.45 * cine + death_pitch,
+            )
+            * Mat4::from_rotation_z(HAND_ROLL + melee_roll + death_roll)
             * Mat4::from_scale(scale)
             * Mat4::from_translation(-HAND_SHOULDER);
         let world = camera.view_matrix().inverse() * local;
@@ -330,8 +359,15 @@ impl PlayerModel {
         // Al deslizarse el cuerpo baja: las piernas van extendidas y el torso
         // queda casi a ras de suelo.
         let drop = Vec3::Y * (6.0 * MODEL_SCALE * view.slide.clamp(0.0, 1.0));
-        Mat4::from_translation(view.feet - drop)
+        // Colapso: el modelo pivota sobre los pies y cae hacia delante. El
+        // pequeño levantamiento evita que el torso atraviese el suelo al
+        // quedar tumbado. La cámara no depende de esto: es solo la pose.
+        let death = view.death.clamp(0.0, 1.0);
+        let death_lift = Vec3::Y * (0.08 * death);
+        Mat4::from_translation(view.feet - drop + death_lift)
             * Mat4::from_rotation_y(view.body_yaw_deg.to_radians())
+            * Mat4::from_rotation_x(-1.35 * death)
+            * Mat4::from_rotation_z(0.28 * death)
             * Mat4::from_scale(Vec3::splat(MODEL_SCALE))
     }
 
@@ -359,11 +395,7 @@ impl PlayerModel {
 
     unsafe fn draw_part(&self, gl: &glow::Context, part: Part, model: &Mat4) {
         unsafe {
-            gl.uniform_matrix_4_f32_slice(
-                Some(&self.u_model),
-                false,
-                &model.to_cols_array(),
-            );
+            gl.uniform_matrix_4_f32_slice(Some(&self.u_model), false, &model.to_cols_array());
             let range = self.parts[part.index()];
             gl.draw_arrays(glow::TRIANGLES, range.first, range.count);
         }

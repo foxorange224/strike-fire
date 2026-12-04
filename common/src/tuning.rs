@@ -46,8 +46,16 @@ pub const WALK_SPEED: f32 = 4.317;
 /// Velocidad de crucero agachado. Minecraft: ~1.3.
 pub const SNEAK_SPEED: f32 = 1.295;
 
-/// Velocidad de crucero esprintando. Minecraft: 5.612.
-pub const SPRINT_SPEED: f32 = 5.612;
+/// Velocidad de crucero esprintando. Minecraft: 5.612. Se sube algo para que
+/// el esprint se note frente a caminar (el usuario lo notaba casi imperceptible).
+pub const SPRINT_SPEED: f32 = 6.6;
+
+/// Alcance del golpe cuerpo a cuerpo, en bloques. Compartido por cliente y
+/// servidor para que la animación y el daño coincidan.
+pub const MELEE_RANGE: f32 = 4.0;
+
+/// Daño de un golpe de melee.
+pub const MELEE_DAMAGE: f32 = 25.0;
 
 /// Impulso vertical del salto en bloques/s. Minecraft usa `0.42` bloques/tick,
 /// pero su integración discreta aterriza en un ápice distinto que el modelo
@@ -85,6 +93,23 @@ pub const SLIDE_MIN_SPEED_FACTOR: f32 = 0.9;
 /// Velocidad terminal de caída publicada por Minecraft (bloques/s). El modelo
 /// continuo da `GRAVITY / damping(0.98)` ≈ 79.2, un 1 % por encima.
 pub const TERMINAL_VELOCITY: f32 = 78.4;
+
+// --- Daño de caída ---------------------------------------------------------
+
+/// Caída libre sin daño, en bloques. Un salto normal queda por debajo.
+pub const FALL_SAFE_DISTANCE: f32 = 3.0;
+
+/// Vida perdida por cada bloque caído por encima de `FALL_SAFE_DISTANCE`.
+/// Con 100 de vida, una caída de 13 bloques es letal.
+pub const FALL_DAMAGE_PER_BLOCK: f32 = 10.0;
+
+/// Daño de caída para una distancia en bloques.
+pub fn fall_damage(distance: f32) -> f32 {
+    if !distance.is_finite() || distance <= FALL_SAFE_DISTANCE {
+        return 0.0;
+    }
+    ((distance - FALL_SAFE_DISTANCE) * FALL_DAMAGE_PER_BLOCK).clamp(0.0, 100.0)
+}
 
 /// Convierte un factor multiplicativo por tick de 20 Hz en una tasa de
 /// amortiguación continua (1/s), para usar como `v *= e^(-tasa * dt)`.
@@ -125,7 +150,12 @@ mod tests {
     #[test]
     fn la_velocidad_terminal_coincide_con_minecraft() {
         let diff = (terminal_velocity() - TERMINAL_VELOCITY).abs();
-        assert!(diff < 1.5, "terminal: {} (MC {})", terminal_velocity(), TERMINAL_VELOCITY);
+        assert!(
+            diff < 1.5,
+            "terminal: {} (MC {})",
+            terminal_velocity(),
+            TERMINAL_VELOCITY
+        );
     }
 
     #[test]

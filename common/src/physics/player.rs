@@ -26,20 +26,38 @@
 use glam::Vec3;
 
 use crate::consts::{
-    COLLISION_EPSILON, PLAYER_EYE_HEIGHT, PLAYER_HEIGHT, PLAYER_SNEAK_EYE_HEIGHT,
-    PLAYER_SNEAK_HEIGHT, PLAYER_WIDTH, SNEAK_TRANSITION_SPEED,
+    PLAYER_EYE_HEIGHT, PLAYER_HEIGHT, PLAYER_SNEAK_EYE_HEIGHT, PLAYER_SNEAK_HEIGHT, PLAYER_WIDTH,
+    SNEAK_TRANSITION_SPEED,
 };
 use crate::tuning;
-use crate::world::{FLOOR_THICKNESS, FLOOR_TOP, World};
+use crate::world::World;
 
-use super::aabb::{Aabb, component};
+use super::aabb::Aabb;
+use super::collision::{collect_solids, resolve_axis};
 use super::input::InputCommand;
 
 /// Distancia que se sondea bajo los pies para decidir si hay suelo al agacharse.
 const SUPPORT_PROBE: f32 = 0.05;
 
 /// Altura bajo la que se considera que el jugador ha caído fuera del mapa.
-const VOID_Y: f32 = -24.0;
+pub const VOID_Y: f32 = -24.0;
+
+/// Sucesos físicos de un tick que el llamador debe convertir en vida/muerte.
+/// La física compartida no decide cuánto daño hace una caída: solo informa de
+/// la distancia y de si el jugador salió del mapa.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct StepEvents {
+    /// Distancia caída desde el punto más alto del último salto/desnivel.
+    pub fall_distance: f32,
+    /// El jugador ha cruzado `VOID_Y` y debe morir.
+    pub fell_out: bool,
+}
+
+impl StepEvents {
+    pub fn is_empty(self) -> bool {
+        self.fall_distance <= 0.0 && !self.fell_out
+    }
+}
 
 /// Estado simulado de un jugador. Determinista: mismos `step()` desde el mismo
 /// estado dan el mismo resultado en cliente y servidor.
@@ -56,6 +74,9 @@ pub struct PlayerState {
     pub sliding: bool,
     /// Tiempo de deslizamiento restante (segundos).
     pub slide_timer: f32,
+    /// Punto más alto alcanzado desde el último contacto con el suelo. Se usa
+    /// para calcular la distancia de caída sin depender del tick rate.
+    pub fall_peak_y: f32,
     /// Vida del jugador.
     pub health: f32,
 }
@@ -70,6 +91,7 @@ impl PlayerState {
             eye_height: PLAYER_EYE_HEIGHT,
             sliding: false,
             slide_timer: 0.0,
+            fall_peak_y: feet.y,
             health: 100.0,
         }
     }
@@ -97,9 +119,15 @@ impl PlayerState {
     }
 
     /// Avanza la simulación un paso fijo de `dt` segundos.
-    pub fn step(&mut self, world: &World, input: &InputCommand, dt: f32) {
-        if !(dt > 0.0) {
-            return;
+    pub fn step(&mut self, world: &World, input: &InputCommand, dt: f32) -> StepEvents {
+        if !dt.is_finite() || dt <= 0.0 {
+            return StepEvents::default();
+        }
+
+        // El punto más alto se reinicia al tocar suelo. Mientras estamos en el
+        // aire se conserva el máximo para medir la caída completa.
+        if self.on_ground {
+            self.fall_peak_y = self.position.y;
         }
 
         self.update_sneak(world, input.sneak, dt);
@@ -124,21 +152,34 @@ impl PlayerState {
         let mut solids = Vec::with_capacity(32);
         collect_solids(world, swept, &mut solids);
 
+        let mut events = StepEvents::default();
+
         // 1. Vertical: caer/aterrizar o chocar con el techo.
         let (dy, hit_y) = resolve_axis(start, displacement.y, 1, &solids, displacement.y > 0.0);
         if hit_y {
             self.velocity.y = 0.0;
         }
-        self.on_ground = hit_y && displacement.y < 0.0;
+        let landed = hit_y && displacement.y < 0.0;
+        self.on_ground = landed;
         self.position.y += dy;
+        if landed {
+            // Distancia desde el punto más alto del salto/desnivel. Un salto
+            // normal (1.25 bloques) queda por debajo del umbral de daño.
+            events.fall_distance = (self.fall_peak_y - self.position.y).max(0.0);
+        }
 
         // 2. X, 3. Z: deslizar por las paredes. Agachado no se sale del borde.
-        // Auto step-up: si un obstáculo bajo (<=0.5) bloquea el avance, se
-        // sube automáticamente (estilo Minecraft) cuando se está en el suelo.
+        // Auto step-up: si un obstáculo bajo (<=0.6) bloquea el avance, se sube
+        // automáticamente. También se aplica agachado/deslizándose: antes
+        // `sneaking` desactivaba el step-up y el jugador se trababa en
+        // escalones/losas. En el borde de una caída no se sube "al aire": se
+        // exige apoyo en el destino.
+        let can_step = self.on_ground;
         let aabb = self.aabb();
         let (dx, hit_x) = resolve_axis(aabb, displacement.x, 0, &solids, true);
         let edge_x = self.blocks_edge(world, aabb, Vec3::new(dx, 0.0, 0.0));
-        if (hit_x || edge_x) && self.on_ground && !self.sneaking && displacement.x.abs() > 1e-4 {
+        let need_support_x = self.sneaking && !hit_x;
+        if (hit_x || edge_x) && can_step && displacement.x.abs() > 1e-4 {
             let mut stepped = false;
             for &step in &[0.5_f32, 0.4, 0.3, 0.2, 0.1] {
                 let raised = Vec3::new(self.position.x, self.position.y + step, self.position.z);
@@ -148,6 +189,15 @@ impl PlayerState {
                 }
                 let (dx2, hit2) = resolve_axis(raised_aabb, displacement.x, 0, &solids, true);
                 if !hit2 {
+                    let destination = Vec3::new(
+                        self.position.x + dx2,
+                        self.position.y + step,
+                        self.position.z,
+                    );
+                    let dest_aabb = Aabb::from_feet(destination, PLAYER_WIDTH, self.height());
+                    if need_support_x && !has_support(world, dest_aabb) {
+                        continue;
+                    }
                     self.position.y += step;
                     self.position.x += dx2;
                     stepped = true;
@@ -166,7 +216,8 @@ impl PlayerState {
         let aabb = self.aabb();
         let (dz, hit_z) = resolve_axis(aabb, displacement.z, 2, &solids, true);
         let edge_z = self.blocks_edge(world, aabb, Vec3::new(0.0, 0.0, dz));
-        if (hit_z || edge_z) && self.on_ground && !self.sneaking && displacement.z.abs() > 1e-4 {
+        let need_support_z = self.sneaking && !hit_z;
+        if (hit_z || edge_z) && can_step && displacement.z.abs() > 1e-4 {
             let mut stepped = false;
             for &step in &[0.5_f32, 0.4, 0.3, 0.2, 0.1] {
                 let raised = Vec3::new(self.position.x, self.position.y + step, self.position.z);
@@ -176,6 +227,15 @@ impl PlayerState {
                 }
                 let (dz2, hit2) = resolve_axis(raised_aabb, displacement.z, 2, &solids, true);
                 if !hit2 {
+                    let destination = Vec3::new(
+                        self.position.x,
+                        self.position.y + step,
+                        self.position.z + dz2,
+                    );
+                    let dest_aabb = Aabb::from_feet(destination, PLAYER_WIDTH, self.height());
+                    if need_support_z && !has_support(world, dest_aabb) {
+                        continue;
+                    }
                     self.position.y += step;
                     self.position.z += dz2;
                     stepped = true;
@@ -191,10 +251,13 @@ impl PlayerState {
             self.position.z += dz;
         }
 
-        // Fuera del mapa: reaparecer en vez de caer para siempre.
-        if self.position.y < VOID_Y {
-            self.reset(world.spawn());
+        if !self.on_ground {
+            self.fall_peak_y = self.fall_peak_y.max(self.position.y);
         }
+        if self.position.y < VOID_Y {
+            events.fell_out = true;
+        }
+        events
     }
 
     pub fn reset(&mut self, feet: Vec3) {
@@ -287,11 +350,7 @@ impl PlayerState {
             tuning::air_damping()
         };
         let decay_h = (-k_h * dt).exp();
-        let dv = Vec3::new(
-            self.velocity.x - target.x,
-            0.0,
-            self.velocity.z - target.z,
-        );
+        let dv = Vec3::new(self.velocity.x - target.x, 0.0, self.velocity.z - target.z);
         let horizontal = target * dt + dv * ((1.0 - decay_h) / k_h);
         let new_horizontal = target + dv * decay_h;
 
@@ -299,101 +358,6 @@ impl PlayerState {
             Vec3::new(horizontal.x, dy, horizontal.z),
             Vec3::new(new_horizontal.x, new_vy, new_horizontal.z),
         )
-    }
-}
-
-/// Rellena `solids` con los sólidos que solapan `bounds`: bloques del mapa y
-/// baldosas del piso (menos los huecos). Sin asignaciones por bloque.
-fn collect_solids(world: &World, bounds: Aabb, solids: &mut Vec<Aabb>) {
-    solids.clear();
-    let bounds = bounds.expanded(COLLISION_EPSILON);
-
-    for block in &world.blocks {
-        let solid = Aabb::from_block(block);
-        if solid.intersects(bounds) {
-            solids.push(solid);
-        }
-    }
-
-    let floor = &world.floor;
-    let floor_bottom = FLOOR_TOP - FLOOR_THICKNESS;
-    if bounds.min.y >= FLOOR_TOP || bounds.max.y <= floor_bottom {
-        return;
-    }
-
-    let tiles_x = ((floor.max.x - floor.min.x) / crate::consts::BLOCK_SIZE).round() as i32;
-    let tiles_z = ((floor.max.y - floor.min.y) / crate::consts::BLOCK_SIZE).round() as i32;
-    if tiles_x <= 0 || tiles_z <= 0 {
-        return;
-    }
-
-    let i0 = ((bounds.min.x - floor.min.x) / crate::consts::BLOCK_SIZE).floor() as i32;
-    let i1 = ((bounds.max.x - floor.min.x) / crate::consts::BLOCK_SIZE).ceil() as i32 - 1;
-    let j0 = ((bounds.min.z - floor.min.y) / crate::consts::BLOCK_SIZE).floor() as i32;
-    let j1 = ((bounds.max.z - floor.min.y) / crate::consts::BLOCK_SIZE).ceil() as i32 - 1;
-
-    for i in i0.clamp(0, tiles_x - 1)..=i1.clamp(0, tiles_x - 1) {
-        for j in j0.clamp(0, tiles_z - 1)..=j1.clamp(0, tiles_z - 1) {
-            let x = floor.min.x + i as f32 * crate::consts::BLOCK_SIZE;
-            let z = floor.min.y + j as f32 * crate::consts::BLOCK_SIZE;
-            let center = glam::Vec2::new(x + 0.5, z + 0.5);
-            if world.is_hole(center) {
-                continue;
-            }
-            solids.push(Aabb::new(
-                Vec3::new(x, floor_bottom, z),
-                Vec3::new(x + crate::consts::BLOCK_SIZE, FLOOR_TOP, z + crate::consts::BLOCK_SIZE),
-            ));
-        }
-    }
-}
-
-/// Recorta `delta` a lo largo de `axis` contra `solids`.
-///
-/// Devuelve `(desplazamiento_permitido, chocó)`. `shrink` deja
-/// `COLLISION_EPSILON` de holgura contra la cara; hacia abajo no se usa, para
-/// que el jugador quede apoyado exactamente en el suelo.
-fn resolve_axis(aabb: Aabb, delta: f32, axis: usize, solids: &[Aabb], shrink: bool) -> (f32, bool) {
-    if delta == 0.0 {
-        return (0.0, false);
-    }
-
-    let mut allowed = delta;
-    let mut hit = false;
-    for solid in solids {
-        if let Some(gap) = swept_gap(aabb, *solid, delta, axis) {
-            allowed = if delta > 0.0 {
-                allowed.min(gap)
-            } else {
-                allowed.max(gap)
-            };
-            hit = true;
-        }
-    }
-
-    if hit && shrink {
-        allowed -= COLLISION_EPSILON * delta.signum();
-        allowed = if delta > 0.0 {
-            allowed.max(0.0)
-        } else {
-            allowed.min(0.0)
-        };
-    }
-
-    (allowed, hit)
-}
-
-/// Distancia libre hasta `other` al moverse `delta` por `axis`, si estorba.
-fn swept_gap(aabb: Aabb, other: Aabb, delta: f32, axis: usize) -> Option<f32> {
-    if !aabb.overlaps_other_axes(other, axis) {
-        return None;
-    }
-    if delta > 0.0 {
-        let gap = component(other.min, axis) - component(aabb.max, axis);
-        (gap >= 0.0 && gap < delta).then_some(gap)
-    } else {
-        let gap = component(other.max, axis) - component(aabb.min, axis);
-        (gap <= 0.0 && gap > delta).then_some(gap)
     }
 }
 
@@ -491,7 +455,11 @@ mod tests {
         }
         let speed = player.horizontal_speed();
         assert!((speed - WALK_SPEED).abs() < 0.05, "crucero: {speed:.3}");
-        assert!(player.position.z < -10.0, "avanzó a {:.2}", player.position.z);
+        assert!(
+            player.position.z < -10.0,
+            "avanzó a {:.2}",
+            player.position.z
+        );
     }
 
     #[test]
@@ -534,8 +502,16 @@ mod tests {
         }
 
         let limit = -2.0 + PLAYER_WIDTH * 0.5;
-        assert!(player.position.z >= limit - 1e-2, "z: {:.4}", player.position.z);
-        assert!(player.position.y.abs() < 1e-2, "se coló: y={}", player.position.y);
+        assert!(
+            player.position.z >= limit - 1e-2,
+            "z: {:.4}",
+            player.position.z
+        );
+        assert!(
+            player.position.y.abs() < 1e-2,
+            "se coló: y={}",
+            player.position.y
+        );
     }
 
     #[test]
@@ -561,7 +537,11 @@ mod tests {
         // La caja se para cuando deja de solapar la última baldosa, es decir
         // con el centro hasta medio ancho más allá del borde.
         let limit = -2.0 - PLAYER_WIDTH * 0.5;
-        assert!(player.position.z >= limit - 1e-2, "z: {:.4}", player.position.z);
+        assert!(
+            player.position.z >= limit - 1e-2,
+            "z: {:.4}",
+            player.position.z
+        );
         assert!(player.position.y > -1e-2, "cayó: y={}", player.position.y);
     }
 
@@ -681,7 +661,10 @@ mod tests {
             ..Default::default()
         };
         player.step(&world, &slide, TICK_DT);
-        assert!(player.sliding, "no arrancó el deslizamiento en el mapa real");
+        assert!(
+            player.sliding,
+            "no arrancó el deslizamiento en el mapa real"
+        );
 
         let mut ticks = 0;
         while player.sliding && ticks < 240 {
@@ -751,5 +734,35 @@ mod tests {
             player.step(&world, &idle(), TICK_DT);
         }
         assert!(player.sneaking, "se levantó a través del techo");
+    }
+
+    #[test]
+    fn agachado_sube_un_escalon_bajo() {
+        let mut world = flat_world();
+        world.blocks.push(Block::new(
+            Vec3::new(-2.0, 0.0, -2.0),
+            Vec3::new(2.0, 0.5, -1.0),
+            Material::Stone,
+        ));
+        let mut player = grounded(&world);
+        let sneaking = InputCommand {
+            forward: 1.0,
+            sneak: true,
+            ..Default::default()
+        };
+        for _ in 0..70 {
+            player.step(&world, &sneaking, TICK_DT);
+        }
+        assert!(
+            (player.position.y - 0.5).abs() < 1e-3,
+            "no subió el escalón: y={:.3} z={:.3}",
+            player.position.y,
+            player.position.z
+        );
+        assert!(
+            player.position.z < -1.0,
+            "no avanzó sobre el escalón: z={:.3}",
+            player.position.z
+        );
     }
 }

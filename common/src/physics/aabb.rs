@@ -41,7 +41,10 @@ impl Aabb {
     }
 
     pub fn expanded(self, amount: f32) -> Self {
-        Self::new(self.min - Vec3::splat(amount), self.max + Vec3::splat(amount))
+        Self::new(
+            self.min - Vec3::splat(amount),
+            self.max + Vec3::splat(amount),
+        )
     }
 
     pub fn size(self) -> Vec3 {

@@ -4,29 +4,36 @@
 //! cámara y el renderer. El render va a la velocidad del monitor; la física
 //! solo avanza en pasos de `TICK_DT`, tantos como indique el acumulador.
 
-use std::time::{Duration, Instant};
-
+use crate::chat::ChatState;
+use crate::settings::{
+    BindAction, SettingId, SettingKind, Settings, SettingsCategory, SettingsUiState,
+};
+use crate::ui::{TextFieldId, TextFields};
+use crate::voice::{VoiceChat, VoiceDevices, enumerate_devices};
 use glam::Vec3;
+use sf_common::chat::{COMMANDS, ChatCommand, ChatLine, parse_command};
 use sf_common::consts::{
     MAX_CATCHUP_STEPS, PLAYER_EYE_HEIGHT, PLAYER_SNEAK_EYE_HEIGHT, TICK_DT, TICK_HZ,
 };
+use sf_common::grenade::Grenade;
 use sf_common::math::{look_dir, wrap_yaw};
 use sf_common::physics::{InputCommand, PlayerState};
+use sf_common::protocol::{PlayerState as NetPlayerState, ServerMsg};
 use sf_common::tick::{FixedStepper, StepInfo};
 use sf_common::tuning::WALK_SPEED;
-use crate::settings::Settings;
-use crate::voice::VoiceChat;
 use sf_common::world::World;
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
-use winit::event::{DeviceEvent, DeviceId, ElementState, WindowEvent};
+use winit::event::{DeviceEvent, DeviceId, ElementState, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, DeviceEvents};
-use winit::keyboard::{KeyCode, PhysicalKey};
+use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::window::WindowId;
 
 use crate::input::InputState;
 use crate::platform::GlWindow;
 use crate::render::player::PlayerView;
-use crate::render::Renderer;
+use crate::render::{MapAction, Renderer, ScoreboardData};
 use crate::view::Camera;
 use glow::HasContext;
 
@@ -39,6 +46,10 @@ const DOUBLE_TAP_WINDOW: Duration = Duration::from_millis(320);
 
 /// Distancia a la que se coloca la cámara en tercera persona (F5).
 const THIRD_PERSON_DISTANCE: f32 = 3.4;
+
+/// Duración del colapso visual al morir. Solo afecta a la cámara, la mano y el
+/// modelo; el respawn sigue dependiendo del servidor (3 s).
+const DEATH_FALL_SECS: f32 = 1.2;
 
 /// Extra de campo de visión que se abre mientras se desliza, para que el
 /// desplazamiento se note en primera persona.
@@ -100,7 +111,6 @@ impl ViewMode {
     }
 }
 
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppState {
     Menu,
@@ -110,14 +120,27 @@ pub enum AppState {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MenuAction { None, Play, OpenPlay, OpenSettings, Back, CreateServer, FindServer, Connect, ScanLan, Quit }
+pub enum MenuAction {
+    None,
+    Play,
+    OpenPlay,
+    OpenSettings,
+    OpenControls,
+    Back,
+    CreateServer,
+    FindServer,
+    Connect,
+    ScanLan,
+    Rebind(usize),
+    Quit,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MenuScreen {
     Main,
-    Pause,
     Play,
     Settings,
+    Controls,
     CreateServer,
     FindServer,
 }
@@ -137,12 +160,49 @@ impl GameMode {
     }
 }
 
+/// Estado visible de la conexión de red. Se muestra en el HUD y en las
+/// pantallas de carga/búsqueda para que un fallo no parezca un cuelgue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ConnectionStatus {
+    #[default]
+    Offline,
+    Connecting,
+    Connected,
+    Lost,
+    Error,
+}
+
+impl ConnectionStatus {
+    pub fn label(self) -> &'static str {
+        match self {
+            ConnectionStatus::Offline => "OFFLINE",
+            ConnectionStatus::Connecting => "CONECTANDO...",
+            ConnectionStatus::Connected => "CONECTADO",
+            ConnectionStatus::Lost => "SIN CONEXION",
+            ConnectionStatus::Error => "ERROR DE CONEXION",
+        }
+    }
+
+    pub fn color(self) -> [f32; 4] {
+        match self {
+            ConnectionStatus::Offline => [0.65, 0.7, 0.75, 1.0],
+            ConnectionStatus::Connecting => [1.0, 0.85, 0.35, 1.0],
+            ConnectionStatus::Connected => [0.45, 0.95, 0.55, 1.0],
+            ConnectionStatus::Lost => [1.0, 0.55, 0.35, 1.0],
+            ConnectionStatus::Error => [1.0, 0.35, 0.35, 1.0],
+        }
+    }
+}
+
 /// Estadísticas que consume el HUD.
 #[derive(Debug, Default)]
 pub struct FrameStats {
     pub fps: u32,
     pub frame_ms: f32,
     pub ticks: u64,
+    /// RTT del keepalive, 0 si no hay conexión.
+    pub ping_ms: u32,
+    pub connection: ConnectionStatus,
     window_time: f32,
     window_frames: u32,
 }
@@ -161,48 +221,21 @@ impl FrameStats {
     }
 }
 
-
-#[derive(Debug, Clone)]
-pub struct Grenade {
-    pub id: u32,
-    pub pos: glam::Vec3,
-    pub vel: glam::Vec3,
-    pub fuse: f32,
-    pub exploded: bool,
-    pub flash: f32,
-}
-
-impl Grenade {
-    pub fn new(id: u32, origin: glam::Vec3, dir: glam::Vec3) -> Self {
-        Self {
-            id,
-            pos: origin,
-            vel: dir * 12.0 + glam::Vec3::Y * 4.0,
-            fuse: 3.0,
-            exploded: false,
-            flash: 0.0,
-        }
-    }
-
-    pub fn step(&mut self, dt: f32) {
-        if self.exploded {
-            self.flash = (self.flash - dt).max(0.0);
-            return;
-        }
-        self.vel.y -= 20.0 * dt;
-        self.pos += self.vel * dt;
-        if self.pos.y < 0.1 {
-            self.pos.y = 0.1;
-            self.vel.y = 0.0;
-            self.vel.x *= 0.85;
-            self.vel.z *= 0.85;
-        }
-        self.fuse -= dt;
-        if self.fuse <= 0.0 {
-            self.exploded = true;
-            self.flash = 0.5;
-        }
-    }
+/// Pose suavizada de un jugador remoto. Los snapshots llegan a 60 Hz, pero
+/// pueden perderse o llegar desordenados; interpolar en el render evita que el
+/// modelo dé saltos sin retrasar la simulación local.
+#[derive(Clone, Copy)]
+struct RemotePose {
+    pos: Vec3,
+    yaw: f32,
+    walk_phase: f32,
+    /// Agachado y deslizándose suavizados, para que los flags del snapshot no
+    /// hagan que el modelo salte de golpe entre ticks.
+    crouch: f32,
+    slide: f32,
+    /// Colapso suavizado al morir; el modelo remoto se tumba en vez de
+    /// desaparecer de golpe.
+    death: f32,
 }
 
 pub struct App {
@@ -221,22 +254,50 @@ pub struct App {
     view_mode: ViewMode,
     app_state: AppState,
     menu_screen: MenuScreen,
+    /// Si Ajustes se abrió desde la pausa, VOLVER/Escape deben regresar a la
+    /// pausa y no al menú principal.
+    settings_return_pause: bool,
     settings: Settings,
-    settings_selected: usize,
-    settings_saved_timer: f32,
-    pub server_name: String,
+    /// Navegación de Ajustes: categoría, fila seleccionada y desplazamiento
+    /// del panel derecho. El renderer la muta al hacer clic; el teclado usa la
+    /// misma selección.
+    settings_ui: SettingsUiState,
+    /// Campos de texto editables (apodo, chat, IP, crear servidor). Comparten
+    /// foco para que el cursor y el portapapeles se comporten igual en todos.
+    text_fields: TextFields,
+    /// Historial, desvanecimiento y autocompletado del chat.
+    chat: ChatState,
+    /// Dispositivos de audio enumerados; se refrescan al abrir Ajustes.
+    voice_devices: VoiceDevices,
+    voice_devices_loaded: bool,
+    /// Último estado de pantalla completa aplicado a la ventana. Si el ajuste
+    /// cambia con +/- o con F11, se sincroniza sin llamar a winit cada frame.
+    applied_fullscreen: bool,
+    /// Índice de la acción que está esperando una tecla nueva en Controles.
+    rebinding: Option<usize>,
     pub server_max_players: u32,
-    pub server_map: String,
     pub server_mode: GameMode,
     server_create_selected: usize,
-    find_servers: Vec<(String, std::net::SocketAddr)>,
+    /// Último error visible al crear un servidor local (falta el binario,
+    /// permisos, puerto ocupado...). La UI lo muestra en la pantalla de crear.
+    server_error: Option<String>,
+    find_servers: Vec<crate::net::LanServer>,
     find_server_selected: usize,
-    find_direct: String,
-    find_scanning: bool,
+    /// Último error de conexión/búsqueda, visible en la pantalla de servidores.
+    find_error: Option<String>,
+    /// Búsqueda LAN en segundo plano. La ventana sigue respondiendo mientras
+    /// el socket espera respuestas; antes `discover_lan` bloqueaba el hilo de
+    /// eventos hasta 1 s y pulsar R varias veces congelaba el juego.
+    find_scan: Option<std::sync::mpsc::Receiver<Vec<crate::net::LanServer>>>,
     mouse_pos: (f32, f32),
+    mouse_left_down: bool,
+    modifiers: ModifiersState,
     menu_clicked: bool,
     menu_cooldown: f32,
     menu_time: f32,
+    /// Tiempo de animación continuo (respiración, balanceo). No se reinicia al
+    /// morir para que la respiración no dé un salto.
+    anim_time: f32,
     loading_timer: f32,
     /// Fase del ciclo de caminar/brazos, en radianes.
     walk_phase: f32,
@@ -261,6 +322,12 @@ pub struct App {
     pub death_revive_allowed: bool,
     pub death_countdown: f32,
     pub death_cam_dist: f32,
+    /// Evita mandar un `Respawn` por frame mientras el servidor responde.
+    respawn_requested: bool,
+    /// Ángulos fijos capturados al morir. La cámara de muerte no debe
+    /// recalcular su dirección a partir del pitch que ella misma modifica.
+    death_yaw: f32,
+    death_pitch: f32,
     pub grenades: Vec<Grenade>,
     pub next_grenade_id: u32,
     pub melee_flash: f32,
@@ -268,6 +335,43 @@ pub struct App {
     pub camera_shake: f32,
     pub shake_timer: f32,
     pub net: Option<crate::net::NetClient>,
+    /// Todos los jugadores del último snapshot, incluido el local. Es la base
+    /// de la tabla de TAB (nombre, ping, K/D, estado y equipo).
+    net_players: Vec<NetPlayerState>,
+    /// Último snapshot de los demás jugadores. El jugador local se sigue
+    /// simulando en cliente (predicción); los remotos se dibujan tal cual.
+    remote_players: Vec<NetPlayerState>,
+    remote_poses: HashMap<u32, RemotePose>,
+    /// La primera vez que llega un snapshot propio, el cliente se alinea con
+    /// el spawn autoritativo del servidor.
+    net_aligned: bool,
+    /// Generación de Welcome del servidor; si sube (reconexión o reinicio) hay
+    /// que volver a alinear la posición local con el spawn nuevo.
+    net_generation: u32,
+    /// Nombre final que asignó el servidor (puede llevar sufijo si el elegido
+    /// estaba ocupado). Se usa en la tabla y en los avisos.
+    assigned_name: Option<String>,
+    /// Protección breve tras revivir. Los snapshots con health=0 que ya
+    /// estaban en vuelo llegarían justo después del Respawn y volverían a
+    /// matar al jugador; durante este tiempo se ignoran.
+    net_health_grace: f32,
+    /// Tras revivir hay que volver a alinearse con el spawn del servidor,
+    /// pero solo cuando su snapshot ya refleje al jugador vivo. Si no, un
+    /// snapshot viejo con health=0 llevaría la cámara al punto de la muerte.
+    net_needs_realign: bool,
+    /// Servidor local lanzado desde "Crear servidor". Se conserva para
+    /// reutilizarlo o cerrarlo: si no, cada partida dejaba un `sf-server`
+    /// huérfano ocupando el puerto 27015.
+    server_process: Option<std::process::Child>,
+    /// Modo cine (F1): baja la mano fuera de cámara y oculta el HUD.
+    cinematic: bool,
+    cinematic_amount: f32,
+    /// Mapa completo (M). Con el mapa abierto se suelta el ratón para poder
+    /// pulsar los botones de zoom y salir.
+    map_open: bool,
+    map_zoom: f32,
+    /// Avisos de conexión/desconexión en pantalla, con su tiempo restante.
+    notices: Vec<(String, f32)>,
     pub voice: VoiceChat,
 }
 
@@ -276,6 +380,16 @@ impl App {
         let world = World::test_map();
         let player = PlayerState::new(world.spawn());
         let settings = Settings::load();
+        let mut text_fields = TextFields::new();
+        text_fields
+            .get_mut(TextFieldId::Nickname)
+            .set_text(settings.player_name.clone());
+        text_fields
+            .get_mut(TextFieldId::ServerName)
+            .set_text("Strike Fire Server");
+        text_fields
+            .get_mut(TextFieldId::ServerMap)
+            .set_text("probe_map");
         let mut camera = Camera::new(player.eye_position(), 0.0, -4.0);
         camera.fov_y_deg = settings.fov;
 
@@ -295,22 +409,30 @@ impl App {
             view_mode: ViewMode::FirstPerson,
             app_state: AppState::Menu,
             menu_screen: MenuScreen::Main,
+            settings_return_pause: false,
             settings,
-            settings_selected: 0,
-            settings_saved_timer: 0.0,
-            server_name: "Strike Fire Server".to_string(),
+            settings_ui: SettingsUiState::default(),
+            text_fields,
+            chat: ChatState::new(),
+            voice_devices: VoiceDevices::default(),
+            voice_devices_loaded: false,
+            applied_fullscreen: false,
+            rebinding: None,
             server_max_players: 10,
-            server_map: "probe_map".to_string(),
             server_mode: GameMode::Ffa,
             server_create_selected: 0,
+            server_error: None,
             find_servers: Vec::new(),
             find_server_selected: 0,
-            find_direct: String::new(),
-            find_scanning: false,
+            find_error: None,
+            find_scan: None,
             mouse_pos: (0.0, 0.0),
+            mouse_left_down: false,
+            modifiers: ModifiersState::default(),
             menu_clicked: false,
             menu_cooldown: 0.0,
             menu_time: 0.0,
+            anim_time: 0.0,
             loading_timer: 0.0,
             walk_phase: 0.0,
             walk_amount: 0.0,
@@ -328,6 +450,9 @@ impl App {
             death_revive_allowed: false,
             death_countdown: 3.0,
             death_cam_dist: 0.0,
+            respawn_requested: false,
+            death_yaw: 0.0,
+            death_pitch: 0.0,
             grenades: Vec::new(),
             next_grenade_id: 1,
             melee_flash: 0.0,
@@ -335,6 +460,20 @@ impl App {
             camera_shake: 0.0,
             shake_timer: 0.0,
             net: None,
+            net_players: Vec::new(),
+            remote_players: Vec::new(),
+            remote_poses: HashMap::new(),
+            net_aligned: false,
+            net_generation: 0,
+            assigned_name: None,
+            net_health_grace: 0.0,
+            net_needs_realign: false,
+            server_process: None,
+            cinematic: false,
+            cinematic_amount: 0.0,
+            map_open: false,
+            map_zoom: 1.0,
+            notices: Vec::new(),
             voice: VoiceChat::new(),
         }
     }
@@ -352,85 +491,750 @@ impl App {
         self.grabbed = false;
     }
 
+    /// Añade un aviso al feed de pantalla. Los avisos viejos se recortan para
+    /// que una partida larga no acumule texto invisible.
+    fn push_notice(&mut self, text: String) {
+        if self.notices.len() >= 8 {
+            self.notices.remove(0);
+        }
+        self.notices.push((text, 6.0));
+    }
+
+    /// Copia el apodo del campo al ajuste persistente. Se permite vacío
+    /// mientras se escribe; el handshake usa el fallback "Jugador".
+    fn sync_nickname(&mut self) {
+        let text = self
+            .text_fields
+            .get(TextFieldId::Nickname)
+            .text()
+            .to_string();
+        let value = if text.trim().is_empty() {
+            String::new()
+        } else {
+            sf_common::nickname::sanitize_nickname(&text, "Jugador")
+        };
+        if self.settings.player_name != value {
+            self.settings.player_name = value;
+            let _ = self.settings.save();
+        }
+    }
+
+    fn my_name(&self) -> String {
+        self.assigned_name
+            .clone()
+            .unwrap_or_else(|| self.settings.player_name.clone())
+    }
+
+    fn refresh_voice_devices(&mut self) {
+        self.voice_devices = enumerate_devices();
+        self.voice_devices_loaded = true;
+        if let Some(err) = &self.voice_devices.error {
+            log::warn!("{err}");
+        }
+        log::info!(
+            "audio: {} micrófono(s), {} salida(s)",
+            self.voice_devices.inputs.len(),
+            self.voice_devices.outputs.len()
+        );
+    }
+
+    fn open_chat(&mut self, with_slash: bool) {
+        if self.chat.open {
+            return;
+        }
+        self.chat.open();
+        let input = self.text_fields.get_mut(TextFieldId::Chat);
+        input.clear();
+        if with_slash {
+            input.insert_text("/");
+        }
+        self.text_fields.focus(TextFieldId::Chat);
+        // Mientras se escribe no debe seguir llegando movimiento ni mirar con
+        // el ratón capturado.
+        self.input.clear();
+        self.release_cursor();
+    }
+
+    fn close_chat(&mut self) {
+        if !self.chat.open {
+            return;
+        }
+        self.chat.close();
+        self.text_fields.blur();
+        self.input.clear();
+        if self.app_state == AppState::Playing && !self.map_open {
+            self.grab_cursor();
+        }
+    }
+
+    /// Envía el contenido del campo de chat. Los comandos se resuelven en el
+    /// cliente cuando son locales (`/connect`, `/disconnect`, `/help`) y el
+    /// resto viaja al servidor, que valida permisos.
+    fn send_chat(&mut self) {
+        let text = self
+            .text_fields
+            .get(TextFieldId::Chat)
+            .text()
+            .trim()
+            .to_string();
+        self.text_fields.get_mut(TextFieldId::Chat).clear();
+        if text.is_empty() {
+            self.close_chat();
+            return;
+        }
+        self.chat.remember(&text);
+        self.handle_chat_text(&text);
+        self.close_chat();
+    }
+
+    fn handle_chat_text(&mut self, text: &str) {
+        match parse_command(text) {
+            Some(ChatCommand::Connect(addr)) => {
+                if addr.trim().is_empty() {
+                    self.chat.error("Uso: /connect <ip:puerto>");
+                    return;
+                }
+                match addr.parse::<std::net::SocketAddr>() {
+                    Ok(addr) => self.connect_addr(addr),
+                    Err(err) => {
+                        self.chat
+                            .error(format!("Dirección inválida '{addr}': {err}"));
+                    }
+                }
+            }
+            Some(ChatCommand::Disconnect) => self.disconnect_to_menu(),
+            Some(ChatCommand::Server(action)) => {
+                if let Some(net) = &self.net {
+                    net.send_server_command(action);
+                    self.chat.push(ChatLine::command(format!(
+                        "Solicitud de {} enviada al servidor.",
+                        action.label()
+                    )));
+                } else {
+                    self.chat
+                        .error("No hay servidor conectado: no se puede reiniciar ni apagar.");
+                }
+            }
+            Some(ChatCommand::Help) => {
+                self.chat.system("Comandos disponibles:");
+                for spec in COMMANDS {
+                    self.chat.system(format!(
+                        "{} {} — {}",
+                        spec.name, spec.args, spec.description
+                    ));
+                }
+            }
+            Some(ChatCommand::Unknown(name)) => {
+                self.chat
+                    .error(format!("Comando desconocido: /{name} (prueba /help)"));
+            }
+            None => {
+                if let Some(net) = &self.net {
+                    net.send_chat(text);
+                } else {
+                    self.chat
+                        .push(ChatLine::player(self.my_name(), text.to_string()));
+                }
+            }
+        }
+    }
+
+    /// Desconecta y vuelve al menú principal. Si el servidor era local, se
+    /// cierra el proceso hijo para no dejarlo ocupando el puerto.
+    fn disconnect_to_menu(&mut self) {
+        self.net = None;
+        self.net_players.clear();
+        self.remote_players.clear();
+        self.remote_poses.clear();
+        self.notices.clear();
+        self.grenades.clear();
+        self.map_open = false;
+        self.cinematic = false;
+        self.cinematic_amount = 0.0;
+        self.net_aligned = false;
+        self.net_generation = 0;
+        self.assigned_name = None;
+        self.net_needs_realign = false;
+        self.dead = false;
+        self.death_timer = 0.0;
+        self.chat.close();
+        self.text_fields.blur();
+        self.shutdown_server();
+        self.app_state = AppState::Menu;
+        self.menu_screen = MenuScreen::Main;
+        self.settings_return_pause = false;
+        self.menu_cooldown = 0.0;
+        self.release_cursor();
+        self.chat.system("Te has desconectado del servidor.");
+    }
+
+    fn chat_players(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.net_players.iter().map(|p| p.name.clone()).collect();
+        let mine = self.my_name();
+        if !names.iter().any(|n| n == &mine) {
+            names.push(mine);
+        }
+        names
+    }
+
+    fn chat_servers(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if !self.settings.recent_server.is_empty() {
+            out.push(self.settings.recent_server.clone());
+        }
+        out.extend(self.find_servers.iter().map(|s| s.addr.to_string()));
+        out
+    }
+
+    /// Ajusta una opción desde el teclado. Devuelve el índice de rebinding si
+    /// la opción es una tecla, porque eso lo resuelve el bucle de eventos.
+    fn adjust_setting(&mut self, id: SettingId, delta: i32) -> Option<usize> {
+        match id.kind() {
+            SettingKind::InputDevice | SettingKind::OutputDevice => {
+                let (list, current) = if matches!(id, SettingId::VoiceInput) {
+                    (
+                        &self.voice_devices.inputs,
+                        self.settings.voice_input_id.clone(),
+                    )
+                } else {
+                    (
+                        &self.voice_devices.outputs,
+                        self.settings.voice_output_id.clone(),
+                    )
+                };
+                let next = cycle_voice_device(list, &current, delta);
+                if matches!(id, SettingId::VoiceInput) {
+                    self.settings.voice_input_id = next;
+                } else {
+                    self.settings.voice_output_id = next;
+                }
+            }
+            SettingKind::KeyBind(action) => {
+                return Some(bind_index(action));
+            }
+            _ => self.settings.adjust(id, delta),
+        }
+        self.settings.validate();
+        let _ = self.settings.save();
+        self.settings_ui.saved_timer = 2.0;
+        None
+    }
+
+    fn open_map(&mut self) {
+        if self.app_state != AppState::Playing || self.dead || self.map_open {
+            return;
+        }
+        self.map_open = true;
+        self.map_zoom = self.map_zoom.clamp(1.0, 3.0);
+        self.menu_clicked = false;
+        self.release_cursor();
+    }
+
+    fn close_map(&mut self) {
+        if !self.map_open {
+            return;
+        }
+        self.map_open = false;
+        self.menu_clicked = false;
+        if self.app_state == AppState::Playing {
+            self.grab_cursor();
+        }
+    }
+
+    fn toggle_cinematic(&mut self) {
+        self.cinematic = !self.cinematic;
+        log::info!(
+            "modo cine: {}",
+            if self.cinematic {
+                "activado (F1 para volver)"
+            } else {
+                "desactivado"
+            }
+        );
+    }
+
     fn on_keyboard(&mut self, event_loop: &ActiveEventLoop, event: &winit::event::KeyEvent) {
-        if event.state == ElementState::Pressed && !event.repeat && self.app_state == AppState::Paused {
-            match event.physical_key {
-                PhysicalKey::Code(KeyCode::Enter) | PhysicalKey::Code(KeyCode::Space) => {
+        let pressed = event.state == ElementState::Pressed;
+        let ctrl = self.modifiers.control_key();
+        let shift = self.modifiers.shift_key();
+        let code = match event.physical_key {
+            PhysicalKey::Code(code) => Some(code),
+            _ => None,
+        };
+
+        // Con el chat abierto, toda la entrada pertenece al campo de texto:
+        // nada de mover al jugador ni disparar mientras se escribe.
+        if self.chat.open {
+            if pressed {
+                if let Some(code) = code {
+                    match code {
+                        KeyCode::Escape if !event.repeat => {
+                            self.close_chat();
+                            return;
+                        }
+                        KeyCode::Enter if !event.repeat => {
+                            self.send_chat();
+                            return;
+                        }
+                        KeyCode::Tab => {
+                            let players = self.chat_players();
+                            let servers = self.chat_servers();
+                            let input = self.text_fields.get_mut(TextFieldId::Chat);
+                            self.chat.complete(input, &players, &servers);
+                            return;
+                        }
+                        KeyCode::PageUp => {
+                            self.chat.scroll_by(4);
+                            return;
+                        }
+                        KeyCode::PageDown => {
+                            self.chat.scroll_by(-4);
+                            return;
+                        }
+                        KeyCode::ArrowUp if !event.repeat => {
+                            let input = self.text_fields.get_mut(TextFieldId::Chat);
+                            self.chat.history_prev(input);
+                            return;
+                        }
+                        KeyCode::ArrowDown if !event.repeat => {
+                            let input = self.text_fields.get_mut(TextFieldId::Chat);
+                            self.chat.history_next(input);
+                            return;
+                        }
+                        _ => {}
+                    }
+                    if self.text_fields.handle_key(code, ctrl, shift) {
+                        return;
+                    }
+                }
+                if let Some(text) = &event.text {
+                    if !ctrl {
+                        self.text_fields.insert_text(text);
+                    }
+                }
+            }
+            return;
+        }
+
+        // Atajos de la pausa (Enter/Espacio reanudan, M/Retroceso al menú).
+        if pressed && !event.repeat && self.app_state == AppState::Paused {
+            match code {
+                Some(KeyCode::Enter) | Some(KeyCode::Space) => {
                     self.app_state = AppState::Playing;
                     self.menu_cooldown = 0.0;
                     self.grab_cursor();
                     return;
                 }
-                PhysicalKey::Code(KeyCode::KeyM) | PhysicalKey::Code(KeyCode::Backspace) => {
+                Some(KeyCode::KeyM) | Some(KeyCode::Backspace) => {
                     self.app_state = AppState::Menu;
                     self.menu_screen = MenuScreen::Main;
-                    return;
-                }
-                _ => {}
-            }
-        }
-        if self.app_state == AppState::Menu
-            && self.menu_screen == MenuScreen::Settings
-            && event.state == ElementState::Pressed
-            && !event.repeat
-        {
-            match event.physical_key {
-                PhysicalKey::Code(KeyCode::ArrowUp) => {
-                    if self.settings_selected > 0 {
-                        self.settings_selected -= 1;
-                    }
-                    return;
-                }
-                PhysicalKey::Code(KeyCode::ArrowDown) => {
-                    if self.settings_selected + 1 < Settings::COUNT {
-                        self.settings_selected += 1;
-                    }
-                    return;
-                }
-                PhysicalKey::Code(KeyCode::ArrowLeft) => {
-                    self.settings.adjust(self.settings_selected, -1);
-                    let _ = self.settings.save();
-                    self.settings_saved_timer = 2.0;
-                    return;
-                }
-                PhysicalKey::Code(KeyCode::ArrowRight)
-                | PhysicalKey::Code(KeyCode::Enter)
-                | PhysicalKey::Code(KeyCode::Space) => {
-                    self.settings.adjust(self.settings_selected, 1);
-                    let _ = self.settings.save();
-                    self.settings_saved_timer = 2.0;
-                    return;
-                }
-                PhysicalKey::Code(KeyCode::Backspace) => {
-                    self.menu_screen = MenuScreen::Main;
+                    self.text_fields.blur();
                     return;
                 }
                 _ => {}
             }
         }
 
-        if self.app_state == AppState::Menu
-            && self.menu_screen == MenuScreen::CreateServer
+        // Captura de remapeo: la siguiente tecla (salvo Escape) se asigna a la
+        // acción seleccionada y se guarda en settings.json.
+        if pressed && !event.repeat {
+            if let Some(index) = self.rebinding {
+                if let Some(code) = code {
+                    if code == KeyCode::Escape {
+                        self.rebinding = None;
+                    } else if let Some(action) = BindAction::ALL.get(index).copied() {
+                        action.set(&mut self.settings.keys, code);
+                        let _ = self.settings.save();
+                        log::info!("tecla de '{}' asignada a {code:?}", action.label());
+                        self.rebinding = None;
+                    }
+                    return;
+                }
+            }
+        }
+
+        // T abre el chat en partida; "/" lo abre con el comando ya empezado.
+        if pressed
+            && !event.repeat
+            && self.app_state == AppState::Playing
+            && !self.dead
+            && !self.map_open
+        {
+            if !ctrl && event.text.as_deref() == Some("/") {
+                self.open_chat(true);
+                return;
+            }
+            match code {
+                Some(KeyCode::KeyT) if !ctrl => {
+                    self.open_chat(false);
+                    return;
+                }
+                Some(KeyCode::Slash) if !ctrl => {
+                    self.open_chat(true);
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        // Campos de texto de los menús (apodo, nombre de servidor, IP...).
+        if pressed
+            && self.app_state == AppState::Menu
+            && self.handle_menu_text(event, code, ctrl, shift)
+        {
+            return;
+        }
+
+        // Navegación de Ajustes/Controles/Crear/Buscar con teclado.
+        if pressed
+            && !event.repeat
+            && self.app_state == AppState::Menu
+            && self.handle_menu_keys(code)
+        {
+            return;
+        }
+
+        self.input.on_key(event);
+
+        let Some(code) = code else {
+            return;
+        };
+        log::debug!("tecla {code:?} {:?}", event.state);
+
+        // El overlay promete "pulsa cualquier tecla": pasada la protección de
+        // 0,5 s, cualquier tecla revive (Escape sigue abriendo la pausa).
+        if self.app_state == AppState::Playing
+            && self.dead
+            && self.death_revive_allowed
             && event.state == ElementState::Pressed
             && !event.repeat
+            && code != KeyCode::Escape
         {
-            match event.physical_key {
-                PhysicalKey::Code(KeyCode::ArrowUp) => {
-                    if self.server_create_selected > 0 {
-                        self.server_create_selected -= 1;
+            self.request_respawn();
+            return;
+        }
+
+        if event.state == ElementState::Released {
+            if code == self.settings.keys.forward {
+                self.sprint_latched = false;
+            }
+            return;
+        }
+        if event.repeat {
+            return;
+        }
+
+        match code {
+            KeyCode::Escape => match self.app_state {
+                AppState::Playing => {
+                    if self.map_open {
+                        self.close_map();
+                        return;
                     }
-                    return;
+                    self.app_state = AppState::Paused;
+                    self.menu_cooldown = 0.0;
+                    self.release_cursor();
                 }
-                PhysicalKey::Code(KeyCode::ArrowDown) => {
-                    if self.server_create_selected + 1 < 4 {
-                        self.server_create_selected += 1;
+                AppState::Paused => {
+                    self.app_state = AppState::Playing;
+                    self.menu_cooldown = 0.0;
+                    self.grab_cursor();
+                }
+                AppState::Menu => {
+                    // Escape vuelve atrás; solo sale del juego desde el menú
+                    // principal. Antes cerraba el proceso desde cualquier menú.
+                    if (self.menu_screen == MenuScreen::Settings
+                        || self.menu_screen == MenuScreen::Controls)
+                        && self.settings_return_pause
+                    {
+                        self.settings_return_pause = false;
+                        self.menu_screen = MenuScreen::Main;
+                        self.app_state = AppState::Paused;
+                        self.release_cursor();
+                    } else if matches!(
+                        self.menu_screen,
+                        MenuScreen::Play | MenuScreen::CreateServer | MenuScreen::FindServer
+                    ) {
+                        self.menu_screen = MenuScreen::Play;
+                    } else if self.menu_screen != MenuScreen::Main {
+                        self.menu_screen = MenuScreen::Main;
+                    } else {
+                        event_loop.exit();
                     }
-                    return;
                 }
-                PhysicalKey::Code(KeyCode::ArrowLeft) => {
+                AppState::Loading => {}
+            },
+            KeyCode::F1 => {
+                if self.app_state == AppState::Playing {
+                    self.toggle_cinematic();
+                }
+            }
+            KeyCode::KeyM => {
+                if self.app_state == AppState::Playing && !self.dead {
+                    if self.map_open {
+                        self.close_map();
+                    } else {
+                        self.open_map();
+                    }
+                }
+            }
+            KeyCode::F11 => {
+                if let Some(gl_window) = &self.gl_window {
+                    match gl_window.toggle_fullscreen() {
+                        Ok(enabled) => {
+                            self.settings.fullscreen = enabled;
+                            self.applied_fullscreen = enabled;
+                            let _ = self.settings.save();
+                            log::info!(
+                                "{}",
+                                if enabled {
+                                    "pantalla completa"
+                                } else {
+                                    "modo ventana"
+                                }
+                            );
+                        }
+                        Err(err) => log::warn!("no se pudo cambiar el modo de pantalla: {err}"),
+                    }
+                }
+            }
+            code if code == self.settings.keys.view => {
+                self.view_mode = self.view_mode.toggled();
+                self.cam_y_smooth = None;
+                if self.view_mode.is_reverse() {
+                    self.rev_orbit_yaw = self.camera.yaw;
+                    self.rev_orbit_pitch = 0.2;
+                }
+                log::info!("vista: {}", self.view_mode.label());
+            }
+            code if code == self.settings.keys.forward => {
+                let now = Instant::now();
+                if let Some(last) = self.last_w_press {
+                    if now.duration_since(last) <= DOUBLE_TAP_WINDOW {
+                        self.sprint_latched = true;
+                    }
+                }
+                self.last_w_press = Some(now);
+            }
+            // Agacharse cancela el esprint de doble toque.
+            code if code == self.settings.keys.sneak => self.sprint_latched = false,
+            KeyCode::KeyK => {
+                if self.app_state == AppState::Playing {
+                    if self.dead {
+                        if self.death_revive_allowed {
+                            self.request_respawn();
+                        }
+                    } else if self.net.is_some() {
+                        // La muerte la decide el servidor; el cliente no puede
+                        // cambiar su propia vida sin que el siguiente snapshot
+                        // se la devuelva.
+                        if let Some(net) = &self.net {
+                            net.send_kill();
+                        }
+                    } else {
+                        self.die();
+                    }
+                }
+            }
+            KeyCode::KeyF => {
+                if self.app_state == AppState::Playing && !self.dead {
+                    self.do_melee();
+                }
+            }
+            code if code == self.settings.keys.grenade
+                && self.app_state == AppState::Playing
+                && !self.dead =>
+            {
+                self.throw_grenade();
+            }
+            _ => {}
+        }
+    }
+
+    /// Campo de texto que corresponde a la pantalla y fila actuales. `None`
+    /// cuando la fila seleccionada no es editable con teclado.
+    fn menu_text_field(&self) -> Option<TextFieldId> {
+        match self.menu_screen {
+            MenuScreen::Main => Some(TextFieldId::Nickname),
+            MenuScreen::Settings | MenuScreen::Controls => {
+                if self.settings_ui.selected_id() == Some(SettingId::PlayerName) {
+                    Some(TextFieldId::Nickname)
+                } else {
+                    None
+                }
+            }
+            MenuScreen::CreateServer => match self.server_create_selected {
+                0 => Some(TextFieldId::ServerName),
+                2 => Some(TextFieldId::ServerMap),
+                _ => None,
+            },
+            MenuScreen::FindServer => {
+                if self.find_server_selected == self.find_servers.len() {
+                    Some(TextFieldId::FindDirect)
+                } else {
+                    None
+                }
+            }
+            MenuScreen::Play => None,
+        }
+    }
+
+    /// Procesa texto y teclas de edición para el campo activo del menú.
+    /// Devuelve `true` si consumió el evento; las flechas verticales y Escape
+    /// sin foco siguen su curso normal para navegar.
+    fn handle_menu_text(
+        &mut self,
+        event: &winit::event::KeyEvent,
+        code: Option<KeyCode>,
+        ctrl: bool,
+        shift: bool,
+    ) -> bool {
+        let Some(field) = self.menu_text_field() else {
+            return false;
+        };
+        let focused = self.text_fields.focused() == Some(field);
+
+        if code == Some(KeyCode::Escape) && focused {
+            self.text_fields.blur();
+            return true;
+        }
+
+        let has_text = event
+            .text
+            .as_ref()
+            .map(|text| text.chars().any(|c| !c.is_control()))
+            .unwrap_or(false);
+        let plain_horizontal = matches!(code, Some(KeyCode::ArrowLeft | KeyCode::ArrowRight));
+        let backspace = code == Some(KeyCode::Backspace);
+        let edit_key = matches!(code, Some(KeyCode::Delete | KeyCode::Home | KeyCode::End))
+            || (ctrl
+                && matches!(
+                    code,
+                    Some(KeyCode::KeyA | KeyCode::KeyC | KeyCode::KeyV | KeyCode::KeyX)
+                ))
+            || ((ctrl || shift) && plain_horizontal);
+
+        // Retroceso sin foco se deja pasar a la navegación del menú (volver
+        // atrás): si el campo estuviera vacío, enfocarlo impediría salir de
+        // esa fila. Las flechas horizontales solas tampoco roban el foco.
+        if !focused && backspace {
+            return false;
+        }
+
+        if !focused {
+            if has_text || edit_key {
+                self.text_fields.focus(field);
+            } else {
+                return false;
+            }
+        }
+
+        if has_text {
+            if !ctrl {
+                if let Some(text) = &event.text {
+                    self.text_fields.insert_text(text);
+                }
+            }
+            if field == TextFieldId::Nickname {
+                self.sync_nickname();
+            }
+            return true;
+        }
+
+        if let Some(code) = code {
+            if (edit_key || backspace || plain_horizontal)
+                && self.text_fields.handle_key(code, ctrl, shift)
+            {
+                if field == TextFieldId::Nickname {
+                    self.sync_nickname();
+                }
+                return true;
+            }
+            if matches!(code, KeyCode::Enter | KeyCode::Tab) {
+                // Enter/Tab cierran la edición y dejan que el menú actúe
+                // (crear servidor, conectar, cambiar de categoría...).
+                self.text_fields.blur();
+                return false;
+            }
+        }
+        false
+    }
+
+    /// Teclas de navegación de las pantallas de menú. Devuelve `true` si la
+    /// tecla se consumió.
+    fn handle_menu_keys(&mut self, code: Option<KeyCode>) -> bool {
+        let Some(code) = code else {
+            return false;
+        };
+        match self.menu_screen {
+            MenuScreen::Settings | MenuScreen::Controls => {
+                match code {
+                    KeyCode::Tab => {
+                        let index = SettingsCategory::ALL
+                            .iter()
+                            .position(|category| *category == self.settings_ui.category)
+                            .unwrap_or(0);
+                        let next = if self.modifiers.shift_key() {
+                            (index + SettingsCategory::ALL.len() - 1) % SettingsCategory::ALL.len()
+                        } else {
+                            (index + 1) % SettingsCategory::ALL.len()
+                        };
+                        self.settings_ui
+                            .select_category(SettingsCategory::ALL[next]);
+                    }
+                    KeyCode::ArrowUp => self.settings_ui.move_selection(-1),
+                    KeyCode::ArrowDown => self.settings_ui.move_selection(1),
+                    KeyCode::ArrowLeft => {
+                        if self.settings_ui.category == SettingsCategory::Controls {
+                            self.rebinding = Some(self.settings_ui.selected);
+                        } else if let Some(id) = self.settings_ui.selected_id() {
+                            if let Some(index) = self.adjust_setting(id, -1) {
+                                self.rebinding = Some(index);
+                            }
+                        }
+                    }
+                    KeyCode::ArrowRight | KeyCode::Enter | KeyCode::Space => {
+                        if self.settings_ui.category == SettingsCategory::Controls {
+                            self.rebinding = Some(self.settings_ui.selected);
+                        } else if let Some(id) = self.settings_ui.selected_id() {
+                            if let Some(index) = self.adjust_setting(id, 1) {
+                                self.rebinding = Some(index);
+                            }
+                        }
+                    }
+                    KeyCode::Backspace => {
+                        self.text_fields.blur();
+                        if self.settings_return_pause {
+                            self.settings_return_pause = false;
+                            self.menu_screen = MenuScreen::Main;
+                            self.app_state = AppState::Paused;
+                            self.release_cursor();
+                        } else {
+                            self.menu_screen = MenuScreen::Main;
+                        }
+                    }
+                    _ => return false,
+                }
+                true
+            }
+            MenuScreen::CreateServer => match code {
+                KeyCode::ArrowUp => {
+                    self.server_create_selected = self.server_create_selected.saturating_sub(1);
+                    true
+                }
+                KeyCode::ArrowDown => {
+                    self.server_create_selected = (self.server_create_selected + 1).min(3);
+                    true
+                }
+                KeyCode::Tab => {
+                    self.server_create_selected = (self.server_create_selected + 1) % 4;
+                    true
+                }
+                KeyCode::ArrowLeft => {
                     match self.server_create_selected {
                         1 => {
-                            self.server_max_players = self.server_max_players.saturating_sub(1).max(1);
+                            self.server_max_players =
+                                self.server_max_players.saturating_sub(1).max(1);
                         }
                         3 => {
                             self.server_mode = match self.server_mode {
@@ -440,11 +1244,9 @@ impl App {
                         }
                         _ => {}
                     }
-                    return;
+                    true
                 }
-                PhysicalKey::Code(KeyCode::ArrowRight)
-                | PhysicalKey::Code(KeyCode::Equal)
-                | PhysicalKey::Code(KeyCode::NumpadAdd) => {
+                KeyCode::ArrowRight | KeyCode::Equal | KeyCode::NumpadAdd => {
                     match self.server_create_selected {
                         1 => {
                             self.server_max_players = (self.server_max_players + 1).min(64);
@@ -457,207 +1259,55 @@ impl App {
                         }
                         _ => {}
                     }
-                    return;
+                    true
                 }
-                PhysicalKey::Code(KeyCode::Minus)
-                | PhysicalKey::Code(KeyCode::NumpadSubtract) => {
+                KeyCode::Minus | KeyCode::NumpadSubtract => {
                     if self.server_create_selected == 1 {
                         self.server_max_players = self.server_max_players.saturating_sub(1).max(1);
                     }
-                    return;
+                    true
                 }
-                PhysicalKey::Code(KeyCode::Enter)
-                | PhysicalKey::Code(KeyCode::Space) => {
+                KeyCode::Enter => {
+                    self.text_fields.blur();
                     self.start_server();
-                    return;
+                    true
                 }
-                PhysicalKey::Code(KeyCode::Backspace) => {
-                    match self.server_create_selected {
-                        0 => {
-                            if !self.server_name.is_empty() {
-                                self.server_name.pop();
-                            } else {
-                                self.menu_screen = MenuScreen::Play;
-                            }
-                        }
-                        2 => {
-                            if !self.server_map.is_empty() {
-                                self.server_map.pop();
-                            } else {
-                                self.menu_screen = MenuScreen::Play;
-                            }
-                        }
-                        _ => {
-                            self.menu_screen = MenuScreen::Play;
-                        }
-                    }
-                    return;
+                KeyCode::Backspace => {
+                    self.text_fields.blur();
+                    self.menu_screen = MenuScreen::Play;
+                    true
                 }
-                _ => {}
-            }
-        }
-
-        if self.app_state == AppState::Menu
-            && self.menu_screen == MenuScreen::FindServer
-            && event.state == ElementState::Pressed
-            && !event.repeat
-        {
-            match event.physical_key {
-                PhysicalKey::Code(KeyCode::ArrowUp) => {
-                    if self.find_server_selected > 0 {
-                        self.find_server_selected -= 1;
-                    }
-                    return;
+                _ => false,
+            },
+            MenuScreen::FindServer => match code {
+                KeyCode::ArrowUp => {
+                    self.find_server_selected = self.find_server_selected.saturating_sub(1);
+                    true
                 }
-                PhysicalKey::Code(KeyCode::ArrowDown) => {
-                    let max = self.find_servers.len(); // direct row index = len
+                KeyCode::ArrowDown => {
+                    let max = self.find_servers.len();
                     if self.find_server_selected < max {
                         self.find_server_selected += 1;
                     }
-                    return;
+                    true
                 }
-                PhysicalKey::Code(KeyCode::KeyR) => {
+                KeyCode::KeyR => {
                     self.scan_lan();
-                    return;
+                    true
                 }
-                PhysicalKey::Code(KeyCode::Enter)
-                | PhysicalKey::Code(KeyCode::Space) => {
+                KeyCode::Enter => {
+                    self.text_fields.blur();
                     self.connect_selected_find_server();
-                    return;
+                    true
                 }
-                PhysicalKey::Code(KeyCode::Backspace) => {
-                    if self.find_server_selected == self.find_servers.len() && !self.find_direct.is_empty() {
-                        self.find_direct.pop();
-                    } else {
-                        self.menu_screen = MenuScreen::Play;
-                    }
-                    return;
+                KeyCode::Backspace => {
+                    self.text_fields.blur();
+                    self.menu_screen = MenuScreen::Play;
+                    true
                 }
-                _ => {}
-            }
-        }
-
-        // Texto para campos de nombre en la pantalla de creacion.
-        if self.app_state == AppState::Menu
-            && self.menu_screen == MenuScreen::CreateServer
-            && event.state == ElementState::Pressed
-        {
-            if let Some(text) = &event.text {
-                let field = self.server_create_selected;
-                if field == 0 || field == 2 {
-                    for ch in text.chars() {
-                        if !ch.is_control() {
-                            if field == 0 {
-                                self.server_name.push(ch);
-                            } else {
-                                self.server_map.push(ch);
-                            }
-                        }
-                    }
-                    return;
-                }
-            }
-        }
-
-        if self.app_state == AppState::Menu
-            && self.menu_screen == MenuScreen::FindServer
-            && event.state == ElementState::Pressed
-        {
-            if let Some(text) = &event.text {
-                if self.find_server_selected == self.find_servers.len() {
-                    for ch in text.chars() {
-                        if !ch.is_control() {
-                            self.find_direct.push(ch);
-                        }
-                    }
-                    return;
-                }
-            }
-        }
-
-        self.input.on_key(event);
-
-        let PhysicalKey::Code(code) = event.physical_key else {
-            return;
-        };
-        log::info!("DEBUG tecla {code:?} {:?}", event.state);
-
-        if event.state == ElementState::Released {
-            if code == KeyCode::KeyW {
-                self.sprint_latched = false;
-            }
-            return;
-        }
-        if event.repeat {
-            return;
-        }
-
-        if self.dead && self.death_revive_allowed && event.state == ElementState::Pressed {
-            self.revive();
-            return;
-        }
-
-        match code {
-            KeyCode::Escape => {
-                if self.app_state == AppState::Playing {
-                    self.app_state = AppState::Paused;
-                    self.menu_cooldown = 0.0;
-                    self.release_cursor();
-                } else if self.app_state == AppState::Paused {
-                    self.app_state = AppState::Playing;
-                    self.menu_cooldown = 0.0;
-                    self.grab_cursor();
-                } else if self.grabbed {
-                    self.release_cursor();
-                } else {
-                    event_loop.exit();
-                }
-            }
-            KeyCode::F11 => {
-                if let Some(gl_window) = &self.gl_window {
-                    match gl_window.toggle_fullscreen() {
-                        Ok(true) => log::info!("pantalla completa"),
-                        Ok(false) => log::info!("modo ventana"),
-                        Err(err) => log::warn!("no se pudo cambiar el modo de pantalla: {err}"),
-                    }
-                }
-            }
-            KeyCode::F5 => {
-                self.view_mode = self.view_mode.toggled();
-                self.cam_y_smooth = None;
-                if self.view_mode.is_reverse() {
-                    self.rev_orbit_yaw = self.camera.yaw;
-                    self.rev_orbit_pitch = 0.2;
-                }
-                log::info!("vista: {}", self.view_mode.label());
-            }
-            KeyCode::KeyW => {
-                let now = Instant::now();
-                if let Some(last) = self.last_w_press {
-                    if now.duration_since(last) <= DOUBLE_TAP_WINDOW {
-                        self.sprint_latched = true;
-                    }
-                }
-                self.last_w_press = Some(now);
-            }
-            // Agacharse cancela el esprint de doble toque.
-            KeyCode::ShiftLeft | KeyCode::ShiftRight => self.sprint_latched = false,
-            KeyCode::KeyK => {
-                if self.app_state == AppState::Playing && !self.dead {
-                    self.die();
-                }
-            }
-            KeyCode::KeyF => {
-                if self.app_state == AppState::Playing && !self.dead {
-                    self.do_melee();
-                }
-            }
-            KeyCode::KeyG => {
-                if self.app_state == AppState::Playing && !self.dead {
-                    self.throw_grenade();
-                }
-            }
-            _ => {}
+                _ => false,
+            },
+            MenuScreen::Main | MenuScreen::Play => false,
         }
     }
 
@@ -677,41 +1327,55 @@ impl App {
 
     /// Traduce el teclado a la intención de movimiento del tick.
     fn build_input(&self) -> InputCommand {
+        // Con el mapa abierto o el chat desplegado el jugador está
+        // consultando/escribiendo, no moviéndose: se manda intención neutra.
+        if self.map_open || self.chat.open {
+            return InputCommand {
+                yaw: self.camera.yaw,
+                pitch: self.camera.pitch,
+                ..Default::default()
+            };
+        }
+        let keys = &self.settings.keys;
         let axis = |positive: KeyCode, negative: KeyCode| {
             (self.input.is_down(positive) as i32 - self.input.is_down(negative) as i32) as f32
         };
         InputCommand {
-            forward: axis(KeyCode::KeyW, KeyCode::KeyS),
-            strafe: axis(KeyCode::KeyD, KeyCode::KeyA),
-            jump: self.input.is_down(KeyCode::Space),
-            sneak: self.input.is_down(KeyCode::ShiftLeft)
-                || self.input.is_down(KeyCode::ShiftRight),
-            sprint: self.input.is_down(KeyCode::ControlLeft)
-                || self.input.is_down(KeyCode::ControlRight)
-                || self.input.is_down(KeyCode::KeyC)
-                || (self.sprint_latched && self.input.is_down(KeyCode::KeyW)),
+            forward: axis(keys.forward, keys.back),
+            strafe: axis(keys.right, keys.left),
+            jump: self.input.is_down(keys.jump),
+            sneak: self.input.is_down(keys.sneak),
+            sprint: self.input.is_down(keys.sprint)
+                || (self.sprint_latched && self.input.is_down(keys.forward)),
             yaw: self.camera.yaw,
             pitch: self.camera.pitch,
         }
     }
 
-
-
     fn render_loading(&mut self) {
-        if self.grabbed { self.release_cursor(); }
+        if self.grabbed {
+            self.release_cursor();
+        }
         let (width, height) = self.size;
-        let Some(gl_window) = self.gl_window.as_ref() else { return; };
-        let Some(renderer) = self.renderer.as_mut() else { return; };
+        let Some(gl_window) = self.gl_window.as_ref() else {
+            return;
+        };
+        let Some(renderer) = self.renderer.as_mut() else {
+            return;
+        };
         if let Some((w, h)) = self.pending_resize.take() {
             gl_window.resize(w, h);
         }
         unsafe {
             gl_window.gl.viewport(0, 0, width as i32, height as i32);
             gl_window.gl.clear_color(0.05, 0.06, 0.08, 1.0);
-            gl_window.gl.clear(glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT);
+            gl_window
+                .gl
+                .clear(glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT);
         }
         let progress = (self.loading_timer / 0.6).clamp(0.0, 1.0);
-        renderer.draw_loading(&gl_window.gl, width, height, progress);
+        let status = self.net.as_ref().map(|_| self.stats.connection);
+        renderer.draw_loading(&gl_window.gl, width, height, progress, status);
     }
 
     fn render_menu(&mut self) {
@@ -719,23 +1383,40 @@ impl App {
             self.release_cursor();
         }
         let (width, height) = self.size;
-        let Some(gl_window) = self.gl_window.as_ref() else { return; };
-        let Some(renderer) = self.renderer.as_mut() else { return; };
 
+        // Los dispositivos de audio se enumeran al abrir el menú por primera
+        // vez y cada vez que se entra en Ajustes; no cada frame.
+        if !self.voice_devices_loaded {
+            self.refresh_voice_devices();
+        }
+        self.voice.apply(&self.settings, &self.voice_devices);
+        let voice_status = self.voice.status().to_string();
+        let mic_level = self.voice.mic_level();
+
+        let Some(gl_window) = self.gl_window.as_ref() else {
+            return;
+        };
         if let Some((w, h)) = self.pending_resize.take() {
             gl_window.resize(w, h);
         }
 
-        unsafe {
-            gl_window.gl.viewport(0, 0, width as i32, height as i32);
-            gl_window.gl.clear_color(0.05, 0.06, 0.08, 1.0);
-            gl_window.gl.clear(glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT);
+        let Some(renderer) = self.renderer.as_mut() else {
+            return;
+        };
+
+        // La escena 3D solo se dibuja en el menú principal. Ajustes y
+        // Controles lo usan un fondo oscuro: no tiene sentido animar el
+        // mundo detrás de una pantalla de configuración y así no consume
+        // GPU. Desde el pausa se usa el fondo semitransparente del
+        // overlay para mantener la escena visible debajo.
+        if self.menu_screen == MenuScreen::Main {
+            renderer.draw_menu_background(&gl_window.gl, width, height, self.menu_time);
+        } else if self.settings_return_pause {
+            renderer.draw_dark_overlay(&gl_window.gl, width, height);
+        } else {
+            renderer.draw_dark_background(&gl_window.gl, width, height);
         }
 
-        // Reusar el HUD del renderer para texto/botones.
-        // Accedemos via renderer.hud? Renderer has hud field (pub?).
-        // Renderer.hud is private. Instead draw through renderer? Need public accessor.
-        // We'll add a public method on Renderer: draw_menu(gl, w, h, mouse, screen, clicked) -> chosen action.
         let action = if self.menu_screen == MenuScreen::CreateServer {
             renderer.draw_create_server(
                 &gl_window.gl,
@@ -743,11 +1424,11 @@ impl App {
                 height,
                 self.mouse_pos,
                 self.menu_clicked,
-                &mut self.server_name,
+                &mut self.text_fields,
                 &mut self.server_max_players,
-                &mut self.server_map,
                 &mut self.server_mode,
                 &mut self.server_create_selected,
+                self.server_error.as_deref(),
             )
         } else if self.menu_screen == MenuScreen::FindServer {
             renderer.draw_find_server(
@@ -756,86 +1437,658 @@ impl App {
                 height,
                 self.mouse_pos,
                 self.menu_clicked,
-                &mut self.find_servers,
+                &self.find_servers,
                 &mut self.find_server_selected,
-                &mut self.find_direct,
+                &mut self.text_fields,
+                self.find_scan.is_some(),
+                self.find_error.as_deref(),
             )
         } else {
-            renderer.draw_menu(&gl_window.gl, width, height, self.menu_time, self.mouse_pos, self.menu_screen, self.menu_clicked, &mut self.settings, &mut self.settings_selected, &mut self.settings_saved_timer)
+            renderer.draw_menu(
+                &gl_window.gl,
+                width,
+                height,
+                self.menu_time,
+                self.mouse_pos,
+                self.menu_screen,
+                self.menu_clicked,
+                self.mouse_left_down,
+                &mut self.settings,
+                &mut self.settings_ui,
+                self.rebinding,
+                &mut self.text_fields,
+                &self.voice_devices,
+                &voice_status,
+                mic_level,
+            )
         };
         // Consumir el clic siempre (evita que hover reactive cambios)
         self.menu_clicked = false;
         if action != MenuAction::None {
             self.menu_cooldown = 0.5;
         }
+        if matches!(
+            self.menu_screen,
+            MenuScreen::Main | MenuScreen::Settings | MenuScreen::Controls
+        ) {
+            self.sync_nickname();
+        }
 
         match action {
             MenuAction::None => {}
-            MenuAction::Play => { self.app_state = AppState::Loading; self.loading_timer = 0.0; }
-            MenuAction::OpenPlay => { self.menu_screen = MenuScreen::Play; }
-            MenuAction::OpenSettings => { self.menu_screen = MenuScreen::Settings; }
-            MenuAction::Back => { if self.menu_screen == MenuScreen::FindServer { self.menu_screen = MenuScreen::Play; } else { self.menu_screen = MenuScreen::Main; } }
+            MenuAction::Play => {
+                self.rebinding = None;
+                self.text_fields.blur();
+                self.chat.close();
+                self.app_state = AppState::Loading;
+                self.loading_timer = 0.0;
+            }
+            MenuAction::OpenPlay => {
+                self.text_fields.blur();
+                self.menu_screen = MenuScreen::Play;
+            }
+            MenuAction::OpenSettings => {
+                self.rebinding = None;
+                self.text_fields.blur();
+                self.refresh_voice_devices();
+                self.settings_ui.select_category(SettingsCategory::General);
+                self.menu_screen = MenuScreen::Settings;
+                self.settings_return_pause = false;
+            }
+            MenuAction::OpenControls => {
+                self.rebinding = None;
+                self.text_fields.blur();
+                self.refresh_voice_devices();
+                self.settings_ui.select_category(SettingsCategory::Controls);
+                self.menu_screen = MenuScreen::Settings;
+                self.settings_return_pause = self.app_state == AppState::Paused;
+            }
+            MenuAction::Back => {
+                self.rebinding = None;
+                self.text_fields.blur();
+                if (self.menu_screen == MenuScreen::Settings
+                    || self.menu_screen == MenuScreen::Controls)
+                    && self.settings_return_pause
+                {
+                    self.settings_return_pause = false;
+                    self.menu_screen = MenuScreen::Main;
+                    self.app_state = AppState::Paused;
+                    self.release_cursor();
+                } else if self.menu_screen == MenuScreen::FindServer
+                    || self.menu_screen == MenuScreen::CreateServer
+                {
+                    // Estas pantallas se abren desde "Jugar": VOLVER debe
+                    // devolver allí, no saltar al menú principal.
+                    self.menu_screen = MenuScreen::Play;
+                } else {
+                    self.menu_screen = MenuScreen::Main;
+                }
+            }
             MenuAction::CreateServer => {
                 if self.menu_screen == MenuScreen::CreateServer {
                     self.start_server();
                 } else {
+                    self.text_fields.blur();
                     self.menu_screen = MenuScreen::CreateServer;
                 }
             }
-            MenuAction::FindServer => { self.menu_screen = MenuScreen::FindServer; }
-            MenuAction::Connect => { self.connect_selected_find_server(); }
-            MenuAction::ScanLan => { self.scan_lan(); }
-            MenuAction::Quit => { if let Some(gw)=&self.gl_window {} ; std::process::exit(0); }
+            MenuAction::FindServer => {
+                self.text_fields.blur();
+                self.menu_screen = MenuScreen::FindServer;
+            }
+            MenuAction::Connect => {
+                self.connect_selected_find_server();
+            }
+            MenuAction::ScanLan => {
+                self.scan_lan();
+            }
+            MenuAction::Rebind(index) => {
+                self.rebinding = Some(index);
+            }
+            MenuAction::Quit => {
+                self.shutdown_server();
+                std::process::exit(0);
+            }
         }
     }
 
+    /// Cierra el servidor local si sigue vivo. Se usa al salir y al crear
+    /// otro servidor para no acumular procesos escuchando en el mismo puerto.
+    fn shutdown_server(&mut self) {
+        if let Some(mut child) = self.server_process.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
 
     fn start_server(&mut self) {
+        let name = self
+            .text_fields
+            .get(TextFieldId::ServerName)
+            .text()
+            .trim()
+            .to_string();
+        let name = if name.is_empty() {
+            "Strike Fire Server".to_string()
+        } else {
+            name
+        };
+        let map = self
+            .text_fields
+            .get(TextFieldId::ServerMap)
+            .text()
+            .trim()
+            .to_string();
+        let map = if map.is_empty() {
+            "probe_map".to_string()
+        } else {
+            map
+        };
         log::info!(
             "CREAR SERVIDOR: name={} max_players={} map={} mode={}",
-            self.server_name, self.server_max_players, self.server_map, self.server_mode.label()
+            name,
+            self.server_max_players,
+            map,
+            self.server_mode.label()
         );
-        for candidate in ["target/debug/sf-server", "target/release/sf-server", "sf-server"] {
-            if std::path::Path::new(candidate).exists() {
-                match std::process::Command::new(candidate).spawn() {
-                    Ok(_) => {
-                        log::info!("servidor lanzado: {candidate}");
-                        break;
-                    }
-                    Err(err) => log::warn!("no se pudo lanzar {candidate}: {err}"),
-                }
+        self.server_error = None;
+        // Escuchar en todas las interfaces para que otros equipos de la LAN
+        // puedan entrar. El cliente local conecta a loopback: anunciar
+        // 127.0.0.1 a los demás no funcionaría, y antes el servidor se ataba
+        // solo a loopback mientras el descubrimiento publicaba la IP LAN.
+        let bind = "0.0.0.0:27015";
+        let connect = "127.0.0.1:27015";
+
+        let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                candidates.push(dir.join("sf-server"));
+                candidates.push(dir.join("sf-server.exe"));
             }
         }
-        self.app_state = AppState::Loading;
-        self.loading_timer = 0.0;
+        candidates.push(std::path::PathBuf::from("target/debug/sf-server"));
+        candidates.push(std::path::PathBuf::from("target/release/sf-server"));
+        candidates.push(std::path::PathBuf::from("sf-server"));
+
+        self.shutdown_server();
+        let mut spawned = false;
+        for candidate in candidates {
+            if !candidate.exists() {
+                continue;
+            }
+            let mut command = std::process::Command::new(&candidate);
+            command
+                .arg("--name")
+                .arg(&name)
+                .arg("--bind")
+                .arg(bind)
+                .arg("--map")
+                .arg(&map)
+                .arg("--mode")
+                .arg(match self.server_mode {
+                    GameMode::Ffa => "ffa",
+                    GameMode::Teams => "teams",
+                })
+                .arg("--max-players")
+                .arg(self.server_max_players.to_string());
+            // En Windows el cliente es GUI: si el servidor se lanzara como
+            // consola, aparecería una ventana negra junto al juego.
+            #[cfg(target_os = "windows")]
+            {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                command.creation_flags(CREATE_NO_WINDOW);
+            }
+            match command.spawn() {
+                Ok(child) => {
+                    log::info!("servidor lanzado: {}", candidate.display());
+                    self.server_process = Some(child);
+                    spawned = true;
+                    break;
+                }
+                Err(err) => log::warn!("no se pudo lanzar {}: {err}", candidate.display()),
+            }
+        }
+
+        if !spawned {
+            let message = "No se encontró sf-server junto al cliente ni en target/. Compila el workspace o coloca sf-server.exe junto a sf-client.exe.";
+            log::error!("{message}");
+            self.server_error = Some(message.to_string());
+            return;
+        }
+
+        // Conectar al servidor recién lanzado. Si aún no ha hecho bind, el
+        // hilo de red reintenta el Hello periódicamente.
+        match connect.parse() {
+            Ok(addr) => self.connect_addr(addr),
+            Err(err) => {
+                let message = format!("Dirección local inválida ({connect}): {err}");
+                log::error!("{message}");
+                self.server_error = Some(message);
+            }
+        }
     }
 
     fn scan_lan(&mut self) {
-        self.find_servers = crate::net::discover_lan(1000);
-        if self.find_server_selected > self.find_servers.len() {
-            self.find_server_selected = self.find_servers.len();
+        // Si ya hay una búsqueda en curso no se lanza otra: repetir R no debe
+        // acumular hilos ni bloquear el evento de teclado.
+        if self.find_scan.is_some() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::Builder::new()
+            .name("lan-scan".to_string())
+            .spawn(move || {
+                // Algo más de 2 s: el servidor anuncia su presencia cada 2 s,
+                // así una sola pulsación no se pierde entre broadcasts.
+                let servers = crate::net::discover_lan(2_200);
+                let _ = tx.send(servers);
+            });
+        match handle {
+            Ok(_) => self.find_scan = Some(rx),
+            Err(err) => log::warn!("no se pudo lanzar la búsqueda LAN: {err}"),
         }
     }
 
+    /// Recoge el resultado de la búsqueda LAN sin bloquear el hilo principal.
+    fn poll_lan_scan(&mut self) {
+        let outcome = match self.find_scan.as_ref() {
+            Some(rx) => rx.try_recv(),
+            None => return,
+        };
+        match outcome {
+            Ok(servers) => {
+                self.find_servers = servers;
+                self.find_scan = None;
+                if self.find_server_selected > self.find_servers.len() {
+                    self.find_server_selected = self.find_servers.len();
+                }
+                log::info!(
+                    "búsqueda LAN terminada: {} servidor(es)",
+                    self.find_servers.len()
+                );
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.find_scan = None;
+                log::warn!("la búsqueda LAN terminó sin enviar resultados");
+            }
+        }
+    }
+
+    /// Punto de entrada para `--connect`: arranca la red antes de que la
+    /// ventana exista, de modo que el evento `resumed` solo tenga que crear el
+    /// contexto gráfico.
+    pub fn connect_to(&mut self, addr: std::net::SocketAddr) {
+        self.connect_addr(addr);
+    }
+
     fn connect_addr(&mut self, addr: std::net::SocketAddr) {
-        match crate::net::NetClient::connect(addr) {
+        match crate::net::NetClient::connect(addr, &self.settings.player_name) {
             Ok(nc) => {
                 self.net = Some(nc);
+                self.find_error = None;
+                self.net_players.clear();
+                self.remote_players.clear();
+                self.remote_poses.clear();
+                self.notices.clear();
+                self.cinematic = false;
+                self.cinematic_amount = 0.0;
+                self.map_open = false;
+                self.grenades.clear();
+                self.net_aligned = false;
+                self.net_generation = 0;
+                self.assigned_name = None;
+                self.net_needs_realign = false;
                 self.settings.recent_server = addr.to_string();
                 let _ = self.settings.save();
                 self.app_state = AppState::Loading;
                 self.loading_timer = 0.0;
             }
-            Err(e) => log::warn!("connect failed: {e}"),
+            Err(e) => {
+                let message = format!("No se pudo conectar a {addr}: {e}");
+                log::warn!("{message}");
+                self.find_error = Some(message);
+            }
+        }
+    }
+
+    /// Vuelve a la búsqueda de servidores mostrando el motivo. Se usa cuando
+    /// el servidor rechaza la conexión o no responde al Hello.
+    fn abort_connection(&mut self, message: String) {
+        self.net = None;
+        self.net_players.clear();
+        self.assigned_name = None;
+        self.map_open = false;
+        self.cinematic = false;
+        self.cinematic_amount = 0.0;
+        self.find_error = Some(message);
+        self.app_state = AppState::Menu;
+        self.menu_screen = MenuScreen::FindServer;
+        self.menu_cooldown = 0.0;
+        self.release_cursor();
+    }
+
+    /// Consume el último snapshot: alinea el spawn local una vez y actualiza
+    /// la lista de jugadores remotos. Los snapshots son estado, así que solo
+    /// interesa el más reciente.
+    fn sync_net(&mut self) {
+        let (snapshot, my_id, generation, welcome_name) = match &self.net {
+            Some(net) => (
+                net.latest_snapshot(),
+                net.id(),
+                net.generation(),
+                net.welcome_name(),
+            ),
+            None => {
+                self.net_players.clear();
+                self.remote_players.clear();
+                self.remote_poses.clear();
+                self.net_aligned = false;
+                self.net_generation = 0;
+                self.assigned_name = None;
+                self.net_needs_realign = false;
+                return;
+            }
+        };
+        let Some(my_id) = my_id else {
+            return;
+        };
+        if generation != self.net_generation {
+            // Primera conexión, reconexión o servidor reiniciado: la posición
+            // local anterior ya no es válida, aunque el id coincida.
+            self.net_generation = generation;
+            self.net_aligned = false;
+            self.remote_poses.clear();
+            if let Some(name) = welcome_name {
+                if self.assigned_name.as_deref() != Some(name.as_str()) {
+                    // El aviso visible llega con PlayerJoined; aquí solo se
+                    // guarda el nombre autoritativo para TAB y el HUD.
+                    log::info!("nombre asignado por el servidor: {name}");
+                    self.assigned_name = Some(name);
+                }
+            }
+        }
+        let Some(snapshot) = snapshot else {
+            return;
+        };
+
+        if let Some(me) = snapshot.players.iter().find(|p| p.id == my_id) {
+            let server_dead = me.health <= 0.0;
+            if server_dead {
+                // La muerte es autoritativa. Si el cliente ya está muerto no
+                // se reinicia el temporizador; si aún no lo está, entra en el
+                // estado de muerte (salvo el breve margen tras revivir, para
+                // descartar snapshots antiguos con health=0).
+                if !self.dead && self.net_health_grace <= 0.0 {
+                    self.die();
+                }
+                if self.dead {
+                    self.player.health = 0.0;
+                }
+            } else {
+                if self.dead {
+                    // El servidor ya nos ha devuelto vivo en su spawn. No se
+                    // usa world.spawn() local: la posición es la del snapshot.
+                    self.revive_from_server(me.pos);
+                    log::info!("respawn confirmado por el servidor: {:?}", me.pos);
+                }
+                if !self.net_aligned || self.net_needs_realign {
+                    self.player.position = me.pos;
+                    self.player.velocity = me.vel;
+                    self.camera.position = self.player.eye_position();
+                    self.net_aligned = true;
+                    self.net_needs_realign = false;
+                    log::info!("cliente alineado con el spawn del servidor: {:?}", me.pos);
+                }
+                // La vida es autoritativa: el daño de melee/granadas del
+                // servidor debe reflejarse aunque la posición se prediga.
+                if self.net_health_grace <= 0.0 {
+                    self.player.health = me.health;
+                }
+                // Reconciliación ligera: el cliente predice para responder al
+                // instante, pero si el servidor y la predicción divergen mucho
+                // (pared, caída, golpe recibido) se acepta su posición.
+                if self.net_aligned && !self.dead {
+                    let err = me.pos - self.player.position;
+                    let horizontal = Vec3::new(err.x, 0.0, err.z).length();
+                    if horizontal > 1.25 || err.y.abs() > 0.75 {
+                        log::debug!(
+                            "reconciliación: error=({horizontal:.2}, {:.2})",
+                            err.y.abs()
+                        );
+                        self.player.position = me.pos;
+                        self.player.velocity = me.vel;
+                        self.camera.position = self.player.eye_position();
+                    }
+                }
+            }
+        }
+
+        // Se conserva la lista completa para TAB (incluye nombre, ping, K/D y
+        // equipo del jugador local); los remotos se filtran para el render.
+        self.net_players = snapshot.players.clone();
+        self.remote_players = snapshot
+            .players
+            .into_iter()
+            .filter(|p| p.id != my_id)
+            .collect();
+
+        // Interpolación de poses remotas: suaviza la posición para que un
+        // paquete perdido no se vea como un teleporte, sin desacoplar el
+        // render de la simulación del servidor.
+        let mut next_poses = HashMap::new();
+        for p in &self.remote_players {
+            let prev = self.remote_poses.get(&p.id);
+            let target_crouch = if p.movement.sneaking() { 1.0 } else { 0.0 };
+            let target_slide = if p.movement.sliding() { 1.0 } else { 0.0 };
+            let target_death = if p.health <= 0.0 { 1.0 } else { 0.0 };
+            let interp = match prev {
+                Some(prev) => RemotePose {
+                    pos: prev.pos + (p.pos - prev.pos) * 0.35,
+                    yaw: wrap_yaw(prev.yaw + wrap_yaw(p.yaw - prev.yaw) * 0.35),
+                    walk_phase: prev.walk_phase + 0.5 * self.frame_dt_for_interp(),
+                    crouch: prev.crouch,
+                    slide: prev.slide,
+                    death: prev.death,
+                },
+                None => RemotePose {
+                    pos: p.pos,
+                    yaw: p.yaw,
+                    walk_phase: 0.0,
+                    crouch: target_crouch,
+                    slide: target_slide,
+                    death: target_death,
+                },
+            };
+            next_poses.insert(p.id, interp);
+        }
+        self.remote_poses = next_poses;
+    }
+
+    /// Suavizado de la fase de caminar de los remotos sin depender de dt.
+    fn frame_dt_for_interp(&self) -> f32 {
+        if self.last_frame.is_none() {
+            return 0.016_667;
+        }
+        let elapsed = self.last_frame.unwrap().elapsed().as_secs_f32();
+        elapsed.clamp(0.0, 0.1)
+    }
+
+    /// Procesa una sola vez por frame los eventos que el hilo de red conservó
+    /// (impactos, granadas). Las granadas online nacen y explotan por orden del
+    /// servidor; en local las simula el propio cliente y aquí no llega nada.
+    /// El daño nunca se aplica en este punto: viene autorizado en el snapshot.
+    fn handle_net_events(&mut self) {
+        let events = match &self.net {
+            Some(net) => net.drain_events(),
+            None => return,
+        };
+        let my_id = self.net.as_ref().and_then(|n| n.id());
+        let mut server_down = false;
+        for ev in events {
+            match ev {
+                ServerMsg::Chat { line } => {
+                    self.chat.push(line);
+                }
+                ServerMsg::ScriptLog { log } => {
+                    // Los errores de scripts Lua se muestran en rojo dentro del
+                    // chat y también como aviso para que no pasen inadvertidos.
+                    let is_error = matches!(log.level, sf_common::script::ScriptLogLevel::Error);
+                    let text = log.message.clone();
+                    self.chat.push(log.to_chat());
+                    if is_error {
+                        self.push_notice(format!("LUA: {text}"));
+                    }
+                }
+                ServerMsg::ServerShutdown { restart } => {
+                    if restart {
+                        self.chat.system(
+                            "El servidor se está reiniciando; se reconectará automáticamente.",
+                        );
+                    } else {
+                        self.chat.system("El servidor se ha apagado.");
+                        server_down = true;
+                    }
+                }
+                ServerMsg::GrenadeSpawn { id, origin, dir } => {
+                    if !self.grenades.iter().any(|g| g.id == id) {
+                        self.grenades.push(Grenade::new(id, origin, dir));
+                    }
+                }
+                ServerMsg::GrenadeExplode { id, pos } | ServerMsg::GrenadeExplosion { id, pos } => {
+                    // El servidor manda dos variantes del mismo evento por
+                    // compatibilidad. Solo la primera debe encender el flash.
+                    let first = if let Some(g) = self.grenades.iter_mut().find(|g| g.id == id) {
+                        let first = !g.exploded;
+                        g.pos = pos;
+                        g.exploded = true;
+                        g.flash = g.flash.max(0.5);
+                        first
+                    } else {
+                        // Si se perdió el spawn por UDP, al menos se ve la
+                        // explosión; sin esto la granada remota sería invisible.
+                        self.grenades.push(Grenade {
+                            id,
+                            pos,
+                            vel: Vec3::ZERO,
+                            fuse: 0.0,
+                            exploded: true,
+                            flash: 0.5,
+                        });
+                        true
+                    };
+                    if first {
+                        self.explosion_flash = 1.0;
+                        self.shake_timer = 0.5;
+                        self.camera_shake = 0.5;
+                    }
+                }
+                ServerMsg::PlayerJoined { id, name, team } => {
+                    if Some(id) == my_id {
+                        self.push_notice(format!("CONECTADO COMO {name}"));
+                    } else {
+                        self.push_notice(format!("{name} SE HA CONECTADO ({})", team.label()));
+                    }
+                }
+                ServerMsg::PlayerLeft { id, name } => {
+                    if Some(id) != my_id {
+                        self.push_notice(format!("{name} SE HA DESCONECTADO"));
+                    }
+                }
+                ServerMsg::MeleeHit {
+                    attacker,
+                    target,
+                    dmg,
+                } => {
+                    if Some(attacker) == my_id {
+                        // Pequeño golpe de cámara al acertar; el daño real
+                        // llega en el siguiente snapshot.
+                        self.camera_shake = self.camera_shake.max(0.12);
+                        self.shake_timer = self.shake_timer.max(0.12);
+                    }
+                    if Some(target) == my_id {
+                        // Golpe recibido: parpadeo del HUD y sacudida.
+                        self.melee_flash = 0.35;
+                        self.shake_timer = self.shake_timer.max(0.25);
+                        self.camera_shake = self.camera_shake.max(0.25);
+                    }
+                    log::debug!(
+                        "melee: atacante={} objetivo={} daño={}",
+                        attacker,
+                        target,
+                        dmg
+                    );
+                }
+                _ => {}
+            }
+        }
+        if server_down {
+            self.disconnect_to_menu();
+        }
+    }
+
+    /// Suaviza las poses remotas entre snapshots y conserva la fase de caminar
+    /// de cada jugador. No retrasa la simulación local ni la vida.
+    fn smooth_remotes(&mut self, dt: f32) {
+        if self.remote_players.is_empty() {
+            self.remote_poses.clear();
+            return;
+        }
+        let ids: Vec<u32> = self.remote_players.iter().map(|p| p.id).collect();
+        self.remote_poses.retain(|id, _| ids.contains(id));
+
+        let k = 1.0 - (-22.0 * dt.clamp(0.0, 0.1)).exp();
+        let yaw_k = 1.0 - (-18.0 * dt.clamp(0.0, 0.1)).exp();
+        for p in &self.remote_players {
+            let speed = Vec3::new(p.vel.x, 0.0, p.vel.z).length();
+            let target_crouch = if p.movement.sneaking() { 1.0 } else { 0.0 };
+            let target_slide = if p.movement.sliding() { 1.0 } else { 0.0 };
+            let target_death = if p.health <= 0.0 { 1.0 } else { 0.0 };
+            let pose_k = (dt * 12.0).clamp(0.0, 1.0);
+            if let Some(pose) = self.remote_poses.get_mut(&p.id) {
+                if (p.pos - pose.pos).length() > 6.0 {
+                    // Respawn/teleport: no se interpola a través del mapa.
+                    pose.pos = p.pos;
+                    pose.yaw = p.yaw;
+                } else {
+                    pose.pos += (p.pos - pose.pos) * k;
+                    pose.yaw = wrap_yaw(pose.yaw + wrap_yaw(p.yaw - pose.yaw) * yaw_k);
+                }
+                pose.crouch += (target_crouch - pose.crouch) * pose_k;
+                pose.slide += (target_slide - pose.slide) * pose_k;
+                pose.death += (target_death - pose.death) * pose_k;
+                if speed > 0.1 {
+                    pose.walk_phase = (pose.walk_phase + speed * dt * 1.9) % std::f32::consts::TAU;
+                }
+            } else {
+                self.remote_poses.insert(
+                    p.id,
+                    RemotePose {
+                        pos: p.pos,
+                        yaw: p.yaw,
+                        walk_phase: 0.0,
+                        crouch: target_crouch,
+                        slide: target_slide,
+                        death: target_death,
+                    },
+                );
+            }
         }
     }
 
     fn connect_selected_find_server(&mut self) {
         if self.find_server_selected < self.find_servers.len() {
-            let addr = self.find_servers[self.find_server_selected].1;
+            let addr = self.find_servers[self.find_server_selected].addr;
             self.connect_addr(addr);
-        } else if !self.find_direct.trim().is_empty() {
-            if let Ok(addr) = self.find_direct.trim().parse::<std::net::SocketAddr>() {
+        } else {
+            let direct = self
+                .text_fields
+                .get(TextFieldId::FindDirect)
+                .text()
+                .trim()
+                .to_string();
+            if let Ok(addr) = direct.parse::<std::net::SocketAddr>() {
                 self.connect_addr(addr);
             }
         }
@@ -843,6 +2096,10 @@ impl App {
 
     fn reset_player(&mut self) {
         let spawn = self.world.spawn();
+        self.reset_player_at(spawn);
+    }
+
+    fn reset_player_at(&mut self, spawn: Vec3) {
         self.player = PlayerState::new(spawn);
         self.camera = Camera::new(self.player.eye_position(), 0.0, -4.0);
         self.camera.fov_y_deg = self.settings.fov;
@@ -857,6 +2114,9 @@ impl App {
         self.death_revive_allowed = false;
         self.death_countdown = 3.0;
         self.death_cam_dist = 0.0;
+        self.respawn_requested = false;
+        self.death_yaw = 0.0;
+        self.death_pitch = 0.0;
         self.grenades.clear();
     }
 
@@ -869,75 +2129,190 @@ impl App {
         self.death_revive_allowed = false;
         self.death_countdown = 3.0;
         self.death_cam_dist = 0.0;
+        self.respawn_requested = false;
+        self.death_yaw = self.camera.yaw;
+        self.death_pitch = self.camera.pitch.clamp(-60.0, 45.0);
         self.player.health = 0.0;
     }
 
-    fn revive(&mut self) {
+    /// Progreso del colapso visual (0 vivo, 1 en el suelo), con una curva que
+    /// frena al final. No altera el estado de muerte ni el respawn.
+    fn death_amount(&self) -> f32 {
+        if !self.dead {
+            return 0.0;
+        }
+        let t = (self.death_timer / DEATH_FALL_SECS).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    }
+
+    /// Respawn offline: no hay servidor al que pedir permiso.
+    fn revive_local(&mut self) {
         if !self.dead {
             return;
         }
-        self.dead = false;
         self.player.health = 100.0;
         self.reset_player();
-        self.death_timer = 0.0;
-        self.death_revive_allowed = false;
-        self.death_countdown = 3.0;
-        self.death_cam_dist = 0.0;
+    }
+
+    /// Respawn confirmado por el servidor. La posición viene del snapshot, no
+    /// de una suposición local: así morir en el pozo no devuelve al pozo.
+    fn revive_from_server(&mut self, spawn: Vec3) {
+        self.player.health = 100.0;
+        self.reset_player_at(spawn);
+        self.net_health_grace = 0.75;
+        self.net_needs_realign = false;
+        self.net_aligned = true;
+    }
+
+    fn request_respawn(&mut self) {
+        if !self.dead || self.respawn_requested {
+            return;
+        }
+        if let Some(net) = &self.net {
+            net.send_respawn();
+            self.respawn_requested = true;
+        } else {
+            self.revive_local();
+        }
+    }
+
+    /// Origen y dirección del rayo de puntería. En primera persona coincide
+    /// con la cámara; en tercera usa la dirección cámara → cabeza, que es
+    /// justo el centro de la pantalla. Así el melee y la mira coinciden.
+    fn aim_ray(&self) -> (Vec3, Vec3) {
+        let origin = self.player.eye_position();
+        if self.view_mode.is_first_person() {
+            return (origin, self.camera.forward());
+        }
+        let dir = (origin - self.camera.position).normalize_or_zero();
+        if dir.length_squared() < 0.5 {
+            (origin, self.camera.forward())
+        } else {
+            (origin, dir)
+        }
     }
 
     fn do_melee(&mut self) {
-        let origin = self.player.eye_position();
-        let dir = self.camera.forward();
-        // raycast corto contra bloques
-        let mut hit = false;
-        for i in 0..31 {
-            let t = i as f32 / 10.0;
-            let p = origin + dir * t;
-            for block in &self.world.blocks {
-                if p.x >= block.min.x && p.x <= block.max.x
-                    && p.y >= block.min.y && p.y <= block.max.y
-                    && p.z >= block.min.z && p.z <= block.max.z
-                {
-                    hit = true;
-                    break;
-                }
-            }
-            if hit { break; }
-        }
-        self.melee_flash = 0.25;
-        if hit {
-            self.player.health = (self.player.health - 10.0).max(0.0);
-        }
+        let (origin, dir) = self.aim_ray();
+        // El daño y el alcance son autoridad del servidor. El cliente solo
+        // reproduce la animación; el servidor valida distancia, cooldown y
+        // bloqueo con paredes.
+        self.melee_flash = 1.0;
         if let Some(net) = &self.net {
             net.send_melee(origin, dir);
         }
     }
 
     fn throw_grenade(&mut self) {
-        let origin = self.player.eye_position();
-        let dir = self.camera.forward();
-        let id = self.next_grenade_id;
-        self.next_grenade_id += 1;
-        self.grenades.push(Grenade::new(id, origin, dir));
+        let (origin, dir) = self.aim_ray();
         if let Some(net) = &self.net {
+            // Online manda el servidor: la granada aparece cuando llega el
+            // evento GrenadeSpawn y explota cuando lo dice su simulación.
             net.send_grenade(origin, dir);
+        } else {
+            let id = self.next_grenade_id;
+            self.next_grenade_id += 1;
+            self.grenades.push(Grenade::new(id, origin, dir));
+        }
+    }
+
+    /// Sincroniza el ajuste de pantalla completa con la ventana. Se llama una
+    /// vez por frame; si no cambió no hace nada.
+    fn apply_fullscreen_setting(&mut self) {
+        if self.settings.fullscreen == self.applied_fullscreen {
+            return;
+        }
+        if let Some(gl_window) = &self.gl_window {
+            match gl_window.set_fullscreen(self.settings.fullscreen) {
+                Ok(()) => {
+                    self.applied_fullscreen = self.settings.fullscreen;
+                    log::info!(
+                        "modo de pantalla: {}",
+                        if self.settings.fullscreen {
+                            "pantalla completa"
+                        } else {
+                            "ventana"
+                        }
+                    );
+                }
+                Err(err) => {
+                    log::warn!("no se pudo aplicar el modo de pantalla: {err}");
+                    // Revertir el ajuste para que no se reintente cada frame.
+                    self.settings.fullscreen = self.applied_fullscreen;
+                }
+            }
         }
     }
 
     fn render_frame(&mut self) {
+        self.poll_lan_scan();
         let (frame_dt, info) = self.pump_time();
         let frame_dt = (frame_dt as f32).min(0.1);
+        self.anim_time += frame_dt;
+        self.chat.tick(frame_dt);
+        self.text_fields.tick(frame_dt);
+        self.settings_ui.tick(frame_dt);
+        self.apply_fullscreen_setting();
+        self.net_health_grace = (self.net_health_grace - frame_dt).max(0.0);
+
+        // Modo cine: la mano baja/entra suavemente y el HUD se oculta cuando
+        // la transición ya es visible.
+        let cine_target = if self.cinematic { 1.0 } else { 0.0 };
+        self.cinematic_amount +=
+            (cine_target - self.cinematic_amount) * (frame_dt * 5.0).clamp(0.0, 1.0);
+        if (cine_target - self.cinematic_amount).abs() < 0.005 {
+            self.cinematic_amount = cine_target;
+        }
+
+        for notice in &mut self.notices {
+            notice.1 -= frame_dt;
+        }
+        self.notices.retain(|notice| notice.1 > 0.0);
         self.stats.update(frame_dt, info.tick);
+        self.stats.ping_ms = self.net.as_ref().map(|n| n.ping_ms()).unwrap_or(0);
+        self.stats.connection = match &self.net {
+            Some(net) if net.id().is_some() => ConnectionStatus::Connected,
+            Some(net) if net.elapsed() < std::time::Duration::from_secs(4) => {
+                ConnectionStatus::Connecting
+            }
+            Some(_) => ConnectionStatus::Lost,
+            None if self.find_error.is_some() => ConnectionStatus::Error,
+            None => ConnectionStatus::Offline,
+        };
         self.menu_cooldown = (self.menu_cooldown - frame_dt).max(0.0);
 
         if self.app_state == AppState::Loading {
             self.loading_timer += frame_dt;
             self.render_loading();
-            if self.loading_timer > 0.6 {
-                self.reset_player();
-                self.app_state = AppState::Playing;
-                self.menu_cooldown = 0.0;
-                self.grab_cursor();
+            let rejected = self.net.as_ref().and_then(|net| net.take_reject());
+            if let Some(reason) = rejected {
+                log::warn!("conexión rechazada: {reason}");
+                self.abort_connection(reason);
+            } else {
+                // Con red, la partida no empieza hasta recibir el Welcome (o
+                // hasta agotar 4 s). Antes se entraba a jugar a los 0.6 s y el
+                // jugador caía/movía antes de que el servidor lo conociera.
+                let connected = self
+                    .net
+                    .as_ref()
+                    .map(|net| net.id().is_some())
+                    .unwrap_or(true);
+                if self.loading_timer > 0.6 && (connected || self.loading_timer > 4.0) {
+                    if self.net.is_some() && !connected {
+                        log::warn!("sin Welcome tras 4 s; se vuelve a la búsqueda");
+                        self.abort_connection(
+                            "Sin respuesta del servidor (4 s). Comprueba la IP y el firewall."
+                                .to_string(),
+                        );
+                    } else {
+                        self.reset_player();
+                        self.text_fields.blur();
+                        self.chat.close();
+                        self.app_state = AppState::Playing;
+                        self.menu_cooldown = 0.0;
+                        self.grab_cursor();
+                    }
+                }
             }
             if let Some(gl_window) = &self.gl_window {
                 let _ = gl_window.swap_buffers();
@@ -949,11 +2324,7 @@ impl App {
         if self.app_state == AppState::Menu {
             self.menu_cooldown = (self.menu_cooldown - frame_dt).max(0.0);
             self.menu_time += frame_dt;
-            self.settings_saved_timer = (self.settings_saved_timer - frame_dt).max(0.0);
             self.render_menu();
-            self.voice.set_volume(self.settings.voice_volume);
-            self.voice.set_threshold(self.settings.voice_threshold);
-            self.voice.set_push_to_talk(self.settings.push_to_talk);
             if let Some(gl_window) = &self.gl_window {
                 let _ = gl_window.swap_buffers();
             }
@@ -961,14 +2332,57 @@ impl App {
             return;
         }
 
+        self.voice.apply(&self.settings, &self.voice_devices);
+
+        // Audio posicional: el oído sigue a la cámara y cada jugador remoto
+        // actualiza su posición para atenuar/pantear su voz.
+        self.voice
+            .set_listener(self.player.eye_position(), self.camera.yaw);
+        let remote_ids: Vec<u32> = self.remote_players.iter().map(|p| p.id).collect();
+        for p in &self.remote_players {
+            self.voice.update_speaker(p.id, p.pos, p.health > 0.0);
+        }
+        self.voice.retain_speakers(&remote_ids);
+        if let Some(net) = &self.net {
+            for (from, seq, data) in net.drain_voice() {
+                self.voice.push_frame(from, seq, &data);
+            }
+            let ptt = self.app_state == AppState::Playing
+                && !self.chat.open
+                && !self.map_open
+                && self.input.is_down(self.settings.keys.push_to_talk);
+            for (seq, data) in self.voice.poll_frames(ptt, 3) {
+                net.send_voice(seq, &data);
+            }
+        }
+
         // Física autoritativa en pasos fijos. El render usa el último estado
         // simulado; la interpolación con `alpha` llegará con la red (Paso 5).
         let input = self.build_input();
+        // Enviar la intención de movimiento y consumir el último snapshot. En
+        // pausa o muerte se manda una intención neutra: el servidor sigue
+        // simulando y, si no, el jugador continuaría andando con la última
+        // entrada recibida mientras el cliente está quieto.
+        if let Some(net) = &self.net {
+            let cmd = if self.app_state == AppState::Playing && !self.dead {
+                input
+            } else {
+                InputCommand {
+                    yaw: self.camera.yaw,
+                    pitch: self.camera.pitch,
+                    ..Default::default()
+                }
+            };
+            net.send_input(&cmd);
+        }
+        self.handle_net_events();
+        self.sync_net();
+        self.smooth_remotes(frame_dt);
         if !self.dead {
             if input.sneak != self.dbg_sneak {
                 self.dbg_sneak = input.sneak;
-                log::info!(
-                    "DEBUG sneak={} speed={:.2} on_ground={} sliding={} slide_timer={:.2}",
+                log::debug!(
+                    "sneak={} speed={:.2} on_ground={} sliding={} slide_timer={:.2}",
                     input.sneak,
                     self.player.horizontal_speed(),
                     self.player.on_ground,
@@ -978,8 +2392,8 @@ impl App {
             }
             if self.player.sliding != self.dbg_slide {
                 self.dbg_slide = self.player.sliding;
-                log::info!(
-                    "DEBUG sliding={} speed={:.2} timer={:.2}",
+                log::debug!(
+                    "sliding={} speed={:.2} timer={:.2}",
                     self.player.sliding,
                     self.player.horizontal_speed(),
                     self.player.slide_timer
@@ -987,27 +2401,46 @@ impl App {
             }
         }
         if self.app_state == AppState::Playing {
-            if !self.dead && self.player.health <= 0.0 {
+            if self.net.is_none() && !self.dead && self.player.health <= 0.0 {
                 self.die();
             }
             if self.dead {
-                let dt = frame_dt;
-                self.death_timer += dt;
-                if self.death_timer >= 1.0 {
-                    self.death_revive_allowed = true;
+                self.death_timer += frame_dt;
+                // El aviso dura 3 s en total. A partir de 0,5 s se puede pedir
+                // el respawn; a los 3 s se pide automáticamente. En online la
+                // vida solo cambia cuando el servidor confirma el respawn.
+                self.death_revive_allowed = self.death_timer >= 0.5;
+                self.death_countdown = (3.0 - self.death_timer).clamp(0.0, 3.0);
+                if self.death_timer >= 3.0 {
+                    self.request_respawn();
                 }
-                if self.death_revive_allowed {
-                    let remaining = 3.0 - (self.death_timer - 1.0);
-                    self.death_countdown = remaining.clamp(0.0, 3.0);
-                } else {
-                    self.death_countdown = 3.0;
-                }
-                if self.death_countdown <= 0.0 {
-                    self.revive();
+                if self.respawn_requested && self.death_timer > 5.0 {
+                    // Si el datagrama se perdió, permitir reintentar.
+                    self.respawn_requested = false;
                 }
             } else {
                 for _ in 0..info.steps {
-                    self.player.step(&self.world, &input, TICK_DT);
+                    let events = self.player.step(&self.world, &input, TICK_DT);
+                    let fall = sf_common::tuning::fall_damage(events.fall_distance);
+                    if self.net.is_none() {
+                        if fall > 0.0 {
+                            self.player.health = (self.player.health - fall).max(0.0);
+                            self.camera_shake = self.camera_shake.max(0.25);
+                            self.shake_timer = self.shake_timer.max(0.25);
+                        }
+                        if events.fell_out {
+                            self.die();
+                            break;
+                        }
+                        if self.player.health <= 0.0 {
+                            self.die();
+                            break;
+                        }
+                    } else if fall > 0.0 {
+                        // Solo feedback visual: el daño lo aplica el servidor.
+                        self.camera_shake = self.camera_shake.max(0.2);
+                        self.shake_timer = self.shake_timer.max(0.2);
+                    }
                 }
             }
         }
@@ -1016,23 +2449,32 @@ impl App {
         // suaviza para que el ciclo no salte al frenar o despegar.
 
         if self.app_state == AppState::Playing {
+            let mut explosions = Vec::new();
             for g in &mut self.grenades {
-                let was = g.exploded;
-                g.step(frame_dt);
-                if !was && g.exploded {
-                    self.explosion_flash = 1.0;
-                    self.shake_timer = 0.5;
-                    self.camera_shake = 0.5;
-                    let dist = (self.player.position - g.pos).length();
-                    if dist <= 5.0 {
-                        let dmg = 60.0 * (1.0 - dist / 5.0);
+                if g.step(&self.world, frame_dt) {
+                    explosions.push(g.pos);
+                }
+            }
+            for pos in explosions {
+                self.explosion_flash = 1.0;
+                self.shake_timer = 0.5;
+                self.camera_shake = 0.5;
+                // Online la vida es del servidor: el daño ya vendrá en el
+                // snapshot. Aplicarlo también aquí lo duplicaría.
+                if self.net.is_none() && !self.dead {
+                    let dist = (self.player.position - pos).length();
+                    if dist <= Grenade::EXPLOSION_RADIUS {
+                        let dmg = 60.0 * (1.0 - dist / Grenade::EXPLOSION_RADIUS);
                         self.player.health = (self.player.health - dmg).max(0.0);
+                        if self.player.health <= 0.0 {
+                            self.die();
+                        }
                     }
                 }
             }
             self.grenades.retain(|g| !(g.exploded && g.flash <= 0.0));
         }
-        self.melee_flash = (self.melee_flash - frame_dt * 4.0).max(0.0);
+        self.melee_flash = (self.melee_flash - frame_dt * 3.2).max(0.0);
         self.explosion_flash = (self.explosion_flash - frame_dt * 2.0).max(0.0);
 
         let speed = self.player.horizontal_speed();
@@ -1043,8 +2485,14 @@ impl App {
         };
         self.walk_amount += (target_amount - self.walk_amount) * (frame_dt * 10.0).clamp(0.0, 1.0);
         if self.app_state == AppState::Playing && speed > 0.05 {
-            self.walk_phase = (self.walk_phase + speed * frame_dt * 3.4) % std::f32::consts::TAU;
+            // Fase más lenta que antes: con 3.4 el ciclo parecía vibrar. El
+            // balanceo gana amplitud y pierde frecuencia.
+            self.walk_phase = (self.walk_phase + speed * frame_dt * 1.9) % std::f32::consts::TAU;
         }
+        let sprinting = speed > WALK_SPEED * 1.08 && self.player.on_ground && !self.player.sneaking;
+        let target_fov = self.settings.fov + if sprinting { 5.0 } else { 0.0 };
+        self.camera.fov_y_deg +=
+            (target_fov - self.camera.fov_y_deg) * (frame_dt * 8.0).clamp(0.0, 1.0);
         let crouch = ((PLAYER_EYE_HEIGHT - self.player.eye_height)
             / (PLAYER_EYE_HEIGHT - PLAYER_SNEAK_EYE_HEIGHT))
             .clamp(0.0, 1.0);
@@ -1060,20 +2508,47 @@ impl App {
 
         // Pose del deslizamiento suavizada: no salta al empezar ni al acabar.
         let slide_target = if self.player.sliding { 1.0 } else { 0.0 };
-        self.slide_amount +=
-            (slide_target - self.slide_amount) * (frame_dt * 14.0).clamp(0.0, 1.0);
+        self.slide_amount += (slide_target - self.slide_amount) * (frame_dt * 14.0).clamp(0.0, 1.0);
 
         // Cámara: en los ojos (con bobbing) o detrás del modelo (F5).
         let eye = self.player.eye_position();
+        let death = self.death_amount();
         if self.dead {
-            let forward = self.camera.forward();
-            self.death_cam_dist += (6.0 - self.death_cam_dist) * (frame_dt * 3.0).clamp(0.0, 1.0);
-            let pos = eye - forward * self.death_cam_dist + Vec3::Y;
-            self.camera.position = pos;
-            let to_player = eye - pos;
-            let horiz = (to_player.x * to_player.x + to_player.z * to_player.z).sqrt();
-            self.camera.pitch = to_player.y.atan2(horiz).to_degrees();
+            // Colapso: la cámara baja hasta el suelo y se ladea. La dirección
+            // de mirada queda fijada al morir; el horizonte se inclina con
+            // `roll`, no girando la vista.
+            let fall = death;
+            let flat = look_dir(self.death_yaw, 0.0);
+            let right = Vec3::new(-flat.z, 0.0, flat.x);
+            if self.view_mode.is_first_person() {
+                let ground = self.player.position.y + 0.22;
+                let mut pos = eye + right * (0.34 * fall) + flat * (0.16 * fall);
+                pos.y = eye.y + (ground - eye.y) * fall;
+                self.camera.position = pos;
+                self.camera.yaw = self.death_yaw;
+                self.camera.pitch = (self.death_pitch - 9.0 * fall).clamp(-85.0, 85.0);
+                self.camera.roll = 72.0 * fall;
+            } else {
+                // En tercera persona la cámara se retira, baja y acompaña la
+                // caída del modelo con un ladeo más suave.
+                self.death_cam_dist +=
+                    (3.4 - self.death_cam_dist) * (frame_dt * 3.0).clamp(0.0, 1.0);
+                let dir = look_dir(self.death_yaw, self.death_pitch);
+                let mut pos = eye - dir * self.death_cam_dist;
+                pos += right * (0.7 * fall);
+                pos.y = (pos.y - 0.9 * fall).max(self.player.position.y + 0.35);
+                self.camera.position = pos;
+                self.camera.yaw = self.death_yaw;
+                let target = self.player.position + Vec3::Y * (1.0 - 0.55 * fall);
+                let to_body = target - pos;
+                let horiz = (to_body.x * to_body.x + to_body.z * to_body.z)
+                    .sqrt()
+                    .max(1e-3);
+                self.camera.pitch = to_body.y.atan2(horiz).to_degrees();
+                self.camera.roll = 12.0 * fall;
+            }
         } else {
+            self.camera.roll = 0.0;
             let forward = self.camera.forward();
             match self.view_mode {
                 ViewMode::FirstPerson => {
@@ -1084,9 +2559,15 @@ impl App {
                     self.cam_y_smooth = Some(smooth_y);
                     let eye_smooth = Vec3::new(eye.x, smooth_y, eye.z);
                     let right = Vec3::new(-forward.z, 0.0, forward.x).normalize_or_zero();
-                    let bob = right * (self.walk_phase.sin() * 0.02 * self.walk_amount)
-                        + Vec3::Y * (-(self.walk_phase * 2.0).sin().abs() * 0.03 * self.walk_amount);
-                    self.camera.position = eye_smooth + bob - Vec3::Y * (0.1 * self.slide_amount);
+                    let bob = right * (self.walk_phase.sin() * 0.035 * self.walk_amount)
+                        + Vec3::Y
+                            * (-(self.walk_phase * 2.0).sin().abs() * 0.05 * self.walk_amount);
+                    // Respiración en reposo: `sin(tiempo * v) * r`, se apaga al
+                    // caminar para no competir con el balanceo.
+                    let idle = (1.0 - self.walk_amount.clamp(0.0, 1.0)).max(0.0);
+                    let breathe = (self.anim_time * 1.7).sin() * 0.012 * idle;
+                    self.camera.position =
+                        eye_smooth + bob + Vec3::Y * breathe - Vec3::Y * (0.1 * self.slide_amount);
                 }
                 ViewMode::ThirdPersonClassic => {
                     let mut position = eye - forward * THIRD_PERSON_DISTANCE + Vec3::Y * 0.35;
@@ -1095,7 +2576,8 @@ impl App {
                 }
                 ViewMode::ThirdPersonOverShoulder => {
                     let right = Vec3::new(-forward.z, 0.0, forward.x).normalize_or_zero();
-                    let mut position = eye - forward * (THIRD_PERSON_DISTANCE * 0.6) + right * 0.7 + Vec3::Y * 0.5;
+                    let mut position =
+                        eye - forward * (THIRD_PERSON_DISTANCE * 0.6) + right * 0.7 + Vec3::Y * 0.5;
                     position.y = position.y.max(0.3);
                     self.camera.position = position;
                 }
@@ -1105,6 +2587,19 @@ impl App {
                     position.y = position.y.max(0.3);
                     self.camera.position = position;
                 }
+            }
+        }
+
+        // Vibración de explosión: los campos ya existían pero nunca se usaban.
+        if self.shake_timer > 0.0 {
+            self.shake_timer = (self.shake_timer - frame_dt).max(0.0);
+            let falloff = (self.shake_timer / 0.5).clamp(0.0, 1.0);
+            let amp = self.camera_shake * falloff * 0.06;
+            let t = self.stats.ticks as f32;
+            self.camera.position +=
+                Vec3::new(t.sin() * amp, (t * 1.7).cos() * amp, (t * 2.3).sin() * amp);
+            if self.shake_timer <= 0.0 {
+                self.camera_shake = 0.0;
             }
         }
 
@@ -1126,8 +2621,11 @@ impl App {
             walk_amount: self.walk_amount,
             crouch,
             slide: self.slide_amount,
+            // En primera persona la mano sigue dibujándose durante el
+            // colapso para que resbale fuera del encuadre.
             first_person: self.view_mode.is_first_person(),
             health: self.player.health,
+            death,
         };
 
         let (width, height) = self.size;
@@ -1160,15 +2658,71 @@ impl App {
             self.camera.pitch = to_head.y.atan2(horiz).to_degrees();
         }
 
-
-        let show_scoreboard = self.input.is_down(KeyCode::Tab);
-        let grenade_positions: Vec<glam::Vec3> = self.grenades.iter().filter(|g| !g.exploded).map(|g| g.pos).collect();
+        let show_scoreboard =
+            self.input.is_down(KeyCode::Tab) && !self.map_open && self.cinematic_amount < 0.05;
+        let grenade_positions: Vec<glam::Vec3> = self
+            .grenades
+            .iter()
+            .filter(|g| !g.exploded)
+            .map(|g| g.pos)
+            .collect();
+        let remote_views: Vec<PlayerView> = self
+            .remote_players
+            .iter()
+            .map(|p| {
+                let pose = self.remote_poses.get(&p.id).copied().unwrap_or(RemotePose {
+                    pos: p.pos,
+                    yaw: p.yaw,
+                    walk_phase: 0.0,
+                    crouch: if p.movement.sneaking() { 1.0 } else { 0.0 },
+                    slide: if p.movement.sliding() { 1.0 } else { 0.0 },
+                    death: if p.health <= 0.0 { 1.0 } else { 0.0 },
+                });
+                // El estado de movimiento viene explícito del servidor: los
+                // flags evitan deducir el slide o el agachado de la velocidad.
+                let speed = Vec3::new(p.vel.x, 0.0, p.vel.z).length();
+                let walk_amount = if p.movement.moving() && p.movement.on_ground() {
+                    let base = (speed / WALK_SPEED).clamp(0.0, 1.0);
+                    if p.movement.sprinting() {
+                        base.max(1.2)
+                    } else {
+                        base
+                    }
+                } else {
+                    0.0
+                };
+                PlayerView {
+                    feet: pose.pos,
+                    yaw_deg: pose.yaw,
+                    body_yaw_deg: pose.yaw,
+                    pitch_deg: p.pitch,
+                    walk_phase: pose.walk_phase,
+                    walk_amount,
+                    crouch: pose.crouch,
+                    slide: pose.slide,
+                    first_person: false,
+                    health: p.health,
+                    death: pose.death,
+                }
+            })
+            .collect();
+        let scoreboard = ScoreboardData {
+            players: &self.net_players,
+            my_id: self.net.as_ref().and_then(|net| net.id()),
+            my_name: self
+                .assigned_name
+                .as_deref()
+                .unwrap_or(&self.settings.player_name),
+            my_ping: self.stats.ping_ms,
+            my_health: self.player.health,
+        };
         renderer.frame_with_combat(
             &gl_window.gl,
             width,
             height,
             &self.camera,
             &view,
+            &remote_views,
             &self.stats,
             show_scoreboard,
             &self.settings,
@@ -1176,11 +2730,40 @@ impl App {
             &grenade_positions,
             self.melee_flash,
             self.explosion_flash,
+            self.anim_time,
+            scoreboard,
+            self.cinematic_amount,
+            self.map_open,
+            &self.notices,
         );
 
-        if self.dead {
+        if self.dead && self.cinematic_amount < 0.05 {
             let n = self.death_countdown.ceil().clamp(0.0, 3.0) as i32;
             renderer.draw_death_overlay(&gl_window.gl, width, height, self.death_revive_allowed, n);
+        }
+
+        // Mapa completo (M): overlay con zoom y botones. Se dibuja encima de
+        // la escena y se lleva el clic de este frame.
+        let mut close_map_after = false;
+        if self.map_open {
+            let action = renderer.draw_full_map(
+                &gl_window.gl,
+                width,
+                height,
+                &view,
+                &self.net_players,
+                self.net.as_ref().and_then(|net| net.id()),
+                self.map_zoom,
+                self.mouse_pos,
+                self.menu_clicked,
+            );
+            self.menu_clicked = false;
+            match action {
+                MapAction::ZoomIn => self.map_zoom = (self.map_zoom * 1.25).clamp(1.0, 3.0),
+                MapAction::ZoomOut => self.map_zoom = (self.map_zoom / 1.25).clamp(1.0, 3.0),
+                MapAction::Close => close_map_after = true,
+                MapAction::None => {}
+            }
         }
 
         let pause_action = if self.app_state == AppState::Paused {
@@ -1188,9 +2771,9 @@ impl App {
                 let gl = &gl_window.gl;
                 renderer.draw_pause_menu(gl, width, height, self.mouse_pos, self.menu_clicked)
             };
-            if action != MenuAction::None {
-                self.menu_clicked = false;
-            }
+            // Consumir siempre el clic: si se hace clic en una zona vacía, el
+            // flag no debe quedar latente y activar el siguiente hover.
+            self.menu_clicked = false;
             Some(action)
         } else {
             None
@@ -1203,20 +2786,118 @@ impl App {
             self.camera.pitch = saved_pitch;
         }
 
+        // Chat estilo Minecraft: historial abajo a la izquierda, se despliega
+        // con T o "/" y se oculta durante el mapa o el modo cine.
+        self.text_fields.clear_layouts();
+        let chat_visible =
+            self.app_state == AppState::Playing && !self.map_open && self.cinematic_amount < 0.05;
+        if chat_visible {
+            let connected = self
+                .net
+                .as_ref()
+                .map(|net| net.id().is_some())
+                .unwrap_or(false);
+            let input = self.text_fields.get_mut(TextFieldId::Chat);
+            renderer.draw_chat(
+                &gl_window.gl,
+                width,
+                height,
+                &self.chat,
+                input,
+                "",
+                connected,
+            );
+        }
+
         if let Err(err) = gl_window.swap_buffers() {
             log::error!("swap_buffers: {err}");
         }
 
         if let Some(action) = pause_action {
             match action {
-                MenuAction::Play => { self.app_state = AppState::Playing; self.grab_cursor(); }
-                MenuAction::OpenSettings => { self.app_state = AppState::Menu; self.menu_screen = MenuScreen::Settings; }
-                MenuAction::Back | MenuAction::Quit => { self.app_state = AppState::Menu; self.menu_screen = MenuScreen::Main; }
+                MenuAction::Play => {
+                    self.app_state = AppState::Playing;
+                    self.settings_return_pause = false;
+                    self.grab_cursor();
+                }
+                MenuAction::OpenSettings => {
+                    self.text_fields.blur();
+                    self.settings_ui.select_category(SettingsCategory::General);
+                    self.refresh_voice_devices();
+                    self.app_state = AppState::Menu;
+                    self.menu_screen = MenuScreen::Settings;
+                    self.settings_return_pause = true;
+                }
+                MenuAction::OpenControls => {
+                    self.rebinding = None;
+                    self.text_fields.blur();
+                    self.settings_ui.select_category(SettingsCategory::Controls);
+                    self.refresh_voice_devices();
+                    self.app_state = AppState::Menu;
+                    self.menu_screen = MenuScreen::Controls;
+                    self.settings_return_pause = true;
+                }
+                MenuAction::Back | MenuAction::Quit => {
+                    self.app_state = AppState::Menu;
+                    self.menu_screen = MenuScreen::Main;
+                    self.settings_return_pause = false;
+                    // Desconectar de verdad: antes el NetClient seguía vivo y
+                    // enviando/recibiendo tras volver al menú.
+                    self.net = None;
+                    self.net_players.clear();
+                    self.remote_players.clear();
+                    self.remote_poses.clear();
+                    self.notices.clear();
+                    self.grenades.clear();
+                    self.map_open = false;
+                    self.cinematic = false;
+                    self.cinematic_amount = 0.0;
+                    self.net_aligned = false;
+                    self.net_generation = 0;
+                    self.assigned_name = None;
+                    self.net_needs_realign = false;
+                }
                 _ => {}
             }
         }
 
         self.input.take_mouse_delta();
+        // El clic es de un solo frame: si ninguna capa lo consumió (chat,
+        // mapa, pausa), no debe quedar latente para el siguiente overlay.
+        self.menu_clicked = false;
+        if close_map_after {
+            self.close_map();
+        }
+    }
+}
+
+/// Índice de una acción en `BindAction::ALL`, compartido con el renderer para
+/// que el rebinding use el mismo orden.
+fn bind_index(action: BindAction) -> usize {
+    BindAction::ALL
+        .iter()
+        .position(|candidate| *candidate == action)
+        .unwrap_or(0)
+}
+
+/// Cicla entre el dispositivo predeterminado (cadena vacía) y los
+/// dispositivos enumerados.
+fn cycle_voice_device(devices: &[crate::voice::VoiceDevice], current: &str, delta: i32) -> String {
+    if devices.is_empty() {
+        return current.to_string();
+    }
+    let mut ids: Vec<String> = Vec::with_capacity(devices.len() + 1);
+    ids.push(String::new());
+    ids.extend(devices.iter().map(|device| device.id.clone()));
+    let position = ids.iter().position(|id| id == current).unwrap_or(0) as i32;
+    let len = ids.len() as i32;
+    let next = (position + delta.signum()).rem_euclid(len);
+    ids[next as usize].clone()
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        self.shutdown_server();
     }
 }
 
@@ -1252,12 +2933,19 @@ impl ApplicationHandler for App {
 
         event_loop.listen_device_events(DeviceEvents::Always);
 
+        if self.settings.fullscreen {
+            if let Err(err) = gl_window.set_fullscreen(true) {
+                log::warn!("no se pudo aplicar pantalla completa: {err}");
+            }
+        }
+        self.applied_fullscreen = self.settings.fullscreen;
+
         self.gl_window = Some(gl_window);
         self.renderer = Some(renderer);
         self.last_frame = Some(Instant::now());
 
         log::info!(
-            "mundo: {} bloques — tick fijo a {TICK_HZ} Hz — WASD mover, Espacio saltar, Shift agacharse/deslizar, Ctrl/C/doble W esprintar, F5 vista, F11 pantalla completa",
+            "mundo: {} bloques — tick fijo a {TICK_HZ} Hz — WASD mover, Espacio saltar, Shift/doble W esprintar, Ctrl agacharse/deslizar, F5 vista, F11 pantalla completa (remapeable en Controles)",
             self.world.blocks.len()
         );
     }
@@ -1279,27 +2967,86 @@ impl ApplicationHandler for App {
                     self.pending_resize = Some((size.width, size.height));
                 }
             }
-            WindowEvent::Focused(false) => self.release_cursor(),
+            WindowEvent::Focused(false) => {
+                self.input.clear();
+                self.sprint_latched = false;
+                self.release_cursor();
+            }
             WindowEvent::MouseInput {
                 state: ElementState::Pressed,
                 ..
-            } if !self.grabbed && self.app_state == AppState::Playing => self.grab_cursor(),
+            } if !self.grabbed
+                && self.app_state == AppState::Playing
+                && !self.map_open
+                && !self.chat.open =>
+            {
+                self.grab_cursor()
+            }
+            WindowEvent::ModifiersChanged(modifiers) => {
+                self.modifiers = modifiers.state();
+            }
             WindowEvent::KeyboardInput { event, .. } => self.on_keyboard(event_loop, &event),
             WindowEvent::CursorMoved { position, .. } => {
                 self.mouse_pos = (position.x as f32, position.y as f32);
+                if self.mouse_left_down {
+                    self.text_fields.drag_to(self.mouse_pos);
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let lines = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => y.round() as i32,
+                    MouseScrollDelta::PixelDelta(pos) => (pos.y / 30.0).round() as i32,
+                };
+                if self.chat.open {
+                    if lines != 0 {
+                        self.chat.scroll_by(lines * 3);
+                    }
+                } else if self.app_state == AppState::Menu
+                    && matches!(
+                        self.menu_screen,
+                        MenuScreen::Settings | MenuScreen::Controls
+                    )
+                {
+                    self.settings_ui.scroll =
+                        (self.settings_ui.scroll - lines as f32 * 34.0).max(0.0);
+                }
             }
             WindowEvent::MouseInput {
                 state: ElementState::Pressed,
                 button: winit::event::MouseButton::Left,
                 ..
             } => {
+                self.mouse_left_down = true;
                 if self.app_state == AppState::Playing && self.grabbed && !self.dead {
                     self.do_melee();
-                } else if self.app_state != AppState::Playing || !self.grabbed {
-                    if self.menu_cooldown <= 0.0 {
+                } else if (self.app_state != AppState::Playing || !self.grabbed)
+                    && self.menu_cooldown <= 0.0
+                {
+                    // Los campos de texto se dibujan cada frame y guardan su
+                    // geometría: un clic dentro coloca el cursor y enfoca sin
+                    // activar el botón que hubiera debajo.
+                    let shift = self.modifiers.shift_key();
+                    let hit_field = (self.app_state == AppState::Menu || self.chat.open)
+                        && self.text_fields.press_at(self.mouse_pos, shift).is_some();
+                    if !hit_field {
                         self.menu_clicked = true;
+                        // Un clic fuera de un campo de texto saca el foco
+                        // del campo de menú.
+                        if self.app_state == AppState::Menu
+                            && self.text_fields.menu_focus().is_some()
+                        {
+                            self.text_fields.blur();
+                        }
                     }
                 }
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Released,
+                button: winit::event::MouseButton::Left,
+                ..
+            } => {
+                self.mouse_left_down = false;
+                self.text_fields.release_drag();
             }
             WindowEvent::RedrawRequested => self.render_frame(),
             _ => {}

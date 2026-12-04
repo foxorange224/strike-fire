@@ -2,32 +2,64 @@
 //!
 //! Orden de un frame: limpiar → cielo degradado (sin profundidad) → piso +
 //! bloques (con depth test y back-face culling) → modelo del jugador (tercera
-//! persona) o mano (primera persona) → HUD (sin profundidad).
+//! persona) o mano (primera persona) → postprocesado → HUD (sin profundidad).
 
 pub mod font;
 pub mod gl;
 pub mod hud;
 pub mod player;
+pub mod post;
 pub mod sky;
+pub mod text_field;
 pub mod texture;
 pub mod world;
 
 use glow::HasContext;
+use sf_common::consts::TICK_DT;
+use sf_common::protocol::PlayerState as NetPlayerState;
 use sf_common::world::World;
 
+use crate::app::ConnectionStatus;
 use crate::app::FrameStats;
+use crate::app::GameMode;
 use crate::app::MenuAction;
 use crate::app::MenuScreen;
-use crate::app::GameMode;
+use crate::chat::ChatState;
+use crate::settings::{
+    BindAction, SettingId, SettingKind, Settings, SettingsCategory, SettingsUiState, key_label,
+};
+use crate::ui::{TextFieldId, TextFields};
 use crate::view::Camera;
-use crate::settings::Settings;
+use crate::voice::{VoiceDevice, VoiceDevices};
 
 use self::player::PlayerView;
+use self::text_field::draw_text_input;
+
+/// Acción pedida desde el mapa completo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MapAction {
+    None,
+    ZoomIn,
+    ZoomOut,
+    Close,
+}
+
+/// Datos de la tabla de TAB. La lista incluye al jugador local (el servidor
+/// manda a todos); `my_id` solo sirve para resaltar su fila.
+pub struct ScoreboardData<'a> {
+    pub players: &'a [NetPlayerState],
+    pub my_id: Option<u32>,
+    pub my_name: &'a str,
+    pub my_ping: u32,
+    pub my_health: f32,
+}
 
 /// Azul del cénit.
 pub const SKY_TOP: [f32; 3] = [0.24, 0.50, 0.84];
 /// Color del horizonte (también se usa como color de limpieza).
 pub const SKY_HORIZON: [f32; 3] = [0.78, 0.87, 0.95];
+/// Vida a partir de la cual aparece la viñeta roja; por debajo se intensifica.
+pub const LOW_HEALTH_VIGNETTE: f32 = 20.0;
 
 pub struct Renderer {
     hud: hud::Hud,
@@ -35,9 +67,17 @@ pub struct Renderer {
     world: world::WorldRenderer,
     world_data: World,
     player: player::PlayerModel,
+    post: post::PostProcess,
     grenade_shader: gl::Shader,
     grenade_vbo: glow::Buffer,
     u_vp_grenade: glow::UniformLocation,
+    /// Vida que muestra la barra, acercándose poco a poco a la real.
+    health_shown: f32,
+    last_frame_time: f32,
+    /// Slider que se está arrastrando y su última geometría. El arrastre se
+    /// resuelve en `draw_menu` aunque el ratón salga del eje vertical.
+    settings_slider_drag: Option<SettingId>,
+    settings_slider_tracks: Vec<(SettingId, f32, f32)>,
 }
 
 impl Renderer {
@@ -46,6 +86,7 @@ impl Renderer {
         let sky = sky::Sky::new(gl, SKY_TOP, SKY_HORIZON)?;
         let world_renderer = world::WorldRenderer::new(gl, world)?;
         let player = player::PlayerModel::new(gl)?;
+        let post = post::PostProcess::new(gl)?;
         let grenade_shader = gl::Shader::new(
             gl,
             r#"#version 120
@@ -72,27 +113,18 @@ void main() {
             world: world_renderer,
             world_data: world.clone(),
             player,
+            post,
             grenade_shader,
             grenade_vbo,
             u_vp_grenade,
+            health_shown: 100.0,
+            last_frame_time: 0.0,
+            settings_slider_drag: None,
+            settings_slider_tracks: Vec::new(),
         })
     }
 
-    pub fn frame(
-        &mut self,
-        gl: &glow::Context,
-        width: u32,
-        height: u32,
-        camera: &Camera,
-        view: &PlayerView,
-        stats: &FrameStats,
-        show_scoreboard: bool,
-        settings: &Settings,
-        server_mode: GameMode,
-    ) {
-        self.frame_with_combat(gl, width, height, camera, view, stats, show_scoreboard, settings, server_mode, &[], 0.0, 0.0);
-    }
-
+    #[allow(clippy::too_many_arguments)]
     pub fn frame_with_combat(
         &mut self,
         gl: &glow::Context,
@@ -100,6 +132,7 @@ void main() {
         height: u32,
         camera: &Camera,
         view: &PlayerView,
+        remotes: &[PlayerView],
         stats: &FrameStats,
         show_scoreboard: bool,
         settings: &Settings,
@@ -107,9 +140,33 @@ void main() {
         grenades: &[glam::Vec3],
         melee_flash: f32,
         explosion_flash: f32,
+        time: f32,
+        scoreboard: ScoreboardData<'_>,
+        cinematic: f32,
+        map_open: bool,
+        notices: &[(String, f32)],
     ) {
+        // Durante el colapso se oculta el HUD normal: quedan la escena, la
+        // viñeta de muerte y el aviso de respawn.
+        let hud_visible = cinematic < 0.05 && !map_open && view.death < 0.01;
         let aspect = width as f32 / height.max(1) as f32;
         let view_projection = camera.view_projection(aspect);
+
+        // La barra de vida se acerca a la vida real con una easing exponencial:
+        // al recibir daño baja rápido, al curarse sube algo más despacio.
+        let dt = (time - self.last_frame_time).clamp(0.0, 0.1);
+        self.last_frame_time = time;
+        let target = view.health.clamp(0.0, 100.0);
+        let rate = if target < self.health_shown {
+            14.0
+        } else {
+            7.0
+        };
+        let blend = 1.0 - (-rate * dt).exp();
+        self.health_shown += (target - self.health_shown) * blend;
+        if (target - self.health_shown).abs() < 0.05 {
+            self.health_shown = target;
+        }
 
         unsafe {
             gl.viewport(0, 0, width as i32, height as i32);
@@ -130,104 +187,158 @@ void main() {
             gl.cull_face(glow::BACK);
             gl.front_face(glow::CCW);
         }
-        self.world.draw(gl, &view_projection);
+        self.world.draw(gl, &view_projection, camera.position);
+
+        // Sombras blob: un disco oscuro bajo cada jugador y granada. Se
+        // dibujan después del mundo (para que el depth test las recorte contra
+        // paredes) y antes de los modelos.
+        let mut shadows: Vec<(glam::Vec3, f32)> = Vec::with_capacity(remotes.len() + 1);
+        shadows.push((view.feet + glam::Vec3::Y * 0.02, 0.55));
+        for remote in remotes {
+            shadows.push((remote.feet + glam::Vec3::Y * 0.02, 0.55));
+        }
+        for pos in grenades {
+            let floor_y = if self.world_data.is_hole(glam::Vec2::new(pos.x, pos.z)) {
+                -2.88
+            } else {
+                0.02
+            };
+            shadows.push((glam::Vec3::new(pos.x, floor_y, pos.z), 0.32));
+        }
+        self.draw_blob_shadows(gl, &view_projection, &shadows);
+
+        // Las granadas se dibujan con el mundo, antes de la mano: la mano se
+        // pinta sin profundidad y, si las granadas fueran después, se verían a
+        // través de las paredes.
+        self.draw_grenades(gl, &view_projection, grenades);
+
+        // Jugadores remotos: mismo modelo, con profundidad y culling activos.
+        for remote in remotes {
+            self.player.draw(gl, &view_projection, remote);
+        }
 
         if view.first_person {
             // La mano se dibuja encima del mundo (como en cualquier FPS): si
             // estuviera en profundidad, una pared pegada la taparía.
             unsafe { gl.disable(glow::DEPTH_TEST) };
-            self.player
-                .draw_hand(gl, &view_projection, camera, view.walk_phase, view.walk_amount, view.crouch, melee_flash);
+            self.player.draw_hand(
+                gl,
+                &view_projection,
+                camera,
+                view.walk_phase,
+                view.walk_amount,
+                view.crouch,
+                melee_flash,
+                time,
+                cinematic,
+                view.death,
+            );
         } else {
             self.player.draw(gl, &view_projection, view);
         }
 
-        // Granadas.
-        self.draw_grenades(gl, &view_projection, grenades);
+        // Postprocesado de la escena (tinte + viñeta) antes del HUD.
+        self.post.draw(gl);
 
         unsafe {
             gl.disable(glow::DEPTH_TEST);
             gl.disable(glow::CULL_FACE);
+            // El HUD usa alphas (crosshair, sombras, barras): sin blend se
+            // dibujarían opacos y el estado dependería del frame anterior.
+            gl.enable(glow::BLEND);
+            gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
         }
-        self.draw_hud(gl, width, height, stats, view.health, melee_flash);
+        if hud_visible {
+            self.draw_hud(gl, width, height, stats, view, melee_flash, notices);
+        }
+        unsafe {
+            gl.disable(glow::BLEND);
+        }
 
-        // Flash de explosion.
-        if explosion_flash > 0.0 {
+        // Flash de explosion. En modo cine también se oculta: si no, el
+        // overlay blanco rompería la captura limpia de F1.
+        if explosion_flash > 0.0 && hud_visible {
             unsafe {
                 gl.enable(glow::BLEND);
                 gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
             }
             self.hud.begin(width as f32, height as f32);
-            self.hud.rect(0.0, 0.0, width as f32, height as f32, [1.0, 1.0, 1.0, explosion_flash * 0.7]);
+            self.hud.rect(
+                0.0,
+                0.0,
+                width as f32,
+                height as f32,
+                [1.0, 1.0, 1.0, explosion_flash * 0.7],
+            );
             let _ = self.hud.draw(gl);
-            unsafe { gl.disable(glow::BLEND); }
+            unsafe {
+                gl.disable(glow::BLEND);
+            }
         }
 
         // Minimapa: se dibuja despues del HUD, usando world y posicion/yaw del jugador.
-        self.draw_minimap(gl, width, height, view, settings, server_mode);
-
-        // Vignette roja de pantalla completa cuando health <= 15.
-        if view.health <= 15.0 {
-            unsafe {
-                gl.enable(glow::BLEND);
-                gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
-            }
-            let alpha = ((15.0 - view.health) / 15.0).clamp(0.0, 1.0) * 0.7;
-            let (w, h) = (width as f32, height as f32);
-            let t = 80.0_f32;
-            let col = [1.0, 0.0, 0.0, alpha];
-            let soft = [1.0, 0.0, 0.0, alpha * 0.15];
-            self.hud.begin(w, h);
-            // tiras en los 4 bordes
-            self.hud.rect(0.0, 0.0, w, t, col);
-            self.hud.rect(0.0, h - t, w, t, col);
-            self.hud.rect(0.0, 0.0, t, h, col);
-            self.hud.rect(w - t, 0.0, t, h, col);
-            // overlay central suave
-            self.hud.rect(0.0, 0.0, w, h, soft);
-            let _ = self.hud.draw(gl);
-            unsafe { gl.disable(glow::BLEND); }
+        if hud_visible {
+            self.draw_minimap(gl, width, height, view, settings, server_mode);
         }
 
-        if show_scoreboard {
-            self.draw_scoreboard(gl, width, height, view.health);
+        // Viñeta roja radial cuando la vida es baja. El shader difumina el
+        // borde; antes eran cuatro tiras rectangulares con corte visible.
+        if hud_visible && view.health <= LOW_HEALTH_VIGNETTE {
+            let intensity =
+                ((LOW_HEALTH_VIGNETTE - view.health) / LOW_HEALTH_VIGNETTE).clamp(0.0, 1.0);
+            self.post.draw_health_vignette(gl, intensity);
+        }
+
+        // La muerte cierra la pantalla con una viñeta oscura. Se aplica por
+        // encima del HUD (ya oculto) y por debajo del aviso de respawn.
+        if view.death > 0.001 && cinematic < 0.05 && !map_open {
+            self.post.draw_death_vignette(gl, view.death);
+        }
+
+        if show_scoreboard && hud_visible {
+            self.draw_scoreboard(gl, width, height, &scoreboard);
         }
     }
 
-
-
-    pub fn draw_grenades(&mut self, gl: &glow::Context, view_projection: &glam::Mat4, grenades: &[glam::Vec3]) {
-        if grenades.is_empty() { return; }
+    pub fn draw_blob_shadows(
+        &mut self,
+        gl: &glow::Context,
+        view_projection: &glam::Mat4,
+        shadows: &[(glam::Vec3, f32)],
+    ) {
+        if shadows.is_empty() {
+            return;
+        }
         let mut verts: Vec<f32> = Vec::new();
-        for pos in grenades {
-            let s = 0.2_f32;
-            let (x, y, z) = (pos.x, pos.y + 0.2, pos.z);
-            let color = [0.2, 0.8, 0.3];
-            // cube 12 triangles
-            let corners = [
-                [x-s, y-s, z-s], [x+s, y-s, z-s], [x+s, y+s, z-s], [x-s, y+s, z-s],
-                [x-s, y-s, z+s], [x+s, y-s, z+s], [x+s, y+s, z+s], [x-s, y+s, z+s],
-            ];
-            let idx = [
-                (0,1,2),(0,2,3),
-                (4,6,5),(4,7,6),
-                (0,4,5),(0,5,1),
-                (2,6,7),(2,7,3),
-                (0,3,7),(0,7,4),
-                (1,5,6),(1,6,2),
-            ];
-            for (a,b,c) in idx {
-                for ci in [a,b,c] {
-                    verts.extend_from_slice(&corners[ci]);
-                    verts.extend_from_slice(&color);
+        const SEGMENTS: usize = 14;
+        let center_color = [0.06, 0.07, 0.06];
+        let edge_color = [0.52, 0.56, 0.50];
+        for (pos, radius) in shadows {
+            let center = [pos.x, pos.y, pos.z];
+            for i in 0..SEGMENTS {
+                let a = i as f32 / SEGMENTS as f32 * std::f32::consts::TAU;
+                let b = (i + 1) as f32 / SEGMENTS as f32 * std::f32::consts::TAU;
+                let pa = [pos.x + a.cos() * radius, pos.y, pos.z + a.sin() * radius];
+                let pb = [pos.x + b.cos() * radius, pos.y, pos.z + b.sin() * radius];
+                for (v, c) in [(center, center_color), (pa, edge_color), (pb, edge_color)] {
+                    verts.extend_from_slice(&v);
+                    verts.extend_from_slice(&c);
                 }
             }
         }
         unsafe {
             self.grenade_shader.bind(gl);
-            gl.uniform_matrix_4_f32_slice(Some(&self.u_vp_grenade), false, &view_projection.to_cols_array());
+            gl.uniform_matrix_4_f32_slice(
+                Some(&self.u_vp_grenade),
+                false,
+                &view_projection.to_cols_array(),
+            );
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.grenade_vbo));
-            gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytemuck::cast_slice(&verts), glow::DYNAMIC_DRAW);
+            gl.buffer_data_u8_slice(
+                glow::ARRAY_BUFFER,
+                bytemuck::cast_slice(&verts),
+                glow::DYNAMIC_DRAW,
+            );
             let stride = 6 * 4;
             gl.enable_vertex_attrib_array(0);
             gl.vertex_attrib_pointer_f32(0, 3, glow::FLOAT, false, stride, 0);
@@ -240,6 +351,190 @@ void main() {
         }
     }
 
+    pub fn draw_grenades(
+        &mut self,
+        gl: &glow::Context,
+        view_projection: &glam::Mat4,
+        grenades: &[glam::Vec3],
+    ) {
+        if grenades.is_empty() {
+            return;
+        }
+        let mut verts: Vec<f32> = Vec::new();
+        for pos in grenades {
+            let s = 0.2_f32;
+            let (x, y, z) = (pos.x, pos.y + 0.2, pos.z);
+            let color = [0.2, 0.8, 0.3];
+            // cube 12 triangles
+            let corners = [
+                [x - s, y - s, z - s],
+                [x + s, y - s, z - s],
+                [x + s, y + s, z - s],
+                [x - s, y + s, z - s],
+                [x - s, y - s, z + s],
+                [x + s, y - s, z + s],
+                [x + s, y + s, z + s],
+                [x - s, y + s, z + s],
+            ];
+            // Caras hacia fuera (CCW vistas desde el exterior). El orden
+            // antiguo miraba hacia dentro y el culling dejaba el cubo hueco.
+            let idx = [
+                (0, 2, 1),
+                (0, 3, 2), // -Z
+                (4, 5, 6),
+                (4, 6, 7), // +Z
+                (0, 4, 7),
+                (0, 7, 3), // -X
+                (1, 2, 6),
+                (1, 6, 5), // +X
+                (0, 1, 5),
+                (0, 5, 4), // -Y
+                (3, 7, 6),
+                (3, 6, 2), // +Y
+            ];
+            for (a, b, c) in idx {
+                for ci in [a, b, c] {
+                    verts.extend_from_slice(&corners[ci]);
+                    verts.extend_from_slice(&color);
+                }
+            }
+        }
+        unsafe {
+            self.grenade_shader.bind(gl);
+            gl.uniform_matrix_4_f32_slice(
+                Some(&self.u_vp_grenade),
+                false,
+                &view_projection.to_cols_array(),
+            );
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.grenade_vbo));
+            gl.buffer_data_u8_slice(
+                glow::ARRAY_BUFFER,
+                bytemuck::cast_slice(&verts),
+                glow::DYNAMIC_DRAW,
+            );
+            let stride = 6 * 4;
+            gl.enable_vertex_attrib_array(0);
+            gl.vertex_attrib_pointer_f32(0, 3, glow::FLOAT, false, stride, 0);
+            gl.enable_vertex_attrib_array(1);
+            gl.vertex_attrib_pointer_f32(1, 3, glow::FLOAT, false, stride, 12);
+            gl.draw_arrays(glow::TRIANGLES, 0, (verts.len() / 6) as i32);
+            gl.disable_vertex_attrib_array(0);
+            gl.disable_vertex_attrib_array(1);
+            gl.bind_buffer(glow::ARRAY_BUFFER, None);
+        }
+    }
+
+    /// Fondo del menú: el mundo de pruebas renderizado en vivo con una cámara
+    /// que orbita despacio. No dibuja HUD; los menús pintan sus paneles encima.
+    pub fn draw_menu_background(&mut self, gl: &glow::Context, width: u32, height: u32, time: f32) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        let aspect = width as f32 / height as f32;
+        let center = glam::Vec3::new(0.0, 0.9, 2.0);
+        let angle = time * 0.075;
+        let radius = 16.0;
+        let eye = glam::Vec3::new(
+            center.x + angle.sin() * radius,
+            7.2 + (time * 0.11).sin() * 1.2,
+            center.z + angle.cos() * radius,
+        );
+        let dir = (center - eye).normalize_or_zero();
+        let yaw = (-dir.x).atan2(-dir.z).to_degrees();
+        let pitch = dir.y.asin().to_degrees();
+        let camera = Camera::new(eye, yaw, pitch);
+        let view_projection = camera.view_projection(aspect);
+
+        unsafe {
+            gl.viewport(0, 0, width as i32, height as i32);
+            gl.clear_color(SKY_HORIZON[0], SKY_HORIZON[1], SKY_HORIZON[2], 1.0);
+            gl.clear(glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT);
+            gl.disable(glow::DEPTH_TEST);
+            gl.depth_mask(false);
+        }
+        self.sky.draw(gl);
+        unsafe {
+            gl.depth_mask(true);
+            gl.enable(glow::DEPTH_TEST);
+            gl.depth_func(glow::LESS);
+            gl.enable(glow::CULL_FACE);
+            gl.cull_face(glow::BACK);
+            gl.front_face(glow::CCW);
+        }
+        self.world.draw(gl, &view_projection, camera.position);
+
+        // Un jugador de muestra en el spawn: da escala y vida al fondo sin
+        // depender de una partida en curso.
+        let spawn = self.world_data.spawn();
+        self.draw_blob_shadows(
+            gl,
+            &view_projection,
+            &[(spawn + glam::Vec3::Y * 0.02, 0.55)],
+        );
+        let model = PlayerView {
+            feet: spawn,
+            yaw_deg: -35.0,
+            body_yaw_deg: -35.0,
+            pitch_deg: 0.0,
+            walk_phase: time * 0.8,
+            walk_amount: 0.0,
+            crouch: 0.0,
+            slide: 0.0,
+            first_person: false,
+            health: 100.0,
+            death: 0.0,
+        };
+        self.player.draw(gl, &view_projection, &model);
+        unsafe {
+            gl.disable(glow::CULL_FACE);
+            gl.disable(glow::DEPTH_TEST);
+        }
+    }
+
+    /// Limpia la pantalla con un fondo oscuro. Ajustes y Controles lo usan en
+    /// vez de la escena 3D del menú principal: no tiene sentido animar el
+    /// mundo detrás de una pantalla de configuración y así no consume GPU.
+    pub fn draw_dark_background(&self, gl: &glow::Context, width: u32, height: u32) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        unsafe {
+            gl.viewport(0, 0, width as i32, height as i32);
+            gl.clear_color(0.02, 0.03, 0.055, 1.0);
+            gl.clear(glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT);
+        }
+    }
+
+    /// Fondo oscuro semitransparente tipo pausa, sin limpiar el buffer:
+    /// deja visible el frame anterior (la escena del juego) bajo una capa
+    /// oscura. Se usa al abrir Ajustes/Controles desde el pausa.
+    pub fn draw_dark_overlay(&mut self, gl: &glow::Context, width: u32, height: u32) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        let hud = &mut self.hud;
+        hud.begin(width as f32, height as f32);
+        unsafe {
+            gl.enable(glow::BLEND);
+            gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
+            gl.disable(glow::DEPTH_TEST);
+            gl.depth_mask(false);
+        }
+        hud.rect(
+            0.0,
+            0.0,
+            width as f32,
+            height as f32,
+            [0.02, 0.03, 0.055, 0.85],
+        );
+        let _ = hud.draw(gl);
+        unsafe {
+            gl.depth_mask(true);
+            gl.enable(glow::DEPTH_TEST);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn draw_menu(
         &mut self,
         gl: &glow::Context,
@@ -249,10 +544,41 @@ void main() {
         mouse: (f32, f32),
         screen: MenuScreen,
         clicked: bool,
+        mouse_down: bool,
         settings: &mut Settings,
-        selected: &mut usize,
-        settings_saved_timer: &mut f32,
+        ui: &mut SettingsUiState,
+        rebinding: Option<usize>,
+        text_fields: &mut TextFields,
+        devices: &VoiceDevices,
+        voice_status: &str,
+        mic_level: f32,
     ) -> MenuAction {
+        // La geometría de los campos se renueva cada frame; un clic usa la del
+        // frame anterior, que es exactamente lo que el jugador está viendo.
+        text_fields.clear_layouts();
+
+        let mut slider_drag = self.settings_slider_drag;
+        if let Some(id) = slider_drag {
+            if mouse_down {
+                if let Some((_, tx, tw)) = self
+                    .settings_slider_tracks
+                    .iter()
+                    .find(|(sid, _, _)| *sid == id)
+                    .copied()
+                {
+                    settings.set_fraction(id, ((mouse.0 - tx) / tw.max(1.0)).clamp(0.0, 1.0));
+                }
+            } else {
+                // El valor solo se guardaba al empezar el arrastre; si el
+                // jugador soltaba en otra posición, el settings.json se
+                // quedaba con el valor del primer clic.
+                let _ = crate::settings::save(settings);
+                ui.saved_timer = 2.0;
+                slider_drag = None;
+            }
+        }
+        let mut slider_tracks: Vec<(SettingId, f32, f32)> = Vec::new();
+
         let hud = &mut self.hud;
         hud.begin(width as f32, height as f32);
         unsafe {
@@ -260,177 +586,670 @@ void main() {
             gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
         }
         let px = hud.scale();
+        let mpx = px.max(2.0);
         let (w, h) = (width as f32, height as f32);
-        let cx = w * 0.5;
+        let cx = (w * 0.5).round();
+        let settings_screen = matches!(screen, MenuScreen::Settings | MenuScreen::Controls);
+        let left_layout = matches!(screen, MenuScreen::Main | MenuScreen::Play);
 
-        // Fondo animado procedural (gradiente rotativo) detrás de los botones.
-        let bands = 60usize;
-        let band_h = (h / bands as f32).ceil().max(1.0);
-        for i in 0..bands {
-            let t = i as f32 / bands as f32;
-            let hue = (time * 0.12 + t * 0.75).fract() * 6.0;
-            let c = hue.fract();
-            // HSV -> RGB (s=0.55, v=0.22)
-            let (r, g, b) = if hue < 1.0 {
-                (1.0, c, 0.0)
-            } else if hue < 2.0 {
-                (1.0 - c, 1.0, 0.0)
-            } else if hue < 3.0 {
-                (0.0, 1.0, c)
-            } else if hue < 4.0 {
-                (0.0, 1.0 - c, 1.0)
-            } else if hue < 5.0 {
-                (c, 0.0, 1.0)
-            } else {
-                (1.0, 0.0, 1.0 - c)
-            };
-            let s = 0.55_f32;
-            let v = 0.22_f32;
-            let r = (r * s + (1.0 - s)) * v;
-            let g = (g * s + (1.0 - s)) * v;
-            let b = (b * s + (1.0 - s)) * v;
-            hud.rect(0.0, i as f32 * band_h, w, band_h, [r, g, b, 1.0]);
+        let panel_w = (w * 0.46).min(470.0 * px).max(270.0 * px);
+        let panel_pad = (w * 0.045).max(16.0 * px);
+        let panel_x = 0.0;
+        let title_x = panel_x + panel_pad;
+
+        if settings_screen {
+            // Fondo oscuro tipo pausa: Ajustes no dibuja la escena 3D.
+            hud.rect(0.0, 0.0, w, h, [0.02, 0.03, 0.055, 0.96]);
+            hud.rect(0.0, 0.0, w, 2.0 * px, [0.28, 0.42, 0.68, 0.7]);
+        } else if left_layout {
+            hud.rect(panel_x, 0.0, panel_w, h, [0.055, 0.06, 0.075, 0.92]);
+            let stripes = 18usize;
+            for i in 0..stripes {
+                let a = if i % 2 == 0 { 0.035 } else { 0.015 };
+                hud.rect(
+                    panel_x,
+                    i as f32 / stripes as f32 * h,
+                    panel_w,
+                    (h / stripes as f32).ceil(),
+                    [0.32, 0.3, 0.26, a],
+                );
+            }
+            hud.rect(
+                panel_x + panel_w - 2.0 * px,
+                0.0,
+                2.0 * px,
+                h,
+                [0.85, 0.78, 0.58, 0.65],
+            );
+            let pulse = 0.55 + (time * 1.2).sin() * 0.15;
+            hud.rect(panel_x, 0.0, panel_w, 2.0 * px, [0.95, 0.86, 0.55, pulse]);
+            hud.rect(panel_x, 0.0, panel_w, h, [0.0, 0.0, 0.0, 0.18]);
+        } else {
+            hud.rect(0.0, 0.0, w, h, [0.02, 0.03, 0.06, 0.78]);
         }
-        // Veladura para mantener legibles los botones.
-        hud.rect(0.0, 0.0, w, h, [0.02, 0.03, 0.06, 0.5]);
 
-        // Title
-        let title = "STRIKE FIRE";
-        let tw = title.len() as f32 * 6.0 * px * 2.5;
-        hud.text(cx - tw * 0.5, h * 0.16, px * 2.5, [0.9, 0.95, 1.0, 1.0], title);
-
-        if screen == MenuScreen::Settings && *settings_saved_timer > 0.0 {
-            let saved_msg = "¡Ajustes guardados!";
-            let sw = saved_msg.len() as f32 * 6.0 * px * 1.2;
-            hud.text(cx - sw * 0.5, h * 0.22, px * 1.2, [0.3, 0.9, 0.4, 1.0], saved_msg);
+        let title = match screen {
+            MenuScreen::Settings | MenuScreen::Controls => "AJUSTES",
+            _ => "STRIKE FIRE",
+        };
+        let title_px = mpx * 2.0;
+        if settings_screen {
+            centered_shadow(hud, cx, h * 0.075, title_px, [0.9, 0.95, 1.0, 1.0], title);
+            if ui.saved_timer > 0.0 && h >= 420.0 {
+                centered_shadow(
+                    hud,
+                    cx,
+                    (h * 0.075 + title_px * 9.0).round(),
+                    mpx,
+                    [0.3, 0.9, 0.4, 1.0],
+                    "Ajustes guardados",
+                );
+            }
+        } else if left_layout {
+            hud.text_shadow(
+                title_x.round(),
+                (h * 0.085).round(),
+                title_px,
+                [0.95, 0.93, 0.82, 1.0],
+                title,
+            );
+            let subtitle = "UN SHOOTER DE BLOQUES";
+            let sub_px = hud
+                .text_pixel_to_fit((panel_w - panel_pad * 2.0).max(1.0), subtitle)
+                .min(px);
+            hud.text_shadow(
+                title_x.round(),
+                (h * 0.085 + title_px * 8.5).round(),
+                sub_px,
+                [0.72, 0.75, 0.8, 1.0],
+                subtitle,
+            );
+        } else {
+            centered_shadow(hud, cx, h * 0.16, title_px, [0.9, 0.95, 1.0, 1.0], title);
         }
 
         let mut action = MenuAction::None;
-        let btn_w = 260.0 * px;
+        let btn_w = if left_layout {
+            (panel_w - panel_pad * 2.0).min(360.0 * px).max(170.0 * px)
+        } else {
+            260.0 * px
+        };
         let btn_h = 40.0 * px;
         let gap = 16.0 * px;
 
-        let mut buttons: Vec<(&str, MenuAction, f32)> = Vec::new();
-        match screen {
-            MenuScreen::Main => {
-                buttons.push(("JUGAR", MenuAction::OpenPlay, 0.0));
-                buttons.push(("AJUSTES", MenuAction::OpenSettings, 1.0));
-                buttons.push(("SALIR", MenuAction::Quit, 2.0));
-            }
-            MenuScreen::Play => {
-                buttons.push(("CREAR SERVIDOR", MenuAction::CreateServer, 0.0));
-                buttons.push(("BUSCAR SERVIDOR", MenuAction::FindServer, 1.0));
-                buttons.push(("VOLVER", MenuAction::Back, 2.0));
-            }
-            MenuScreen::Settings => {
-                // handled below
-            }
-            MenuScreen::CreateServer => {
-                // handled below
-            }
-            MenuScreen::FindServer => {
-                // handled below
-            }
-            MenuScreen::Pause => {
-                hud.text(cx - 120.0 * px, h * 0.35, px, [0.8, 0.8, 0.8, 1.0], "Ajustes (proximamente)");
-                buttons.push(("VOLVER", MenuAction::Back, 0.0));
-            }
+        if screen == MenuScreen::Main {
+            let shown_empty = text_fields.get(TextFieldId::Nickname).is_empty();
+            let label = "NOMBRE";
+            let label_px =
+                mpx.min(hud.text_pixel_to_fit((panel_w - panel_pad * 2.0).max(1.0), label));
+            let field_y = (h * 0.205).round();
+            hud.text_shadow(
+                title_x.round(),
+                field_y,
+                label_px,
+                [0.72, 0.76, 0.84, 1.0],
+                label,
+            );
+            let field_x = title_x + hud.text_width(label_px, "NOMBRE ");
+            let field_w = (panel_w - panel_pad - field_x).max(40.0);
+            let focused = text_fields.focused() == Some(TextFieldId::Nickname);
+            let input = text_fields.get_mut(TextFieldId::Nickname);
+            draw_text_input(
+                hud,
+                input,
+                field_x,
+                field_y,
+                field_w,
+                mpx,
+                focused,
+                [1.0, 0.9, 0.55, 1.0],
+                if shown_empty { "JUGADOR" } else { "" },
+            );
+            hud.rect(
+                title_x.round(),
+                (field_y + 9.0 * mpx).round(),
+                (panel_w - panel_pad * 2.0).max(1.0),
+                px.max(1.0),
+                [0.85, 0.78, 0.58, 0.7],
+            );
+            let hint = "ESCRIBE PARA CAMBIAR TU NOMBRE";
+            let hint_px = hud
+                .text_pixel_to_fit((panel_w - panel_pad * 2.0).max(1.0), hint)
+                .min(px);
+            hud.text_shadow(
+                title_x.round(),
+                (field_y + 12.0 * mpx).round(),
+                hint_px,
+                [0.62, 0.66, 0.72, 1.0],
+                hint,
+            );
         }
 
-        if screen == MenuScreen::Settings {
-            // Settings list
-            let start_y = h * 0.28;
-            let row_h = 52.0 * px;
-            let row_gap = 10.0 * px;
-            let list_w = 580.0 * px;
-            let lx = cx - list_w * 0.5;
-            for i in 0..Settings::COUNT {
-                let ry = start_y + i as f32 * (row_h + row_gap);
-                let hover = mouse.0 >= lx && mouse.0 <= lx + list_w && mouse.1 >= ry && mouse.1 <= ry + row_h;
-                if clicked && hover {
-                    *selected = i;
-                }
-                let bg = if i == *selected { [0.25, 0.35, 0.55, 0.9] } else { [0.12, 0.16, 0.22, 0.85] };
-                hud.rect(lx, ry, list_w, row_h, bg);
-                let label = Settings::label(i);
-                hud.text(lx + 14.0 * px, ry + 8.0 * px, px * 1.1, [0.9, 0.95, 1.0, 1.0], label);
-                let desc = Settings::description(i);
-                hud.text(lx + 14.0 * px, ry + 28.0 * px, px * 0.9, [0.7, 0.75, 0.85, 1.0], desc);
-                let val = settings.value(i);
-                let val_x = lx + list_w - 200.0 * px;
-                hud.text(val_x, ry + 16.0 * px, px * 1.2, [1.0, 0.9, 0.5, 1.0], &val);
+        if settings_screen {
+            // Dos columnas: categorías a la izquierda, panel desplazable a la
+            // derecha. El botón VOLVER queda anclado abajo.
+            let back_y = (h - 12.0 * px - btn_h).max(0.0);
+            let top = (h * 0.20).round();
+            let bottom = (back_y - 8.0 * px).max(top + 60.0);
+            let margin = (w * 0.045).max(12.0 * px);
+            let left_w = (210.0 * px).min((w * 0.26).max(130.0 * px));
+            let left_x = margin;
+            let right_x = left_x + left_w + 12.0 * px;
+            let right_w = (w - margin - right_x).max(150.0 * px);
 
-                // +/- buttons (except device string and push_to_talk handled by click value)
-                let btn_sz = 30.0 * px;
-                let minus_x = lx + list_w - 95.0 * px;
-                let plus_x = lx + list_w - 50.0 * px;
-                let by = ry + (row_h - btn_sz) * 0.5;
-                let minus_hover = mouse.0 >= minus_x && mouse.0 <= minus_x + btn_sz && mouse.1 >= by && mouse.1 <= by + btn_sz;
-                let plus_hover = mouse.0 >= plus_x && mouse.0 <= plus_x + btn_sz && mouse.1 >= by && mouse.1 <= by + btn_sz;
-                hud.rect(minus_x, by, btn_sz, btn_sz, if minus_hover { [0.4,0.4,0.6,0.9] } else { [0.2,0.2,0.3,0.9] });
-                hud.text(minus_x + 9.0*px, by + 5.0*px, px*1.2, [1.0,1.0,1.0,1.0], "-");
-                hud.rect(plus_x, by, btn_sz, btn_sz, if plus_hover { [0.4,0.4,0.6,0.9] } else { [0.2,0.2,0.3,0.9] });
-                hud.text(plus_x + 9.0*px, by + 5.0*px, px*1.2, [1.0,1.0,1.0,1.0], "+");
-                if clicked && minus_hover {
-                    *selected = i;
-                    settings.adjust(i, -1);
-                    let _ = crate::settings::save(settings);
-                    *settings_saved_timer = 2.0;
+            let cat_gap = 6.0 * px;
+            let cat_h = (((bottom - top) - cat_gap * 4.0) / 5.0)
+                .min(38.0 * px)
+                .max(18.0);
+            for (i, category) in SettingsCategory::ALL.iter().enumerate() {
+                let cy = top + i as f32 * (cat_h + cat_gap);
+                if cy + cat_h > bottom + 1.0 {
+                    break;
                 }
-                if clicked && plus_hover {
-                    *selected = i;
-                    settings.adjust(i, 1);
-                    let _ = crate::settings::save(settings);
-                    *settings_saved_timer = 2.0;
+                let hover = mouse.0 >= left_x
+                    && mouse.0 <= left_x + left_w
+                    && mouse.1 >= cy
+                    && mouse.1 <= cy + cat_h;
+                let selected = ui.category == *category;
+                let bg = if selected {
+                    [0.22, 0.36, 0.58, 0.96]
+                } else if hover {
+                    [0.14, 0.20, 0.30, 0.92]
+                } else {
+                    [0.08, 0.11, 0.16, 0.9]
+                };
+                hud.rect(left_x, cy, left_w, cat_h, bg);
+                if selected {
+                    hud.rect(left_x, cy, 3.0 * px, cat_h, [0.55, 0.75, 1.0, 0.95]);
                 }
-                // clicking value area toggles push_to_talk
-                let value_hover = mouse.0 >= val_x && mouse.0 <= val_x + 120.0*px && mouse.1 >= ry && mouse.1 <= ry + row_h;
-                if clicked && value_hover && i == 6 {
-                    *selected = i;
-                    settings.adjust(i, 1);
-                    let _ = crate::settings::save(settings);
-                    *settings_saved_timer = 2.0;
+                let label_px = mpx.min(hud.text_pixel_to_fit(left_w - 16.0 * px, category.label()));
+                hud.text_shadow(
+                    left_x + 10.0 * px,
+                    (cy + cat_h * 0.5 - 3.5 * label_px).round(),
+                    label_px,
+                    [0.9, 0.95, 1.0, 1.0],
+                    category.label(),
+                );
+                if clicked && hover {
+                    ui.select_category(*category);
                 }
             }
 
-            // Estado de voz (stub)
-            let status_y = start_y + Settings::COUNT as f32 * (row_h + row_gap) + 6.0 * px;
-            hud.text(cx - 150.0 * px, status_y, px * 1.1, [0.7, 0.85, 1.0, 1.0], "Estado de voz: stub (sin captura)");
+            hud.rect(
+                right_x,
+                top,
+                right_w,
+                bottom - top,
+                [0.06, 0.08, 0.12, 0.94],
+            );
+            hud.rect(right_x, top, right_w, 2.0 * px, [0.32, 0.48, 0.74, 0.8]);
+            let pad = 10.0 * px;
+            let list_x = right_x + pad;
+            let list_w = (right_w - pad * 2.0).max(40.0);
+            let list_top = top + pad;
+            let footer_h = if ui.category == SettingsCategory::Voice {
+                36.0 * px
+            } else {
+                0.0
+            };
+            let list_bottom = (bottom - pad - footer_h).max(list_top + 1.0);
+            let rows = ui.rows().max(1);
+            let row_gap = 6.0 * px;
+            let row_h =
+                (((list_bottom - list_top) / rows as f32) - row_gap).clamp(24.0 * px, 58.0 * px);
+            let content_h = rows as f32 * (row_h + row_gap) - row_gap;
+            let max_scroll = (content_h - (list_bottom - list_top)).max(0.0);
+            ui.scroll = ui.scroll.clamp(0.0, max_scroll);
+            // Al navegar con el teclado, la fila seleccionada debe seguir
+            // visible aunque el panel esté desplazado.
+            let sel_top = list_top + ui.selected as f32 * (row_h + row_gap);
+            if sel_top - ui.scroll < list_top {
+                ui.scroll = sel_top - list_top;
+            } else if sel_top - ui.scroll + row_h > list_bottom {
+                ui.scroll = sel_top + row_h - list_bottom;
+            }
+            ui.scroll = ui.scroll.clamp(0.0, max_scroll);
+            let scroll = ui.scroll;
+            let row_x = list_x;
+            let row_w = list_w;
 
-            // Back button
-            let by = status_y + 28.0 * px;
-            let bx = cx - btn_w * 0.5;
-            let hover = mouse.0 >= bx && mouse.0 <= bx + btn_w && mouse.1 >= by && mouse.1 <= by + btn_h;
-            let col = if hover { [0.3, 0.5, 0.8, 0.9] } else { [0.15, 0.2, 0.3, 0.8] };
-            hud.rect(bx, by, btn_w, btn_h, col);
-            let lw = "VOLVER".len() as f32 * 6.0 * px * 1.5;
-            hud.text(bx + (btn_w - lw) * 0.5, by + btn_h * 0.3, px * 1.5, [1.0, 1.0, 1.0, 1.0], "VOLVER");
+            let adjust =
+                |id: SettingId, delta: i32, settings: &mut Settings| -> Option<MenuAction> {
+                    match id.kind() {
+                        SettingKind::InputDevice | SettingKind::OutputDevice => {
+                            let (list, current) = if matches!(id, SettingId::VoiceInput) {
+                                (&devices.inputs, settings.voice_input_id.clone())
+                            } else {
+                                (&devices.outputs, settings.voice_output_id.clone())
+                            };
+                            let next = cycle_device(list, &current, delta);
+                            if matches!(id, SettingId::VoiceInput) {
+                                settings.voice_input_id = next;
+                            } else {
+                                settings.voice_output_id = next;
+                            }
+                        }
+                        SettingKind::KeyBind(action_bind) => {
+                            return Some(MenuAction::Rebind(bind_index(action_bind)));
+                        }
+                        _ => settings.adjust(id, delta),
+                    }
+                    settings.validate();
+                    let _ = crate::settings::save(settings);
+                    None
+                };
+
+            if ui.category == SettingsCategory::Controls {
+                for (i, bind) in BindAction::ALL.iter().enumerate() {
+                    let ry = list_top + i as f32 * (row_h + row_gap) - scroll;
+                    if ry < list_top - 1.0 || ry + row_h > list_bottom + 1.0 {
+                        continue;
+                    }
+                    let hover = mouse.0 >= row_x
+                        && mouse.0 <= row_x + row_w
+                        && mouse.1 >= ry
+                        && mouse.1 <= ry + row_h;
+                    let waiting = rebinding == Some(i);
+                    let selected = ui.selected == i;
+                    let bg = if waiting {
+                        [0.45, 0.30, 0.15, 0.95]
+                    } else if selected {
+                        [0.22, 0.36, 0.58, 0.94]
+                    } else if hover {
+                        [0.13, 0.19, 0.29, 0.9]
+                    } else {
+                        [0.09, 0.12, 0.18, 0.88]
+                    };
+                    hud.rect(row_x, ry, row_w, row_h, bg);
+                    let label_px = mpx.min(hud.text_pixel_to_fit(row_w * 0.58, bind.label()));
+                    hud.text_shadow(
+                        row_x + 10.0 * px,
+                        (ry + row_h * 0.5 - 3.5 * label_px).round(),
+                        label_px,
+                        [0.9, 0.95, 1.0, 1.0],
+                        bind.label(),
+                    );
+                    let key = if waiting {
+                        "PULSA UNA TECLA...".to_string()
+                    } else {
+                        key_label(bind.key(&settings.keys))
+                    };
+                    let key_px = mpx.min(hud.text_pixel_to_fit(row_w * 0.36, &key));
+                    let key_x = row_x + row_w - 10.0 * px - hud.text_width(key_px, &key).max(0.0);
+                    hud.text_shadow(
+                        key_x,
+                        (ry + row_h * 0.5 - 3.5 * key_px).round(),
+                        key_px,
+                        if waiting {
+                            [1.0, 0.75, 0.35, 1.0]
+                        } else {
+                            [1.0, 0.9, 0.5, 1.0]
+                        },
+                        &key,
+                    );
+                    if clicked && hover {
+                        ui.selected = i;
+                        action = MenuAction::Rebind(i);
+                    }
+                }
+            } else {
+                for (i, id) in ui.category.settings().iter().enumerate() {
+                    let ry = list_top + i as f32 * (row_h + row_gap) - scroll;
+                    if ry < list_top - 1.0 || ry + row_h > list_bottom + 1.0 {
+                        continue;
+                    }
+                    let hover = mouse.0 >= row_x
+                        && mouse.0 <= row_x + row_w
+                        && mouse.1 >= ry
+                        && mouse.1 <= ry + row_h;
+                    let selected = ui.selected == i;
+                    let bg = if selected {
+                        [0.22, 0.36, 0.58, 0.94]
+                    } else if hover {
+                        [0.13, 0.19, 0.29, 0.9]
+                    } else {
+                        [0.09, 0.12, 0.18, 0.88]
+                    };
+                    hud.rect(row_x, ry, row_w, row_h, bg);
+
+                    let btn_sz = (26.0 * px).min(row_h * 0.62).max(14.0);
+                    let plus_x = row_x + row_w - 8.0 * px - btn_sz;
+                    let minus_x = plus_x - btn_sz - 5.0 * px;
+                    let value_w = (120.0 * px).min(row_w * 0.34);
+                    let val_x = (minus_x - value_w - 6.0 * px).max(row_x + 8.0 * px);
+                    let label_room = (val_x - row_x - 16.0 * px).max(20.0);
+                    let label_px = mpx.min(hud.text_pixel_to_fit(label_room, id.label()));
+                    hud.text_shadow(
+                        row_x + 10.0 * px,
+                        (ry + 6.0 * px).round(),
+                        label_px,
+                        [0.92, 0.96, 1.0, 1.0],
+                        id.label(),
+                    );
+                    let desc = id.description();
+                    let desc_px = px.min(hud.text_pixel_to_fit(label_room, desc));
+                    let desc_y = ry + 6.0 * px + 9.0 * label_px;
+                    if desc_y + 7.0 * desc_px <= ry + row_h - 2.0 * px {
+                        hud.text_shadow(
+                            row_x + 10.0 * px,
+                            desc_y.round(),
+                            desc_px,
+                            [0.66, 0.72, 0.82, 1.0],
+                            desc,
+                        );
+                    }
+
+                    let by = ry + (row_h - btn_sz) * 0.5;
+                    let minus_hover = mouse.0 >= minus_x
+                        && mouse.0 <= minus_x + btn_sz
+                        && mouse.1 >= by
+                        && mouse.1 <= by + btn_sz;
+                    let plus_hover = mouse.0 >= plus_x
+                        && mouse.0 <= plus_x + btn_sz
+                        && mouse.1 >= by
+                        && mouse.1 <= by + btn_sz;
+                    for (bx, hover_btn, symbol) in
+                        [(minus_x, minus_hover, "-"), (plus_x, plus_hover, "+")]
+                    {
+                        hud.rect(
+                            bx,
+                            by,
+                            btn_sz,
+                            btn_sz,
+                            if hover_btn {
+                                [0.38, 0.44, 0.62, 0.95]
+                            } else {
+                                [0.16, 0.20, 0.29, 0.95]
+                            },
+                        );
+                        let sym_px = mpx.min((btn_sz / 5.5).max(1.0));
+                        hud.text_shadow(
+                            (bx + (btn_sz - hud.text_width(sym_px, symbol)) * 0.5).round(),
+                            (by + (btn_sz - 7.0 * sym_px) * 0.5).round(),
+                            sym_px,
+                            [1.0, 1.0, 1.0, 1.0],
+                            symbol,
+                        );
+                    }
+
+                    let value_y = ry + 6.0 * px;
+                    if matches!(id.kind(), SettingKind::Text) {
+                        let focused = text_fields.focused() == Some(TextFieldId::Nickname);
+                        let input = text_fields.get_mut(TextFieldId::Nickname);
+                        draw_text_input(
+                            hud,
+                            input,
+                            val_x,
+                            value_y,
+                            (row_x + row_w - 8.0 * px - val_x).max(30.0),
+                            mpx,
+                            focused,
+                            [1.0, 0.9, 0.55, 1.0],
+                            "JUGADOR",
+                        );
+                    } else {
+                        let value = setting_value(settings, *id, devices);
+                        let val_px = mpx.min(hud.text_pixel_to_fit(value_w, &value));
+                        hud.text_shadow(
+                            (val_x + value_w - hud.text_width(val_px, &value)).round(),
+                            value_y.round(),
+                            val_px,
+                            [1.0, 0.9, 0.5, 1.0],
+                            &value,
+                        );
+                    }
+
+                    if id.is_slider() {
+                        let track_x = row_x + 10.0 * px;
+                        let track_w = (val_x - track_x - 8.0 * px).max(40.0);
+                        let track_y = (ry + row_h - 8.0 * px).round();
+                        let frac = settings.fraction(*id);
+                        hud.rect(
+                            track_x,
+                            track_y,
+                            track_w,
+                            3.0 * px.max(2.0),
+                            [0.06, 0.08, 0.12, 0.98],
+                        );
+                        hud.rect(
+                            track_x,
+                            track_y,
+                            track_w * frac,
+                            3.0 * px.max(2.0),
+                            [0.35, 0.65, 0.95, 1.0],
+                        );
+                        let knob_x = track_x + track_w * frac;
+                        hud.rect(
+                            (knob_x - 2.0 * px).round(),
+                            (track_y - 2.0 * px).round(),
+                            4.0 * px.max(3.0),
+                            7.0 * px.max(4.0),
+                            [0.92, 0.96, 1.0, 1.0],
+                        );
+                        let track_hover = mouse.0 >= track_x - 4.0 * px
+                            && mouse.0 <= track_x + track_w + 4.0 * px
+                            && mouse.1 >= track_y - 8.0 * px
+                            && mouse.1 <= track_y + 8.0 * px;
+                        slider_tracks.push((*id, track_x, track_w));
+                        if clicked && track_hover {
+                            ui.selected = i;
+                            let t = ((mouse.0 - track_x) / track_w).clamp(0.0, 1.0);
+                            settings.set_fraction(*id, t);
+                            let _ = crate::settings::save(settings);
+                            ui.saved_timer = 2.0;
+                            slider_drag = Some(*id);
+                        }
+                        if slider_drag == Some(*id) && mouse_down {
+                            let t = ((mouse.0 - track_x) / track_w).clamp(0.0, 1.0);
+                            settings.set_fraction(*id, t);
+                        }
+                    }
+
+                    let value_hover = mouse.0 >= val_x
+                        && mouse.0 <= val_x + value_w
+                        && mouse.1 >= ry
+                        && mouse.1 <= ry + row_h;
+                    let clickable_value = matches!(
+                        id.kind(),
+                        SettingKind::Toggle
+                            | SettingKind::Choice
+                            | SettingKind::InputDevice
+                            | SettingKind::OutputDevice
+                            | SettingKind::KeyBind(_)
+                    );
+                    if clicked && value_hover && clickable_value {
+                        ui.selected = i;
+                        match id.kind() {
+                            SettingKind::KeyBind(action_bind) => {
+                                action = MenuAction::Rebind(bind_index(action_bind));
+                            }
+                            _ => {
+                                if let Some(next_action) = adjust(*id, 1, settings) {
+                                    action = next_action;
+                                }
+                                ui.saved_timer = 2.0;
+                            }
+                        }
+                    }
+                    if clicked && minus_hover {
+                        ui.selected = i;
+                        if let Some(id) = ui.selected_id() {
+                            if let Some(next_action) = adjust(id, -1, settings) {
+                                action = next_action;
+                            }
+                            ui.saved_timer = 2.0;
+                        }
+                    }
+                    if clicked && plus_hover {
+                        ui.selected = i;
+                        if let Some(id) = ui.selected_id() {
+                            if let Some(next_action) = adjust(id, 1, settings) {
+                                action = next_action;
+                            }
+                            ui.saved_timer = 2.0;
+                        }
+                    }
+                    if clicked && hover && !minus_hover && !plus_hover && !value_hover {
+                        ui.selected = i;
+                    }
+                }
+            }
+
+            if ui.category == SettingsCategory::Voice {
+                let status_y = list_bottom + 2.0 * px;
+                let status = format!("ESTADO: {voice_status}");
+                let status_px = px.min(hud.text_pixel_to_fit(list_w * 0.62, &status));
+                hud.text_shadow(list_x, status_y, status_px, [0.72, 0.86, 1.0, 1.0], &status);
+                let bar_label = "NIVEL";
+                let label_px = px.min(hud.text_pixel_to_fit(44.0 * px, bar_label));
+                let bar_x = list_x + 46.0 * px;
+                let bar_w = (list_w - 50.0 * px).max(30.0);
+                let bar_y = (status_y + 10.0 * px).round();
+                hud.text_shadow(
+                    list_x,
+                    bar_y - 1.0 * px,
+                    label_px,
+                    [0.62, 0.68, 0.78, 1.0],
+                    bar_label,
+                );
+                hud.rect(
+                    bar_x,
+                    bar_y,
+                    bar_w,
+                    5.0 * px.max(3.0),
+                    [0.06, 0.08, 0.12, 1.0],
+                );
+                hud.rect(
+                    bar_x,
+                    bar_y,
+                    bar_w * mic_level.clamp(0.0, 1.0),
+                    5.0 * px.max(3.0),
+                    [0.35, 0.85, 0.5, 1.0],
+                );
+            }
+
+            let bx = (cx - btn_w * 0.5).round();
+            let hover = mouse.0 >= bx
+                && mouse.0 <= bx + btn_w
+                && mouse.1 >= back_y
+                && mouse.1 <= back_y + btn_h;
+            hud.rect(
+                bx,
+                back_y,
+                btn_w,
+                btn_h,
+                if hover {
+                    [0.3, 0.5, 0.8, 0.9]
+                } else {
+                    [0.15, 0.2, 0.3, 0.8]
+                },
+            );
+            let label_px = hud.text_pixel_to_fit(btn_w - 16.0 * px, "VOLVER").min(mpx);
+            centered_shadow(
+                hud,
+                cx,
+                back_y + btn_h * 0.5 - 3.5 * label_px,
+                label_px,
+                [1.0, 1.0, 1.0, 1.0],
+                "VOLVER",
+            );
             if clicked && hover {
                 action = MenuAction::Back;
             }
         } else {
-            let start_y = h * 0.38;
+            let mut buttons: Vec<(&str, MenuAction, f32)> = Vec::new();
+            match screen {
+                MenuScreen::Main => {
+                    buttons.push(("JUGAR (offline)", MenuAction::Play, 0.0));
+                    buttons.push(("MULTIJUGADOR", MenuAction::OpenPlay, 1.0));
+                    buttons.push(("AJUSTES", MenuAction::OpenSettings, 2.0));
+                    buttons.push(("SALIR", MenuAction::Quit, 3.0));
+                }
+                MenuScreen::Play => {
+                    buttons.push(("CREAR SERVIDOR", MenuAction::CreateServer, 0.0));
+                    buttons.push(("BUSCAR SERVIDOR", MenuAction::FindServer, 1.0));
+                    buttons.push(("VOLVER", MenuAction::Back, 2.0));
+                }
+                _ => {}
+            }
+            let start_y = if screen == MenuScreen::Main {
+                (h * 0.305).round()
+            } else {
+                (h * 0.38).round()
+            };
             for (label, act, idx) in &buttons {
                 let by = start_y + *idx * (btn_h + gap);
-                let bx = cx - btn_w * 0.5;
-                let hover = mouse.0 >= bx && mouse.0 <= bx + btn_w && mouse.1 >= by && mouse.1 <= by + btn_h;
-                let col = if hover { [0.3, 0.5, 0.8, 0.9] } else { [0.15, 0.2, 0.3, 0.8] };
-                hud.rect(bx, by, btn_w, btn_h, col);
-                let lw = label.len() as f32 * 6.0 * px * 1.5;
-                hud.text(bx + (btn_w - lw) * 0.5, by + btn_h * 0.3, px * 1.5, [1.0, 1.0, 1.0, 1.0], label);
+                let bx = if left_layout {
+                    title_x.round()
+                } else {
+                    (cx - btn_w * 0.5).round()
+                };
+                let bcx = (bx + btn_w * 0.5).round();
+                let hover = mouse.0 >= bx
+                    && mouse.0 <= bx + btn_w
+                    && mouse.1 >= by
+                    && mouse.1 <= by + btn_h;
+                let base = if left_layout {
+                    if hover {
+                        [0.47, 0.47, 0.47, 0.98]
+                    } else {
+                        [0.30, 0.30, 0.31, 0.96]
+                    }
+                } else if hover {
+                    [0.3, 0.5, 0.8, 0.9]
+                } else {
+                    [0.15, 0.2, 0.3, 0.8]
+                };
+                hud.rect(bx, by, btn_w, btn_h, base);
+                if left_layout {
+                    hud.rect(bx, by, btn_w, 2.0 * px, [0.68, 0.68, 0.70, 0.95]);
+                    hud.rect(
+                        bx,
+                        by + btn_h - 2.0 * px,
+                        btn_w,
+                        2.0 * px,
+                        [0.12, 0.12, 0.14, 0.95],
+                    );
+                }
+                let label_px = hud.text_pixel_to_fit(btn_w - 16.0 * px, label).min(mpx);
+                centered_shadow(
+                    hud,
+                    bcx,
+                    by + btn_h * 0.5 - 3.5 * label_px,
+                    label_px,
+                    [1.0, 1.0, 1.0, 1.0],
+                    label,
+                );
                 if clicked && hover {
                     action = *act;
                 }
             }
         }
 
+        if screen == MenuScreen::Main {
+            let version = format!("v{} — Strike Fire", env!("CARGO_PKG_VERSION"));
+            let vpx = mpx.min(hud.text_pixel_to_fit((w - 32.0 * px).max(1.0), &version));
+            let (vx, vy) = if left_layout {
+                (title_x.round(), (h - 18.0 * px).round())
+            } else {
+                let tw = hud.text_width(vpx, &version);
+                ((cx - tw * 0.5).round(), (h - 18.0 * px).round())
+            };
+            hud.text_shadow(vx, vy, vpx, [0.55, 0.6, 0.7, 1.0], &version);
+        }
+
         if let Err(e) = hud.draw(gl) {
             log::error!("hud: {e}");
         }
-        unsafe { gl.disable(glow::BLEND); }
+        unsafe {
+            gl.disable(glow::BLEND);
+        }
+        self.settings_slider_drag = slider_drag;
+        self.settings_slider_tracks = slider_tracks;
         action
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn draw_create_server(
         &mut self,
         gl: &glow::Context,
@@ -438,12 +1257,13 @@ void main() {
         height: u32,
         mouse: (f32, f32),
         clicked: bool,
-        server_name: &mut String,
+        text_fields: &mut TextFields,
         server_max_players: &mut u32,
-        server_map: &mut String,
         server_mode: &mut GameMode,
         selected: &mut usize,
+        notice: Option<&str>,
     ) -> MenuAction {
+        text_fields.clear_layouts();
         let hud = &mut self.hud;
         hud.begin(width as f32, height as f32);
         unsafe {
@@ -451,53 +1271,154 @@ void main() {
             gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
         }
         let px = hud.scale();
+        let mpx = px.max(2.0);
         let (w, h) = (width as f32, height as f32);
-        let cx = w * 0.5;
+        let cx = (w * 0.5).round();
+        hud.rect(0.0, 0.0, w, h, [0.02, 0.03, 0.06, 0.78]);
 
         let title = "CREAR SERVIDOR";
-        let tw = title.len() as f32 * 6.0 * px * 2.0;
-        hud.text(cx - tw * 0.5, h * 0.16, px * 2.0, [0.9, 0.95, 1.0, 1.0], title);
+        let title_px = mpx * 2.0;
+        centered_shadow(hud, cx, h * 0.16, title_px, [0.9, 0.95, 1.0, 1.0], title);
 
         let mut action = MenuAction::None;
-        let list_w = 460.0 * px;
-        let lx = cx - list_w * 0.5;
-        let row_h = 40.0 * px;
-        let row_gap = 10.0 * px;
-        let start_y = h * 0.30;
+        let list_w = (460.0 * px).min((w - 32.0 * px).max(200.0));
+        let lx = (cx - list_w * 0.5).round();
+        let btn_h = 44.0 * px;
+        let gap = 16.0 * px;
 
-        let labels = ["Nombre servidor", "Max jugadores", "Nombre mapa", "Modo de juego"];
-        for i in 0..4usize {
+        // Las filas se encogen si la ventana es baja; los botones INICIAR y
+        // VOLVER se mantienen dentro de la pantalla hasta el tamaño mínimo.
+        let start_y = (h * 0.30).round();
+        let back_limit = h - 12.0 * px;
+        let fixed_height = 10.0 * px + btn_h + gap + btn_h;
+        let rows_room = (back_limit - start_y - fixed_height).max(40.0);
+        let ideal_rows = 4.0 * 48.0 * px + 3.0 * 12.0 * px;
+        let row_scale = (rows_room / ideal_rows).clamp(0.35, 1.0);
+        let row_h = (48.0 * px * row_scale).max(16.0);
+        let row_gap = (12.0 * px * row_scale).max(3.0);
+
+        let labels = [
+            "Nombre servidor",
+            "Max jugadores",
+            "Nombre mapa",
+            "Modo de juego",
+        ];
+        for (i, label) in labels.iter().enumerate() {
             let ry = start_y + i as f32 * (row_h + row_gap);
-            let hover = mouse.0 >= lx && mouse.0 <= lx + list_w && mouse.1 >= ry && mouse.1 <= ry + row_h;
+            let hover =
+                mouse.0 >= lx && mouse.0 <= lx + list_w && mouse.1 >= ry && mouse.1 <= ry + row_h;
             if clicked && hover {
                 *selected = i;
             }
-            let bg = if i == *selected { [0.25, 0.35, 0.55, 0.9] } else { [0.12, 0.16, 0.22, 0.85] };
-            hud.rect(lx, ry, list_w, row_h, bg);
-            hud.text(lx + 10.0 * px, ry + row_h * 0.3, px * 1.2, [0.9, 0.95, 1.0, 1.0], labels[i]);
-
-            let val = match i {
-                0 => server_name.clone(),
-                1 => format!("{}", server_max_players),
-                2 => server_map.clone(),
-                3 => server_mode.label().to_string(),
-                _ => String::new(),
+            let bg = if i == *selected {
+                [0.25, 0.35, 0.55, 0.9]
+            } else {
+                [0.12, 0.16, 0.22, 0.85]
             };
+            hud.rect(lx, ry, list_w, row_h, bg);
+            let label_px = mpx.min(hud.text_pixel_to_fit(list_w * 0.45, label));
+            hud.text_shadow(
+                lx + 10.0 * px,
+                (ry + row_h * 0.5 - 3.5 * label_px).round(),
+                label_px,
+                [0.9, 0.95, 1.0, 1.0],
+                label,
+            );
+
             let val_x = lx + list_w * 0.5;
-            hud.text(val_x, ry + row_h * 0.3, px * 1.2, [1.0, 0.9, 0.5, 1.0], &val);
+            let val_room = if i == 1 || i == 3 {
+                150.0 * px
+            } else {
+                (list_w * 0.5 - 12.0 * px).max(40.0)
+            };
+            if i == 0 || i == 2 {
+                let field_id = if i == 0 {
+                    TextFieldId::ServerName
+                } else {
+                    TextFieldId::ServerMap
+                };
+                let focused = text_fields.focused() == Some(field_id);
+                let input = text_fields.get_mut(field_id);
+                draw_text_input(
+                    hud,
+                    input,
+                    val_x,
+                    (ry + row_h * 0.5 - 4.5 * mpx).round(),
+                    val_room,
+                    mpx,
+                    focused,
+                    [1.0, 0.9, 0.5, 1.0],
+                    "",
+                );
+                if clicked && hover {
+                    text_fields.focus(field_id);
+                }
+            } else {
+                let val = if i == 1 {
+                    format!("{}", server_max_players)
+                } else {
+                    server_mode.label().to_string()
+                };
+                let val_px = mpx.min(hud.text_pixel_to_fit(val_room, &val));
+                hud.text_shadow(
+                    val_x,
+                    (ry + row_h * 0.5 - 3.5 * val_px).round(),
+                    val_px,
+                    [1.0, 0.9, 0.5, 1.0],
+                    &val,
+                );
+            }
 
             // +/- for numeric and mode fields
             if i == 1 || i == 3 {
-                let btn_sz = 28.0 * px;
+                let btn_sz = (28.0 * px).min(row_h * 0.85);
                 let minus_x = lx + list_w - 70.0 * px;
                 let plus_x = lx + list_w - 34.0 * px;
                 let by = ry + (row_h - btn_sz) * 0.5;
-                let minus_hover = mouse.0 >= minus_x && mouse.0 <= minus_x + btn_sz && mouse.1 >= by && mouse.1 <= by + btn_sz;
-                let plus_hover = mouse.0 >= plus_x && mouse.0 <= plus_x + btn_sz && mouse.1 >= by && mouse.1 <= by + btn_sz;
-                hud.rect(minus_x, by, btn_sz, btn_sz, if minus_hover { [0.4,0.4,0.6,0.9] } else { [0.2,0.2,0.3,0.9] });
-                hud.text(minus_x + 9.0*px, by + 5.0*px, px*1.2, [1.0,1.0,1.0,1.0], "-");
-                hud.rect(plus_x, by, btn_sz, btn_sz, if plus_hover { [0.4,0.4,0.6,0.9] } else { [0.2,0.2,0.3,0.9] });
-                hud.text(plus_x + 9.0*px, by + 5.0*px, px*1.2, [1.0,1.0,1.0,1.0], "+");
+                let minus_hover = mouse.0 >= minus_x
+                    && mouse.0 <= minus_x + btn_sz
+                    && mouse.1 >= by
+                    && mouse.1 <= by + btn_sz;
+                let plus_hover = mouse.0 >= plus_x
+                    && mouse.0 <= plus_x + btn_sz
+                    && mouse.1 >= by
+                    && mouse.1 <= by + btn_sz;
+                hud.rect(
+                    minus_x,
+                    by,
+                    btn_sz,
+                    btn_sz,
+                    if minus_hover {
+                        [0.4, 0.4, 0.6, 0.9]
+                    } else {
+                        [0.2, 0.2, 0.3, 0.9]
+                    },
+                );
+                hud.text_shadow(
+                    minus_x + 9.0 * px,
+                    (by + 5.0 * px).round(),
+                    mpx,
+                    [1.0, 1.0, 1.0, 1.0],
+                    "-",
+                );
+                hud.rect(
+                    plus_x,
+                    by,
+                    btn_sz,
+                    btn_sz,
+                    if plus_hover {
+                        [0.4, 0.4, 0.6, 0.9]
+                    } else {
+                        [0.2, 0.2, 0.3, 0.9]
+                    },
+                );
+                hud.text_shadow(
+                    plus_x + 9.0 * px,
+                    (by + 5.0 * px).round(),
+                    mpx,
+                    [1.0, 1.0, 1.0, 1.0],
+                    "+",
+                );
                 if clicked && minus_hover {
                     *selected = i;
                     if i == 1 {
@@ -525,27 +1446,79 @@ void main() {
 
         // Start button
         let btn_w = 220.0 * px;
-        let btn_h = 44.0 * px;
-        let gap = 16.0 * px;
-        let start_by = start_y + 4.0 * (row_h + row_gap) + 10.0 * px;
-        let sx = cx - btn_w * 0.5;
-        let start_hover = mouse.0 >= sx && mouse.0 <= sx + btn_w && mouse.1 >= start_by && mouse.1 <= start_by + btn_h;
-        hud.rect(sx, start_by, btn_w, btn_h, if start_hover { [0.3, 0.6, 0.4, 0.95] } else { [0.18, 0.35, 0.25, 0.9] });
+        let start_by = start_y + 4.0 * row_h + 3.0 * row_gap + 10.0 * px;
+
+        // Aviso visible si no se pudo lanzar el servidor (p. ej. falta el .exe).
+        if let Some(text) = notice {
+            let notice_px = mpx.min(hud.text_pixel_to_fit((w - 32.0 * px).max(1.0), text));
+            centered_shadow(
+                hud,
+                cx,
+                (start_by - 18.0 * px).round(),
+                notice_px,
+                [1.0, 0.45, 0.4, 1.0],
+                text,
+            );
+        }
+
+        let sx = (cx - btn_w * 0.5).round();
+        let start_hover = mouse.0 >= sx
+            && mouse.0 <= sx + btn_w
+            && mouse.1 >= start_by
+            && mouse.1 <= start_by + btn_h;
+        hud.rect(
+            sx,
+            start_by,
+            btn_w,
+            btn_h,
+            if start_hover {
+                [0.3, 0.6, 0.4, 0.95]
+            } else {
+                [0.18, 0.35, 0.25, 0.9]
+            },
+        );
         let lbl = "INICIAR";
-        let lw = lbl.len() as f32 * 6.0 * px * 1.5;
-        hud.text(sx + (btn_w - lw) * 0.5, start_by + btn_h * 0.3, px * 1.5, [1.0, 1.0, 1.0, 1.0], lbl);
+        let lbl_px = mpx.min(hud.text_pixel_to_fit(btn_w - 16.0 * px, lbl));
+        centered_shadow(
+            hud,
+            cx,
+            start_by + btn_h * 0.5 - 3.5 * lbl_px,
+            lbl_px,
+            [1.0, 1.0, 1.0, 1.0],
+            lbl,
+        );
         if clicked && start_hover {
             action = MenuAction::CreateServer;
         }
 
         // Back button
         let back_by = start_by + btn_h + gap;
-        let bx = cx - btn_w * 0.5;
-        let back_hover = mouse.0 >= bx && mouse.0 <= bx + btn_w && mouse.1 >= back_by && mouse.1 <= back_by + btn_h;
-        hud.rect(bx, back_by, btn_w, btn_h, if back_hover { [0.3, 0.5, 0.8, 0.9] } else { [0.15, 0.2, 0.3, 0.8] });
+        let bx = (cx - btn_w * 0.5).round();
+        let back_hover = mouse.0 >= bx
+            && mouse.0 <= bx + btn_w
+            && mouse.1 >= back_by
+            && mouse.1 <= back_by + btn_h;
+        hud.rect(
+            bx,
+            back_by,
+            btn_w,
+            btn_h,
+            if back_hover {
+                [0.3, 0.5, 0.8, 0.9]
+            } else {
+                [0.15, 0.2, 0.3, 0.8]
+            },
+        );
         let bl = "VOLVER";
-        let blw = bl.len() as f32 * 6.0 * px * 1.5;
-        hud.text(bx + (btn_w - blw) * 0.5, back_by + btn_h * 0.3, px * 1.5, [1.0, 1.0, 1.0, 1.0], bl);
+        let bl_px = mpx.min(hud.text_pixel_to_fit(btn_w - 16.0 * px, bl));
+        centered_shadow(
+            hud,
+            cx,
+            back_by + btn_h * 0.5 - 3.5 * bl_px,
+            bl_px,
+            [1.0, 1.0, 1.0, 1.0],
+            bl,
+        );
         if clicked && back_hover {
             action = MenuAction::Back;
         }
@@ -553,27 +1526,66 @@ void main() {
         if let Err(e) = hud.draw(gl) {
             log::error!("hud: {e}");
         }
-        unsafe { gl.disable(glow::BLEND); }
+        unsafe {
+            gl.disable(glow::BLEND);
+        }
         action
     }
 
-    pub fn draw_loading(&mut self, gl: &glow::Context, width: u32, height: u32, progress: f32) {
+    pub fn draw_loading(
+        &mut self,
+        gl: &glow::Context,
+        width: u32,
+        height: u32,
+        progress: f32,
+        status: Option<ConnectionStatus>,
+    ) {
+        unsafe {
+            gl.enable(glow::BLEND);
+            gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
+        }
         self.hud.begin(width as f32, height as f32);
         let px = self.hud.scale();
+        let mpx = px.max(2.0);
         let (w, h) = (width as f32, height as f32);
-        let cx = w * 0.5;
+        let cx = (w * 0.5).round();
         let title = "CARGANDO...";
-        let tw = title.len() as f32 * 6.0 * px * 2.0;
-        self.hud.text(cx - tw * 0.5, h * 0.45, px * 2.0, [0.9, 0.95, 1.0, 1.0], title);
+        let title_px = mpx * 2.0;
+        centered_shadow(
+            &mut self.hud,
+            cx,
+            h * 0.45,
+            title_px,
+            [0.9, 0.95, 1.0, 1.0],
+            title,
+        );
         let bar_w = 300.0 * px;
         let bar_h = 20.0 * px;
-        let bx = cx - bar_w * 0.5;
-        let by = h * 0.55;
+        let bx = (cx - bar_w * 0.5).round();
+        let by = (h * 0.55).round();
         self.hud.rect(bx, by, bar_w, bar_h, [0.2, 0.2, 0.25, 0.9]);
-        self.hud.rect(bx, by, bar_w * progress, bar_h, [0.3, 0.7, 0.4, 0.9]);
+        self.hud
+            .rect(bx, by, bar_w * progress, bar_h, [0.3, 0.7, 0.4, 0.9]);
+        if let Some(status) = status {
+            let label = status.label();
+            let label_px = self
+                .hud
+                .text_pixel_to_fit((w - 32.0 * px).max(1.0), label)
+                .min(mpx);
+            centered_shadow(
+                &mut self.hud,
+                cx,
+                (by + bar_h + 16.0 * px).round(),
+                label_px,
+                status.color(),
+                label,
+            );
+        }
         let _ = self.hud.draw(gl);
+        unsafe {
+            gl.disable(glow::BLEND);
+        }
     }
-
 
     pub fn draw_pause_menu(
         &mut self,
@@ -585,8 +1597,9 @@ void main() {
     ) -> MenuAction {
         self.hud.begin(width as f32, height as f32);
         let px = self.hud.scale();
+        let mpx = px.max(2.0);
         let (w, h) = (width as f32, height as f32);
-        let cx = w * 0.5;
+        let cx = (w * 0.5).round();
         // overlay semitransparente (blend activado)
         unsafe {
             gl.enable(glow::BLEND);
@@ -595,42 +1608,92 @@ void main() {
         self.hud.rect(0.0, 0.0, w, h, [0.05, 0.08, 0.12, 0.85]);
 
         let title = "MENU DEL JUEGO";
-        let tw = title.len() as f32 * 6.0 * px * 2.5;
-        self.hud.text(cx - tw * 0.5, h * 0.2, px * 2.5, [0.9, 0.95, 1.0, 1.0], title);
+        let title_px = mpx * 2.0;
+        centered_shadow(
+            &mut self.hud,
+            cx,
+            h * 0.2,
+            title_px,
+            [0.9, 0.95, 1.0, 1.0],
+            title,
+        );
 
         let mut action = MenuAction::None;
-        let btn_w = 360.0 * px;
+        // 420 px: la etiqueta más larga (31 caracteres) cabe incluso a 2x.
+        let btn_w = 420.0 * px;
         let btn_h = 40.0 * px;
         let gap = 16.0 * px;
         let buttons = [
             ("CONTINUAR CON EL JUEGO", MenuAction::Play, 0.0f32),
             ("AJUSTES", MenuAction::OpenSettings, 1.0),
-            ("DESCONECTARSE / MENU PRINCIPAL", MenuAction::Back, 2.0),
+            ("CONTROLES", MenuAction::OpenControls, 2.0),
+            ("DESCONECTARSE / MENU PRINCIPAL", MenuAction::Back, 3.0),
         ];
-        let start_y = h * 0.4;
+        let start_y = (h * 0.4).round();
         for (label, act, idx) in &buttons {
             let by = start_y + *idx * (btn_h + gap);
-            let bx = cx - btn_w * 0.5;
-            let hover = mouse.0 >= bx && mouse.0 <= bx + btn_w && mouse.1 >= by && mouse.1 <= by + btn_h;
-            let col = if hover { [0.3, 0.5, 0.8, 0.9] } else { [0.15, 0.2, 0.3, 0.85] };
+            let bx = (cx - btn_w * 0.5).round();
+            let hover =
+                mouse.0 >= bx && mouse.0 <= bx + btn_w && mouse.1 >= by && mouse.1 <= by + btn_h;
+            let col = if hover {
+                [0.3, 0.5, 0.8, 0.9]
+            } else {
+                [0.15, 0.2, 0.3, 0.85]
+            };
             self.hud.rect(bx, by, btn_w, btn_h, col);
-            let lw = label.len() as f32 * 6.0 * px * 1.5;
-            self.hud.text(bx + (btn_w - lw) * 0.5, by + btn_h * 0.3, px * 1.5, [1.0, 1.0, 1.0, 1.0], label);
+            let label_px = self
+                .hud
+                .text_pixel_to_fit(btn_w - 16.0 * px, label)
+                .min(mpx);
+            centered_shadow(
+                &mut self.hud,
+                cx,
+                by + btn_h * 0.5 - 3.5 * label_px,
+                label_px,
+                [1.0, 1.0, 1.0, 1.0],
+                label,
+            );
             if clicked && hover {
                 action = *act;
             }
         }
         let _ = self.hud.draw(gl);
-        unsafe { gl.disable(glow::BLEND); }
+        unsafe {
+            gl.disable(glow::BLEND);
+        }
         action
     }
 
-    fn draw_hud(&mut self, gl: &glow::Context, width: u32, height: u32, stats: &FrameStats, health: f32, _melee_flash: f32) {
+    #[allow(clippy::too_many_arguments)]
+    fn draw_hud(
+        &mut self,
+        gl: &glow::Context,
+        width: u32,
+        height: u32,
+        stats: &FrameStats,
+        view: &PlayerView,
+        melee_flash: f32,
+        notices: &[(String, f32)],
+    ) {
         let (w, h) = (width as f32, height as f32);
         self.hud.begin(w, h);
-        self.hud.crosshair();
-
         let pixel = self.hud.scale();
+
+        let walk = view.walk_amount.clamp(0.0, 1.35);
+        let state = hud::CrosshairState {
+            walk,
+            sprint: ((walk - 1.0) / 0.35).clamp(0.0, 1.0),
+            crouch: view.crouch,
+            slide: view.slide,
+            phase: view.walk_phase,
+            time: stats.ticks as f32 * TICK_DT,
+            melee_flash,
+        };
+        let pose = hud::CrosshairPose::from_state(state, self.hud.scale());
+        self.hud.crosshair(pose);
+
+        let health = view.health;
+
         let (x, y) = (16.0 * pixel, 16.0 * pixel);
         let text = match stats.fps {
             0 => "FPS --".to_string(),
@@ -640,8 +1703,19 @@ void main() {
         // Sombra a 1 píxel para que el texto se lea sobre cielos claros.
         self.hud
             .text(x + pixel, y + pixel, pixel, [0.0, 0.0, 0.0, 0.55], &text);
-        self.hud
-            .text(x, y, pixel, [0.96, 0.98, 1.0, 1.0], &text);
+        self.hud.text(x, y, pixel, [0.96, 0.98, 1.0, 1.0], &text);
+
+        if stats.connection != ConnectionStatus::Offline {
+            let mut label = stats.connection.label().to_string();
+            if stats.connection == ConnectionStatus::Connected && stats.ping_ms > 0 {
+                label = format!("{}  {} MS", label, stats.ping_ms);
+            }
+            let py = y + 9.0 * pixel;
+            self.hud
+                .text(x + pixel, py + pixel, pixel, [0.0, 0.0, 0.0, 0.55], &label);
+            self.hud
+                .text(x, py, pixel, stats.connection.color(), &label);
+        }
 
         // Barra de vida esquina inferior izquierda.
         let px = self.hud.scale();
@@ -650,24 +1724,53 @@ void main() {
         let bx = 16.0 * px;
         let by = (height as f32) - (32.0 * px);
         self.hud.rect(bx, by, bar_w, bar_h, [0.15, 0.15, 0.18, 0.9]);
-        let frac = (health / 100.0).clamp(0.0, 1.0);
-        let fill_col = if health > 60.0 {
+        let bar_health = self.health_shown;
+        let frac = (bar_health / 100.0).clamp(0.0, 1.0);
+        let fill_col = if bar_health > 60.0 {
             [0.2, 0.8, 0.3, 0.95]
-        } else if health > 30.0 {
+        } else if bar_health > 30.0 {
             [0.85, 0.75, 0.2, 0.95]
         } else {
             [0.85, 0.2, 0.2, 0.95]
         };
         self.hud.rect(bx, by, bar_w * frac, bar_h, fill_col);
         let label = format!("HP {:.0}", health);
-        self.hud.text(bx + 4.0 * px, by + 3.0 * px, px, [1.0, 1.0, 1.0, 1.0], &label);
+        self.hud.text(
+            bx + 4.0 * px,
+            by + 3.0 * px,
+            px,
+            [1.0, 1.0, 1.0, 1.0],
+            &label,
+        );
+
+        // Feed de conexión/desconexión, encima de la barra de vida. Se
+        // muestran los últimos cinco avisos y el más reciente queda abajo.
+        if !notices.is_empty() {
+            let shown: Vec<&(String, f32)> = notices.iter().rev().take(5).collect();
+            let line_h = 9.0 * px;
+            for (i, (text, ttl)) in shown.iter().rev().enumerate() {
+                let alpha = (ttl / 0.6).clamp(0.0, 1.0);
+                let y = (by - 10.0 * px - (shown.len() - i) as f32 * line_h).round();
+                let color = [0.92, 0.95, 1.0, alpha];
+                let shadow = [0.0, 0.0, 0.0, 0.65 * alpha];
+                self.hud.text(bx + px, y + px, px, shadow, text);
+                self.hud.text(bx, y, px, color, text);
+            }
+        }
 
         if let Err(err) = self.hud.draw(gl) {
             log::error!("no se pudo dibujar el HUD: {err}");
         }
     }
 
-    pub fn draw_death_overlay(&mut self, gl: &glow::Context, width: u32, height: u32, revive_allowed: bool, countdown: i32) {
+    pub fn draw_death_overlay(
+        &mut self,
+        gl: &glow::Context,
+        width: u32,
+        height: u32,
+        revive_allowed: bool,
+        countdown: i32,
+    ) {
         let (w, h) = (width as f32, height as f32);
         unsafe {
             gl.enable(glow::BLEND);
@@ -675,21 +1778,34 @@ void main() {
         }
         self.hud.begin(w, h);
         let px = self.hud.scale();
+        let mpx = px.max(2.0);
         let bar_h = (h * 0.12).round().max(1.0);
         self.hud.rect(0.0, 0.0, w, bar_h, [0.0, 0.0, 0.0, 1.0]);
-        self.hud.rect(0.0, h - bar_h, w, bar_h, [0.0, 0.0, 0.0, 1.0]);
+        self.hud
+            .rect(0.0, h - bar_h, w, bar_h, [0.0, 0.0, 0.0, 1.0]);
 
         if revive_allowed {
-            let text = format!("Pulsa Cualquer tecla para revivir. ({}s) <-- AUTO", countdown);
-            let text_px = px * 1.5;
-            let tw = text.len() as f32 * 6.0 * text_px;
-            let x = (w - tw) * 0.5;
-            let y = h * 0.5 - (7.0 * text_px) * 0.5;
-            self.hud.text(x, y, text_px, [1.0, 1.0, 1.0, 1.0], &text);
+            let text = format!("PULSA CUALQUIER TECLA PARA REVIVIR ({}s) - AUTO", countdown);
+            let text_px = mpx.min(self.hud.text_pixel_to_fit((w - 32.0).max(1.0), &text));
+            let text_w = self.hud.text_width(text_px, &text);
+            let x = ((w - text_w) * 0.5).round();
+            let y = (h * 0.5 - (7.0 * text_px) * 0.5).round();
+            // Banda oscura para que el aviso se lea sobre cualquier fondo.
+            self.hud.rect(
+                0.0,
+                (y - 10.0).max(0.0),
+                w,
+                (7.0 * text_px + 20.0).min(h),
+                [0.0, 0.0, 0.0, 0.6],
+            );
+            self.hud
+                .text_shadow(x, y, text_px, [1.0, 1.0, 1.0, 1.0], &text);
         }
 
         let _ = self.hud.draw(gl);
-        unsafe { gl.disable(glow::BLEND); }
+        unsafe {
+            gl.disable(glow::BLEND);
+        }
     }
 
     fn draw_minimap(
@@ -702,87 +1818,111 @@ void main() {
         server_mode: GameMode,
     ) {
         let (w, h) = (width as f32, height as f32);
-        self.hud.begin(w, h);
+        let scale = self.hud.scale();
+        let size = (128.0 * scale).round().max(1.0);
+        // Margen extra: el panel nunca toca el borde ni invade el resto de la
+        // pantalla, y el recorte del mapa queda dentro del marco.
+        let margin = 8.0 * scale;
+        let avail_x = (w - size - margin * 2.0).max(0.0);
+        let avail_y = (h - size - margin * 2.0).max(0.0);
+        let mx = (margin + settings.minimap_x.clamp(0.0, 1.0) * avail_x).round();
+        let my = (margin + settings.minimap_y.clamp(0.0, 1.0) * avail_y).round();
+
         unsafe {
             gl.enable(glow::BLEND);
             gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
         }
-        let scale = self.hud.scale();
-        let size = (128.0 * scale).round().max(1.0);
-        let avail_x = (w - size).max(0.0);
-        let avail_y = (h - size).max(0.0);
-        let mx = (settings.minimap_x.clamp(0.0, 1.0) * avail_x).round();
-        let my = (settings.minimap_y.clamp(0.0, 1.0) * avail_y).round();
 
-        // Panel de fondo.
-        self.hud.rect(mx, my, size, size, [0.05, 0.08, 0.12, 0.85]);
-        // Borde.
+        // Marco (sin recorte): fondo y borde.
+        self.hud.begin(w, h);
+        self.hud.rect(mx, my, size, size, [0.05, 0.08, 0.12, 0.9]);
         let b = scale.max(1.0);
-        self.hud.rect(mx, my, size, b, [0.8, 0.85, 0.95, 0.9]);
-        self.hud.rect(mx, my + size - b, size, b, [0.8, 0.85, 0.95, 0.9]);
-        self.hud.rect(mx, my, b, size, [0.8, 0.85, 0.95, 0.9]);
-        self.hud.rect(mx + size - b, my, b, size, [0.8, 0.85, 0.95, 0.9]);
+        let border = [0.8, 0.85, 0.95, 0.9];
+        self.hud.rect(mx, my, size, b, border);
+        self.hud.rect(mx, my + size - b, size, b, border);
+        self.hud.rect(mx, my, b, size, border);
+        self.hud.rect(mx + size - b, my, b, size, border);
+        if let Err(e) = self.hud.draw(gl) {
+            log::error!("minimapa marco: {e}");
+        }
 
-        // Terreno visto desde arriba: bloques solidos.
+        // Contenido rotado y recortado al cuadrado interior. La flecha queda
+        // fija en el centro apuntando arriba; el mundo se traslada por la
+        // posición del jugador y gira por su yaw.
+        let inset = b.max(1.0);
+        let sx = (mx + inset).round() as i32;
+        let sy = (h - my - size + inset).round() as i32;
+        let ss = (size - inset * 2.0).round().max(1.0) as i32;
+        unsafe {
+            gl.enable(glow::SCISSOR_TEST);
+            gl.scissor(sx, sy.max(0), ss, ss);
+        }
+        self.hud.begin(w, h);
+        let cx = mx + size * 0.5;
+        let cy = my + size * 0.5;
+        // 26 bloques de ancho visible: suficiente para orientarse sin que los
+        // bloques del mapa de prueba queden como motas.
+        let blocks_wide = 26.0;
+        let world_scale = size / blocks_wide;
+        let yaw = view.yaw_deg.to_radians();
+        let (sin_yaw, cos_yaw) = yaw.sin_cos();
+        let map_point = |x: f32, z: f32| -> [f32; 2] {
+            let rx = x - view.feet.x;
+            let rz = z - view.feet.z;
+            [
+                cx + (rx * cos_yaw - rz * sin_yaw) * world_scale,
+                cy + (rx * sin_yaw + rz * cos_yaw) * world_scale,
+            ]
+        };
+
         let floor = &self.world_data.floor;
-        let span_x = (floor.max.x - floor.min.x).max(0.001);
-        let span_z = (floor.max.y - floor.min.y).max(0.001);
+        self.hud.quad(
+            [
+                map_point(floor.min.x, floor.min.y),
+                map_point(floor.max.x, floor.min.y),
+                map_point(floor.max.x, floor.max.y),
+                map_point(floor.min.x, floor.max.y),
+            ],
+            [0.30, 0.42, 0.25, 0.96],
+        );
+        for hole in &floor.holes {
+            self.hud.quad(
+                [
+                    map_point(hole.min.x, hole.min.y),
+                    map_point(hole.max.x, hole.min.y),
+                    map_point(hole.max.x, hole.max.y),
+                    map_point(hole.min.x, hole.max.y),
+                ],
+                [0.05, 0.08, 0.12, 0.98],
+            );
+        }
         for block in &self.world_data.blocks {
-            let x0 = block.min.x;
-            let x1 = block.max.x;
-            let z0 = block.min.z;
-            let z1 = block.max.z;
-            let px0 = mx + ((x0 - floor.min.x) / span_x) * size;
-            let py0 = my + ((z0 - floor.min.y) / span_z) * size;
-            let px1 = mx + ((x1 - floor.min.x) / span_x) * size;
-            let py1 = my + ((z1 - floor.min.y) / span_z) * size;
             let t = block.material.tint();
-            let col = [t[0], t[1], t[2], 0.95];
-            self.hud.rect(
-                px0,
-                py0,
-                (px1 - px0).max(1.0),
-                (py1 - py0).max(1.0),
-                col,
+            self.hud.quad(
+                [
+                    map_point(block.min.x, block.min.z),
+                    map_point(block.max.x, block.min.z),
+                    map_point(block.max.x, block.max.z),
+                    map_point(block.min.x, block.max.z),
+                ],
+                [t[0], t[1], t[2], 0.98],
             );
         }
 
-        // Jugador: posicion y direccion.
-        let p = view.feet;
-        let pcx = mx + ((p.x - floor.min.x) / span_x) * size;
-        let pcy = my + ((p.z - floor.min.y) / span_z) * size;
-        let yaw = view.yaw_deg.to_radians();
-        let fx = -yaw.sin();
-        let fy = -yaw.cos();
-        let len = size * 0.20;
-        let thickness = (2.0 * scale).max(1.0);
-        let arrow_col = [1.0, 0.9, 0.3, 1.0];
+        // Flecha del jugador: siempre centrada y apuntando hacia arriba.
+        let len = (size * 0.17).max(12.0 * scale);
+        let half_w = len * 0.52;
+        let tip = [cx, cy - len * 0.55];
+        let left = [cx + half_w, cy + len * 0.45];
+        let notch = [cx, cy + len * 0.10];
+        let right = [cx - half_w, cy + len * 0.45];
+        let cursor = [tip, left, notch, right];
+        let outline =
+            cursor.map(|point| [cx + (point[0] - cx) * 1.28, cy + (point[1] - cy) * 1.28]);
+        self.hud.quad(outline, [0.02, 0.03, 0.05, 0.92]);
+        self.hud.quad(cursor, [1.0, 0.9, 0.3, 1.0]);
 
-        // Linea del mango.
-        let tail_x = pcx - fx * len * 0.6;
-        let tail_y = pcy - fy * len * 0.6;
-        let tip_x = pcx + fx * len;
-        let tip_y = pcy + fy * len;
-        draw_minimap_line(&mut self.hud, tail_x, tail_y, tip_x, tip_y, thickness, arrow_col);
-
-        // Punta.
-        let head_len = len * 0.45;
-        let perp_x = -fy;
-        let perp_y = fx;
-        let base_x = tip_x - fx * head_len;
-        let base_y = tip_y - fy * head_len;
-        let left_x = base_x + perp_x * (head_len * 0.5);
-        let left_y = base_y + perp_y * (head_len * 0.5);
-        let right_x = base_x - perp_x * (head_len * 0.5);
-        let right_y = base_y - perp_y * (head_len * 0.5);
-        draw_minimap_line(&mut self.hud, tip_x, tip_y, left_x, left_y, thickness, arrow_col);
-        draw_minimap_line(&mut self.hud, tip_x, tip_y, right_x, right_y, thickness, arrow_col);
-
-        // Punto del jugador.
-        let dot = (3.0 * scale).max(2.0);
-        self.hud.rect(pcx - dot * 0.5, pcy - dot * 0.5, dot, dot, [1.0, 1.0, 1.0, 1.0]);
-
-        // Indicadores de equipo (placeholder).
+        // Indicadores de equipo (placeholder) dentro del área recortada.
         if server_mode == GameMode::Teams {
             let colors = [[1.0, 0.25, 0.25, 0.95], [0.25, 0.45, 1.0, 0.95]];
             for (i, c) in colors.iter().enumerate() {
@@ -796,10 +1936,19 @@ void main() {
         if let Err(e) = self.hud.draw(gl) {
             log::error!("minimapa: {e}");
         }
-        unsafe { gl.disable(glow::BLEND); }
+        unsafe {
+            gl.disable(glow::SCISSOR_TEST);
+            gl.disable(glow::BLEND);
+        }
     }
 
-    fn draw_scoreboard(&mut self, gl: &glow::Context, width: u32, height: u32, health: f32) {
+    fn draw_scoreboard(
+        &mut self,
+        gl: &glow::Context,
+        width: u32,
+        height: u32,
+        data: &ScoreboardData<'_>,
+    ) {
         unsafe {
             gl.enable(glow::BLEND);
             gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
@@ -807,26 +1956,409 @@ void main() {
         let (w, h) = (width as f32, height as f32);
         self.hud.begin(w, h);
         let px = self.hud.scale();
-        let panel_w = 360.0 * px;
-        let panel_h = 120.0 * px;
-        let bx = (w - panel_w) * 0.5;
-        let by = (h - panel_h) * 0.5;
-        self.hud.rect(bx, by, panel_w, panel_h, [0.05, 0.08, 0.12, 0.85]);
-        let title = "SCOREBOARD";
-        let tw = title.len() as f32 * 6.0 * px * 1.5;
-        self.hud.text(bx + (panel_w - tw) * 0.5, by + 8.0 * px, px * 1.5, [0.9, 0.95, 1.0, 1.0], title);
-        // header
-        self.hud.text(bx + 12.0 * px, by + 32.0 * px, px, [0.7, 0.75, 0.85, 1.0], "Jugador");
-        self.hud.text(bx + 180.0 * px, by + 32.0 * px, px, [0.7, 0.75, 0.85, 1.0], "Vida");
-        self.hud.text(bx + 260.0 * px, by + 32.0 * px, px, [0.7, 0.75, 0.85, 1.0], "Ping");
-        // row local
-        self.hud.text(bx + 12.0 * px, by + 52.0 * px, px, [1.0, 1.0, 1.0, 1.0], "Jugador");
-        let hp = format!("{:.0}", health);
-        self.hud.text(bx + 180.0 * px, by + 52.0 * px, px, [1.0, 1.0, 1.0, 1.0], &hp);
-        self.hud.text(bx + 260.0 * px, by + 52.0 * px, px, [1.0, 1.0, 1.0, 1.0], "--");
+        let mpx = px.max(2.0);
+        // Fuente menor que el resto del HUD: en TAB caben más filas y el
+        // nombre de 16 caracteres no obliga a encoger la tabla entera.
+        let row_px = (px * 0.8).round().max(1.0);
+        let row_h = (row_px * 8.0 + 10.0 * px).max(20.0 * px);
+        let panel_w = (740.0 * px).min((w - 24.0 * px).max(1.0));
+        let max_rows = (((h * 0.82 - 50.0 * px) / row_h).floor() as usize).max(1);
+
+        let mut rows: Vec<&NetPlayerState> = data.players.iter().collect();
+        rows.sort_by(|a, b| {
+            b.kills
+                .cmp(&a.kills)
+                .then(a.deaths.cmp(&b.deaths))
+                .then(a.ping_ms.cmp(&b.ping_ms))
+                .then(a.name.cmp(&b.name))
+        });
+        let my_row = data
+            .my_id
+            .and_then(|id| rows.iter().find(|p| p.id == id).copied());
+        let total_rows = rows.len().max(1);
+        let truncated = rows.len() > max_rows;
+        if truncated {
+            rows.truncate(max_rows);
+            // El jugador local siempre debe verse en su propia tabla, aunque
+            // esté último por K/D; sustituye la última fila visible.
+            if let Some(me) = my_row {
+                if !rows.iter().any(|p| p.id == me.id) {
+                    if let Some(last) = rows.last_mut() {
+                        *last = me;
+                    }
+                }
+            }
+        }
+        let offline_row;
+        if rows.is_empty() {
+            offline_row = NetPlayerState {
+                id: 0,
+                name: data.my_name.to_string(),
+                pos: glam::Vec3::ZERO,
+                vel: glam::Vec3::ZERO,
+                yaw: 0.0,
+                pitch: 0.0,
+                movement: Default::default(),
+                eye_height: 1.62,
+                health: data.my_health,
+                ping_ms: data.my_ping,
+                kills: 0,
+                deaths: 0,
+                team: Default::default(),
+            };
+            rows.push(&offline_row);
+        }
+
+        let panel_h = 50.0 * px + rows.len() as f32 * row_h + 8.0 * px;
+        let bx = ((w - panel_w) * 0.5).round();
+        let by = ((h - panel_h) * 0.5).round();
+        self.hud
+            .rect(bx, by, panel_w, panel_h, [0.04, 0.06, 0.09, 0.92]);
+        self.hud
+            .rect(bx, by, panel_w, 2.0 * px.max(1.0), [0.55, 0.62, 0.75, 0.9]);
+
+        let title = if truncated {
+            format!("JUGADORES  ({total_rows}, TAB)")
+        } else {
+            format!("JUGADORES  ({total_rows})")
+        };
+        let tw = self.hud.text_width(mpx, &title);
+        self.hud.text_shadow(
+            (bx + (panel_w - tw) * 0.5).round(),
+            (by + 10.0 * px).round(),
+            mpx,
+            [0.92, 0.95, 1.0, 1.0],
+            &title,
+        );
+
+        let inner = (panel_w - 28.0 * px).max(20.0);
+        let name_w = inner * 0.42;
+        let team_w = inner * 0.11;
+        let kd_w = inner * 0.15;
+        let state_w = inner * 0.18;
+        let ping_w = (inner - name_w - team_w - kd_w - state_w).max(20.0);
+        let name_x = bx + 14.0 * px;
+        let team_x = name_x + name_w;
+        let kd_x = team_x + team_w;
+        let state_x = kd_x + kd_w;
+        let ping_x = state_x + state_w;
+
+        let header_y = (by + 34.0 * px).round();
+        let head_col = [0.65, 0.72, 0.85, 1.0];
+        self.hud
+            .text_shadow(name_x, header_y, row_px, head_col, "NOMBRE");
+        self.hud
+            .text_shadow(team_x, header_y, row_px, head_col, "EQ");
+        self.hud
+            .text_shadow(kd_x, header_y, row_px, head_col, "K/D");
+        self.hud
+            .text_shadow(state_x, header_y, row_px, head_col, "ESTADO");
+        self.hud
+            .text_shadow(ping_x, header_y, row_px, head_col, "PING");
+
+        let rows_y = (by + 48.0 * px).round();
+        for (i, p) in rows.iter().enumerate() {
+            let ry = rows_y + i as f32 * row_h;
+            // El fallback offline (id 0) también es "yo": resáltalo como tal.
+            let is_me =
+                data.my_id == Some(p.id) || (data.my_id.is_none() && p.id == 0 && rows.len() == 1);
+            let bg = if is_me {
+                [0.18, 0.27, 0.42, 0.95]
+            } else if i % 2 == 0 {
+                [0.10, 0.13, 0.18, 0.88]
+            } else {
+                [0.07, 0.09, 0.13, 0.88]
+            };
+            self.hud
+                .rect(bx + 8.0 * px, ry, panel_w - 16.0 * px, row_h, bg);
+
+            let text_y = (ry + (row_h - 7.0 * row_px) * 0.5).round();
+            let name = if p.name.is_empty() {
+                data.my_name
+            } else {
+                p.name.as_str()
+            };
+            let name_col = if is_me {
+                [1.0, 0.9, 0.45, 1.0]
+            } else {
+                p.team.color()
+            };
+            let npx = self
+                .hud
+                .text_pixel_to_fit(name_w - 6.0 * px, name)
+                .min(row_px);
+            let label = if is_me {
+                format!("> {name}")
+            } else {
+                name.to_string()
+            };
+            self.hud.text_shadow(name_x, text_y, npx, name_col, &label);
+
+            self.hud
+                .text_shadow(team_x, text_y, row_px, p.team.color(), p.team.label());
+
+            let kd = format!("{}/{}", p.kills, p.deaths);
+            let kd_px = self.hud.text_pixel_to_fit(kd_w - 4.0 * px, &kd).min(row_px);
+            self.hud
+                .text_shadow(kd_x, text_y, kd_px, [0.9, 0.92, 1.0, 1.0], &kd);
+
+            let (state, state_col) = if p.health > 0.0 {
+                ("VIVO", [0.5, 0.95, 0.6, 1.0])
+            } else {
+                ("MUERTO", [1.0, 0.5, 0.45, 1.0])
+            };
+            self.hud
+                .text_shadow(state_x, text_y, row_px, state_col, state);
+
+            let ping = if is_me && p.ping_ms == 0 {
+                data.my_ping
+            } else {
+                p.ping_ms
+            };
+            let ping_text = if ping == 0 {
+                "--".to_string()
+            } else {
+                format!("{ping} MS")
+            };
+            let ping_px = self
+                .hud
+                .text_pixel_to_fit(ping_w - 2.0 * px, &ping_text)
+                .min(row_px);
+            let ping_col = if ping == 0 {
+                [0.6, 0.65, 0.7, 1.0]
+            } else if ping < 80 {
+                [0.5, 0.95, 0.6, 1.0]
+            } else if ping < 160 {
+                [0.95, 0.9, 0.45, 1.0]
+            } else {
+                [1.0, 0.55, 0.45, 1.0]
+            };
+            self.hud
+                .text_shadow(ping_x, text_y, ping_px, ping_col, &ping_text);
+        }
+
         let _ = self.hud.draw(gl);
-        unsafe { gl.disable(glow::BLEND); }
+        unsafe {
+            gl.disable(glow::BLEND);
+        }
     }
+    /// Mapa completo (M): terreno estático visto desde arriba, marcadores en
+    /// su posición real y botones de zoom/salida. Sustituye al minimapa
+    /// mientras está abierto.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_full_map(
+        &mut self,
+        gl: &glow::Context,
+        width: u32,
+        height: u32,
+        view: &PlayerView,
+        players: &[NetPlayerState],
+        my_id: Option<u32>,
+        zoom: f32,
+        mouse: (f32, f32),
+        clicked: bool,
+    ) -> MapAction {
+        let (w, h) = (width as f32, height as f32);
+        let px = self.hud.scale();
+        let mpx = px.max(2.0);
+        let side = (h * 0.66).min(w * 0.82).max(120.0);
+        let map_x = ((w - side) * 0.5).round();
+        let map_y = ((h - side) * 0.42).max(42.0 * px).round();
+        let b = 2.0 * px.max(1.0);
+
+        unsafe {
+            gl.enable(glow::BLEND);
+            gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
+        }
+        self.hud.begin(w, h);
+        self.hud.rect(0.0, 0.0, w, h, [0.015, 0.025, 0.045, 0.9]);
+        self.hud.rect(
+            map_x - b,
+            map_y - b,
+            side + b * 2.0,
+            side + b * 2.0,
+            [0.55, 0.62, 0.75, 0.95],
+        );
+        self.hud
+            .rect(map_x, map_y, side, side, [0.035, 0.06, 0.09, 1.0]);
+
+        let title = format!("MAPA COMPLETO   X{zoom:.1}");
+        let tw = self.hud.text_width(mpx, &title);
+        self.hud.text_shadow(
+            ((w - tw) * 0.5).round(),
+            (10.0 * px).round(),
+            mpx,
+            [0.92, 0.95, 1.0, 1.0],
+            &title,
+        );
+
+        // Botones anclados bajo el mapa, siempre dentro de la pantalla.
+        let gap = 10.0 * px;
+        let btn_h = (36.0 * px).max(24.0);
+        let btn_w = (((w - 48.0 * px - gap * 2.0) / 3.0).min(190.0 * px)).max(54.0);
+        let row_w = btn_w * 3.0 + gap * 2.0;
+        let row_x = ((w - row_w) * 0.5).round();
+        let row_y = ((map_y + side + 12.0 * px).min(h - 10.0 * px - btn_h)).max(map_y + side);
+        let labels = ["ACERCAR +", "ALEJAR -", "SALIR (M)"];
+        let mut action = MapAction::None;
+        for (i, label) in labels.iter().enumerate() {
+            let bx = row_x + i as f32 * (btn_w + gap);
+            let hover = mouse.0 >= bx
+                && mouse.0 <= bx + btn_w
+                && mouse.1 >= row_y
+                && mouse.1 <= row_y + btn_h;
+            let col = if hover {
+                [0.46, 0.47, 0.5, 0.98]
+            } else {
+                [0.24, 0.25, 0.28, 0.96]
+            };
+            self.hud.rect(bx, row_y, btn_w, btn_h, col);
+            self.hud
+                .rect(bx, row_y, btn_w, 2.0 * px, [0.68, 0.68, 0.70, 0.95]);
+            let lpx = self
+                .hud
+                .text_pixel_to_fit(btn_w - 8.0 * px, label)
+                .min(px.max(1.0));
+            let lw = self.hud.text_width(lpx, label);
+            self.hud.text_shadow(
+                (bx + (btn_w - lw) * 0.5).round(),
+                (row_y + btn_h * 0.5 - 3.5 * lpx).round(),
+                lpx,
+                [1.0, 1.0, 1.0, 1.0],
+                label,
+            );
+            if clicked && hover {
+                action = match i {
+                    0 => MapAction::ZoomIn,
+                    1 => MapAction::ZoomOut,
+                    _ => MapAction::Close,
+                };
+            }
+        }
+        if let Err(e) = self.hud.draw(gl) {
+            log::error!("mapa: {e}");
+        }
+
+        // Contenido recortado al interior del marco.
+        let sx = (map_x + b).round() as i32;
+        let sy = (h - map_y - side + b).round() as i32;
+        let ss = (side - b * 2.0).round().max(1.0) as i32;
+        unsafe {
+            gl.enable(glow::SCISSOR_TEST);
+            gl.scissor(sx, sy.max(0), ss, ss);
+        }
+        self.hud.begin(w, h);
+        let floor = &self.world_data.floor;
+        let span = (floor.max.x - floor.min.x)
+            .max(floor.max.y - floor.min.y)
+            .max(0.001);
+        let world_scale = (side - b * 4.0) / span * zoom.clamp(1.0, 3.0);
+        let world_center = (floor.min + floor.max) * 0.5;
+        let map_cx = map_x + side * 0.5;
+        let map_cy = map_y + side * 0.5;
+        let map_point = |x: f32, z: f32| -> [f32; 2] {
+            [
+                map_cx + (x - world_center.x) * world_scale,
+                map_cy + (z - world_center.y) * world_scale,
+            ]
+        };
+
+        self.hud.quad(
+            [
+                map_point(floor.min.x, floor.min.y),
+                map_point(floor.max.x, floor.min.y),
+                map_point(floor.max.x, floor.max.y),
+                map_point(floor.min.x, floor.max.y),
+            ],
+            [0.30, 0.42, 0.25, 1.0],
+        );
+        for hole in &floor.holes {
+            self.hud.quad(
+                [
+                    map_point(hole.min.x, hole.min.y),
+                    map_point(hole.max.x, hole.min.y),
+                    map_point(hole.max.x, hole.max.y),
+                    map_point(hole.min.x, hole.max.y),
+                ],
+                [0.04, 0.07, 0.1, 1.0],
+            );
+        }
+        for block in &self.world_data.blocks {
+            let t = block.material.tint();
+            self.hud.quad(
+                [
+                    map_point(block.min.x, block.min.z),
+                    map_point(block.max.x, block.min.z),
+                    map_point(block.max.x, block.max.z),
+                    map_point(block.min.x, block.max.z),
+                ],
+                [t[0], t[1], t[2], 1.0],
+            );
+        }
+
+        // Marcadores: el local es la flecha amarilla orientada; los remotos
+        // son puntos del color de su equipo (o grises si están muertos).
+        for p in players {
+            let [mxp, myp] = map_point(p.pos.x, p.pos.z);
+            if Some(p.id) == my_id {
+                let yaw = p.yaw.to_radians();
+                let fx = -yaw.sin();
+                let fy = -yaw.cos();
+                let pxp = -fy;
+                let pyp = fx;
+                let len = (12.0 * px).max(7.0);
+                let tip = [mxp + fx * len * 0.6, myp + fy * len * 0.6];
+                let left = [
+                    mxp - fx * len * 0.4 + pxp * len * 0.42,
+                    myp - fy * len * 0.4 + pyp * len * 0.42,
+                ];
+                let right = [
+                    mxp - fx * len * 0.4 - pxp * len * 0.42,
+                    myp - fy * len * 0.4 - pyp * len * 0.42,
+                ];
+                self.hud
+                    .triangle([mxp, myp - len * 0.1], tip, left, [0.02, 0.03, 0.05, 0.95]);
+                self.hud
+                    .triangle([mxp, myp - len * 0.1], right, tip, [0.02, 0.03, 0.05, 0.95]);
+                self.hud
+                    .triangle([mxp, myp - len * 0.1], tip, left, [1.0, 0.9, 0.3, 1.0]);
+                self.hud
+                    .triangle([mxp, myp - len * 0.1], right, tip, [1.0, 0.9, 0.3, 1.0]);
+            } else {
+                let d = (4.0 * px).max(3.0);
+                let color = if p.health <= 0.0 {
+                    [0.45, 0.47, 0.5, 0.95]
+                } else {
+                    p.team.color()
+                };
+                self.hud.rect(mxp - d * 0.5, myp - d * 0.5, d, d, color);
+            }
+        }
+
+        // La vista se usa para mantener el marcador local aunque el snapshot
+        // aún no haya llegado (por ejemplo, justo al abrir el mapa).
+        if players.is_empty() {
+            let [mxp, myp] = map_point(view.feet.x, view.feet.z);
+            let len = (12.0 * px).max(7.0);
+            self.hud.triangle(
+                [mxp, myp - len * 0.6],
+                [mxp + len * 0.45, myp + len * 0.4],
+                [mxp - len * 0.45, myp + len * 0.4],
+                [1.0, 0.9, 0.3, 1.0],
+            );
+        }
+
+        if let Err(e) = self.hud.draw(gl) {
+            log::error!("mapa terreno: {e}");
+        }
+        unsafe {
+            gl.disable(glow::SCISSOR_TEST);
+            gl.disable(glow::BLEND);
+        }
+        action
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn draw_find_server(
         &mut self,
         gl: &glow::Context,
@@ -834,10 +2366,13 @@ void main() {
         height: u32,
         mouse: (f32, f32),
         clicked: bool,
-        servers: &mut Vec<(String, std::net::SocketAddr)>,
+        servers: &[crate::net::LanServer],
         selected: &mut usize,
-        direct: &mut String,
+        text_fields: &mut TextFields,
+        scanning: bool,
+        notice: Option<&str>,
     ) -> MenuAction {
+        text_fields.clear_layouts();
         let hud = &mut self.hud;
         hud.begin(width as f32, height as f32);
         unsafe {
@@ -845,108 +2380,467 @@ void main() {
             gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
         }
         let px = hud.scale();
+        let mpx = px.max(2.0);
         let (w, h) = (width as f32, height as f32);
-        let cx = w * 0.5;
+        let cx = (w * 0.5).round();
+        hud.rect(0.0, 0.0, w, h, [0.02, 0.03, 0.06, 0.78]);
 
         let title = "BUSCAR SERVIDOR";
-        let tw = title.len() as f32 * 6.0 * px * 2.0;
-        hud.text(cx - tw * 0.5, h * 0.12, px * 2.0, [0.9, 0.95, 1.0, 1.0], title);
+        let title_px = mpx * 2.0;
+        centered_shadow(hud, cx, h * 0.10, title_px, [0.9, 0.95, 1.0, 1.0], title);
+        if let Some(message) = notice {
+            let npx = hud
+                .text_pixel_to_fit((w - 32.0 * px).max(1.0), message)
+                .min(mpx);
+            centered_shadow(
+                hud,
+                cx,
+                (h * 0.10 + title_px * 9.0 + 8.0 * px).round(),
+                npx,
+                [1.0, 0.45, 0.4, 1.0],
+                message,
+            );
+        }
 
         let mut action = MenuAction::None;
         let list_w = 520.0 * px;
-        let lx = cx - list_w * 0.5;
-        let row_h = 36.0 * px;
+        let lx = (cx - list_w * 0.5).round();
+        let row_h = 38.0 * px;
         let row_gap = 6.0 * px;
-        let start_y = h * 0.22;
-        let max_rows = 8usize;
+        let btn_w = 200.0 * px;
+        let btn_h = 40.0 * px;
+        let gap = 12.0 * px;
+
+        // Todo se ancla desde abajo: la lista se recorta al espacio real y
+        // nunca deja los botones fuera de pantalla.
+        let back_y = (h - 12.0 * px - btn_h).max(0.0);
+        let by = (back_y - gap - btn_h).max(0.0);
+        let direct_y = (by - gap - row_h).max(0.0);
+        let start_y = (h * 0.20).round();
+        let list_bottom = (direct_y - 10.0 * px).max(start_y + row_h);
+        let max_rows = (((list_bottom - start_y) / (row_h + row_gap)).floor() as usize).clamp(1, 8);
         let n = servers.len().min(max_rows);
 
         // Server list
         if servers.is_empty() {
-            hud.text(lx, start_y, px * 1.2, [0.7, 0.7, 0.7, 1.0], "Sin servidores. Pulsa BUSCAR LAN.");
+            let message = if scanning {
+                "Buscando servidores en la LAN..."
+            } else {
+                "Sin servidores. Pulsa BUSCAR LAN."
+            };
+            hud.text_shadow(lx, start_y, mpx, [0.7, 0.7, 0.7, 1.0], message);
         }
-        for i in 0..n {
+        for (i, server) in servers.iter().enumerate().take(n) {
             let ry = start_y + i as f32 * (row_h + row_gap);
-            let hover = mouse.0 >= lx && mouse.0 <= lx + list_w && mouse.1 >= ry && mouse.1 <= ry + row_h;
+            let hover =
+                mouse.0 >= lx && mouse.0 <= lx + list_w && mouse.1 >= ry && mouse.1 <= ry + row_h;
             if clicked && hover {
                 *selected = i;
             }
-            let bg = if i == *selected { [0.25, 0.35, 0.55, 0.9] } else { [0.12, 0.16, 0.22, 0.85] };
+            let bg = if i == *selected {
+                [0.25, 0.35, 0.55, 0.9]
+            } else {
+                [0.12, 0.16, 0.22, 0.85]
+            };
             hud.rect(lx, ry, list_w, row_h, bg);
-            let label = format!("{}  -  {}", servers[i].0, servers[i].1);
-            hud.text(lx + 10.0 * px, ry + row_h * 0.28, px * 1.1, [0.9, 0.95, 1.0, 1.0], &label);
+            let name_line = format!("{}  -  {}", server.name, server.addr);
+            let name_px = hud
+                .text_pixel_to_fit(list_w - 20.0 * px, &name_line)
+                .min(mpx);
+            hud.text_shadow(
+                lx + 10.0 * px,
+                (ry + 5.0 * px).round(),
+                name_px,
+                [0.9, 0.95, 1.0, 1.0],
+                &name_line,
+            );
+            let meta = server.meta();
+            let meta_px = hud.text_pixel_to_fit(list_w - 20.0 * px, &meta).min(mpx);
+            hud.text_shadow(
+                lx + 10.0 * px,
+                (ry + 21.0 * px).round(),
+                meta_px,
+                [0.65, 0.8, 0.9, 1.0],
+                &meta,
+            );
         }
 
         // Direct IP row
         let direct_idx = servers.len();
-        let direct_y = start_y + n as f32 * (row_h + row_gap) + 8.0 * px;
-        let direct_hover = mouse.0 >= lx && mouse.0 <= lx + list_w && mouse.1 >= direct_y && mouse.1 <= direct_y + row_h;
+        let direct_hover = mouse.0 >= lx
+            && mouse.0 <= lx + list_w
+            && mouse.1 >= direct_y
+            && mouse.1 <= direct_y + row_h;
         if clicked && direct_hover {
             *selected = direct_idx;
+            text_fields.focus(TextFieldId::FindDirect);
         }
-        let dbg = if *selected == direct_idx { [0.25, 0.35, 0.55, 0.9] } else { [0.12, 0.16, 0.22, 0.85] };
+        let dbg = if *selected == direct_idx {
+            [0.25, 0.35, 0.55, 0.9]
+        } else {
+            [0.12, 0.16, 0.22, 0.85]
+        };
         hud.rect(lx, direct_y, list_w, row_h, dbg);
-        let dlabel = if direct.is_empty() { "IP:puerto directo (ej. 127.0.0.1:27015)".to_string() } else { format!("IP:puerto: {}", direct) };
-        hud.text(lx + 10.0 * px, direct_y + row_h * 0.28, px * 1.1, [1.0, 0.9, 0.5, 1.0], &dlabel);
+        let dlabel = "IP:PUERTO";
+        let dlabel_px = px.min(hud.text_pixel_to_fit(84.0 * px, dlabel));
+        hud.text_shadow(
+            lx + 10.0 * px,
+            (direct_y + row_h * 0.5 - 3.5 * dlabel_px).round(),
+            dlabel_px,
+            [0.72, 0.78, 0.88, 1.0],
+            dlabel,
+        );
+        let direct_id = TextFieldId::FindDirect;
+        let direct_focused = text_fields.focused() == Some(direct_id);
+        let direct_input = text_fields.get_mut(direct_id);
+        draw_text_input(
+            hud,
+            direct_input,
+            lx + 92.0 * px,
+            (direct_y + row_h * 0.5 - 4.5 * mpx).round(),
+            (list_w - 102.0 * px).max(40.0),
+            mpx,
+            direct_focused,
+            [1.0, 0.9, 0.5, 1.0],
+            "127.0.0.1:27015",
+        );
 
-        // Buttons
-        let btn_w = 200.0 * px;
-        let btn_h = 40.0 * px;
-        let gap = 12.0 * px;
-        let by = direct_y + row_h + 16.0 * px;
         // Scan
-        let sx = cx - btn_w - gap * 0.5;
-        let scan_hover = mouse.0 >= sx && mouse.0 <= sx + btn_w && mouse.1 >= by && mouse.1 <= by + btn_h;
-        hud.rect(sx, by, btn_w, btn_h, if scan_hover { [0.3, 0.5, 0.8, 0.9] } else { [0.15, 0.2, 0.3, 0.8] });
-        let sl = "BUSCAR LAN";
-        let slw = sl.len() as f32 * 6.0 * px * 1.3;
-        hud.text(sx + (btn_w - slw) * 0.5, by + btn_h * 0.3, px * 1.3, [1.0, 1.0, 1.0, 1.0], sl);
-        if clicked && scan_hover {
+        let sx = (cx - btn_w - gap * 0.5).round();
+        let scan_hover =
+            mouse.0 >= sx && mouse.0 <= sx + btn_w && mouse.1 >= by && mouse.1 <= by + btn_h;
+        hud.rect(
+            sx,
+            by,
+            btn_w,
+            btn_h,
+            if scanning {
+                [0.12, 0.15, 0.2, 0.85]
+            } else if scan_hover {
+                [0.3, 0.5, 0.8, 0.9]
+            } else {
+                [0.15, 0.2, 0.3, 0.8]
+            },
+        );
+        let sl = if scanning {
+            "BUSCANDO..."
+        } else {
+            "BUSCAR LAN"
+        };
+        let sl_px = hud.text_pixel_to_fit(btn_w - 16.0 * px, sl).min(mpx);
+        hud.text_shadow(
+            (sx + (btn_w - hud.text_width(sl_px, sl)) * 0.5).round(),
+            (by + btn_h * 0.5 - 3.5 * sl_px).round(),
+            sl_px,
+            if scanning {
+                [0.6, 0.65, 0.7, 1.0]
+            } else {
+                [1.0, 1.0, 1.0, 1.0]
+            },
+            sl,
+        );
+        if clicked && scan_hover && !scanning {
             action = MenuAction::ScanLan;
         }
         // Connect
-        let conn_x = cx + gap * 0.5;
-        let conn_hover = mouse.0 >= conn_x && mouse.0 <= conn_x + btn_w && mouse.1 >= by && mouse.1 <= by + btn_h;
-        hud.rect(conn_x, by, btn_w, btn_h, if conn_hover { [0.3, 0.6, 0.4, 0.95] } else { [0.18, 0.35, 0.25, 0.9] });
+        let conn_x = (cx + gap * 0.5).round();
+        let conn_hover = mouse.0 >= conn_x
+            && mouse.0 <= conn_x + btn_w
+            && mouse.1 >= by
+            && mouse.1 <= by + btn_h;
+        hud.rect(
+            conn_x,
+            by,
+            btn_w,
+            btn_h,
+            if conn_hover {
+                [0.3, 0.6, 0.4, 0.95]
+            } else {
+                [0.18, 0.35, 0.25, 0.9]
+            },
+        );
         let cl = "CONECTAR";
-        let clw = cl.len() as f32 * 6.0 * px * 1.3;
-        hud.text(conn_x + (btn_w - clw) * 0.5, by + btn_h * 0.3, px * 1.3, [1.0, 1.0, 1.0, 1.0], cl);
+        let cl_px = hud.text_pixel_to_fit(btn_w - 16.0 * px, cl).min(mpx);
+        hud.text_shadow(
+            (conn_x + (btn_w - hud.text_width(cl_px, cl)) * 0.5).round(),
+            (by + btn_h * 0.5 - 3.5 * cl_px).round(),
+            cl_px,
+            [1.0, 1.0, 1.0, 1.0],
+            cl,
+        );
         if clicked && conn_hover {
             action = MenuAction::Connect;
         }
         // Back
-        let back_y = by + btn_h + gap;
-        let bx = cx - btn_w * 0.5;
-        let back_hover = mouse.0 >= bx && mouse.0 <= bx + btn_w && mouse.1 >= back_y && mouse.1 <= back_y + btn_h;
-        hud.rect(bx, back_y, btn_w, btn_h, if back_hover { [0.3, 0.5, 0.8, 0.9] } else { [0.15, 0.2, 0.3, 0.8] });
+        let bx = (cx - btn_w * 0.5).round();
+        let back_hover = mouse.0 >= bx
+            && mouse.0 <= bx + btn_w
+            && mouse.1 >= back_y
+            && mouse.1 <= back_y + btn_h;
+        hud.rect(
+            bx,
+            back_y,
+            btn_w,
+            btn_h,
+            if back_hover {
+                [0.3, 0.5, 0.8, 0.9]
+            } else {
+                [0.15, 0.2, 0.3, 0.8]
+            },
+        );
         let bl = "VOLVER";
-        let blw = bl.len() as f32 * 6.0 * px * 1.3;
-        hud.text(bx + (btn_w - blw) * 0.5, back_y + btn_h * 0.3, px * 1.3, [1.0, 1.0, 1.0, 1.0], bl);
+        let bl_px = hud.text_pixel_to_fit(btn_w - 16.0 * px, bl).min(mpx);
+        hud.text_shadow(
+            (bx + (btn_w - hud.text_width(bl_px, bl)) * 0.5).round(),
+            (back_y + btn_h * 0.5 - 3.5 * bl_px).round(),
+            bl_px,
+            [1.0, 1.0, 1.0, 1.0],
+            bl,
+        );
         if clicked && back_hover {
             action = MenuAction::Back;
         }
 
-        // hint
-        hud.text(lx, back_y + btn_h + 8.0 * px, px * 1.0, [0.6, 0.6, 0.6, 1.0], "R: buscar LAN. Enter: conectar. Backspace: volver.");
+        // Hint entre el título y la lista; en ventanas bajas no hay hueco y se
+        // solaparía con ambos, así que se omite.
+        if h >= 480.0 {
+            let hint = if scanning {
+                "Buscando servidores en la LAN..."
+            } else {
+                "R: buscar LAN. Enter: conectar. Backspace: volver."
+            };
+            let hint_px = hud.text_pixel_to_fit(w - 32.0 * px, hint).min(mpx);
+            centered_shadow(hud, cx, h * 0.165, hint_px, [0.6, 0.6, 0.6, 1.0], hint);
+        }
 
         if let Err(e) = hud.draw(gl) {
             log::error!("hud: {e}");
         }
-        unsafe { gl.disable(glow::BLEND); }
+        unsafe {
+            gl.disable(glow::BLEND);
+        }
         action
     }
 
-}
+    /// Dibuja el chat sobre la escena. Con el chat cerrado solo aparecen las
+    /// últimas líneas, desvaneciéndose; al abrirlo se muestra el historial, la
+    /// barra de entrada y el cursor del campo de texto.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_chat(
+        &mut self,
+        gl: &glow::Context,
+        width: u32,
+        height: u32,
+        chat: &ChatState,
+        input: &mut crate::ui::TextInput,
+        _my_name: &str,
+        connected: bool,
+    ) {
+        let hud = &mut self.hud;
+        hud.begin(width as f32, height as f32);
+        unsafe {
+            gl.enable(glow::BLEND);
+            gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
+        }
+        let px = hud.scale();
+        let text_px = px.clamp(2.0, 3.0);
+        let (w, h) = (width as f32, height as f32);
+        let box_w = (w * 0.58).min(820.0 * px).max(300.0 * px);
+        let box_x = 8.0 * px;
+        let line_h = 9.0 * text_px;
+        let max_chars = ((box_w - 16.0 * px) / (6.0 * text_px)).floor().max(8.0) as usize;
+        let visible = chat.visible(if chat.open {
+            200
+        } else {
+            crate::chat::CLOSED_LINES
+        });
 
-fn draw_minimap_line(hud: &mut hud::Hud, x0: f32, y0: f32, x1: f32, y1: f32, thickness: f32, color: [f32; 4]) {
-    let dx = x1 - x0;
-    let dy = y1 - y0;
-    let steps = dx.abs().max(dy.abs()).ceil().max(1.0) as i32;
-    for i in 0..=steps {
-        let t = i as f32 / steps as f32;
-        let x = x0 + dx * t;
-        let y = y0 + dy * t;
-        hud.rect(x - thickness * 0.5, y - thickness * 0.5, thickness, thickness, color);
+        let mut wrapped: Vec<(String, [f32; 4], f32)> = Vec::new();
+        for (line, alpha) in visible {
+            let color = line.kind.color();
+            for segment in wrap_chat(&line.display(), max_chars) {
+                wrapped.push((segment, color, alpha));
+            }
+        }
+
+        if chat.open {
+            let box_h = (h * 0.46).min(380.0 * px).max(170.0 * px);
+            let box_y = (h - box_h - 8.0 * px).max(0.0);
+            hud.rect(box_x, box_y, box_w, box_h, [0.0, 0.0, 0.0, 0.58]);
+            hud.rect(box_x, box_y, box_w, 2.0 * px, [0.35, 0.55, 0.85, 0.7]);
+            let input_h = 16.0 * px.max(2.0);
+            let input_y = box_y + box_h - input_h - 4.0 * px;
+            hud.rect(
+                box_x,
+                input_y - 2.0 * px,
+                box_w,
+                input_h + 4.0 * px,
+                [0.02, 0.03, 0.06, 0.8],
+            );
+            let prefix = ">";
+            hud.text(
+                box_x + 8.0 * px,
+                (input_y + 3.0 * px).round(),
+                text_px,
+                [0.55, 0.9, 0.6, 1.0],
+                prefix,
+            );
+            draw_text_input(
+                hud,
+                input,
+                box_x + 20.0 * px,
+                (input_y + 3.0 * px).round(),
+                (box_w - 28.0 * px).max(40.0),
+                text_px,
+                true,
+                [0.96, 0.98, 1.0, 1.0],
+                "Escribe un mensaje o /comando",
+            );
+            let hint = "TAB AUTOCOMPLETA   ENTER ENVIA   ESC CIERRA";
+            let hint_px = px.min(hud.text_pixel_to_fit(box_w - 16.0 * px, hint));
+            hud.text_shadow(
+                box_x + 8.0 * px,
+                (box_y + 5.0 * px).round(),
+                hint_px,
+                [0.55, 0.62, 0.72, 1.0],
+                hint,
+            );
+            let area_top = box_y + 8.0 * px + 9.0 * hint_px;
+            let area_bottom = input_y - 4.0 * px;
+            let max_lines = (((area_bottom - area_top) / line_h).floor() as usize).max(1);
+            let start = wrapped.len().saturating_sub(max_lines);
+            let mut y = area_bottom - (wrapped.len() - start) as f32 * line_h;
+            for (text, color, alpha) in &wrapped[start..] {
+                hud.text_shadow(
+                    box_x + 8.0 * px,
+                    y.round(),
+                    text_px,
+                    [color[0], color[1], color[2], color[3] * alpha],
+                    text,
+                );
+                y += line_h;
+            }
+            if !connected {
+                let msg = "SIN CONEXION: MODO LOCAL";
+                let msg_px = px.min(hud.text_pixel_to_fit(box_w - 16.0 * px, msg));
+                hud.text_shadow(
+                    box_x + 8.0 * px,
+                    (box_y + box_h - input_h - 12.0 * px).round(),
+                    msg_px,
+                    [1.0, 0.6, 0.4, 0.9],
+                    msg,
+                );
+            }
+        } else {
+            let max_lines = crate::chat::CLOSED_LINES * 2;
+            let start = wrapped.len().saturating_sub(max_lines);
+            let mut y = h - 10.0 * px - (wrapped.len() - start) as f32 * line_h;
+            for (text, color, alpha) in &wrapped[start..] {
+                hud.text_shadow(
+                    box_x,
+                    y.round(),
+                    text_px,
+                    [color[0], color[1], color[2], color[3] * alpha],
+                    text,
+                );
+                y += line_h;
+            }
+        }
+
+        if let Err(e) = hud.draw(gl) {
+            log::error!("hud chat: {e}");
+        }
+        unsafe {
+            gl.disable(glow::BLEND);
+        }
     }
 }
 
+/// Parte una línea de chat en trozos que caben en el ancho del panel. Respeta
+/// palabras cuando puede y corta las palabras larguísimas.
+fn wrap_chat(text: &str, max_chars: usize) -> Vec<String> {
+    let max_chars = max_chars.max(1);
+    let mut out = Vec::new();
+    let mut current = String::new();
+    for word in text.split_whitespace() {
+        let word_len = word.chars().count();
+        if word_len > max_chars {
+            if !current.is_empty() {
+                out.push(std::mem::take(&mut current));
+            }
+            let chars: Vec<char> = word.chars().collect();
+            for chunk in chars.chunks(max_chars) {
+                out.push(chunk.iter().collect());
+            }
+            continue;
+        }
+        let extra = if current.is_empty() { 0 } else { 1 };
+        if current.chars().count() + extra + word_len > max_chars {
+            out.push(std::mem::take(&mut current));
+        }
+        if !current.is_empty() {
+            current.push(' ');
+        }
+        current.push_str(word);
+    }
+    if !current.is_empty() {
+        out.push(current);
+    }
+    if out.is_empty() {
+        out.push(String::new());
+    }
+    out
+}
+
+/// Índice de una acción en `BindAction::ALL`; el rebinding usa índices
+/// estables en toda la UI.
+fn bind_index(action: BindAction) -> usize {
+    BindAction::ALL
+        .iter()
+        .position(|candidate| *candidate == action)
+        .unwrap_or(0)
+}
+
+/// Nombre legible de un dispositivo; la cadena vacía es el predeterminado.
+fn device_name(devices: &[VoiceDevice], id: &str) -> String {
+    if id.trim().is_empty() {
+        return "Predeterminado".to_string();
+    }
+    devices
+        .iter()
+        .find(|device| device.id == id)
+        .map(|device| device.name.clone())
+        .unwrap_or_else(|| "Desconocido".to_string())
+}
+
+/// Cicla entre el predeterminado y los dispositivos enumerados. `delta`
+/// positivo avanza; negativo retrocede.
+fn cycle_device(devices: &[VoiceDevice], current: &str, delta: i32) -> String {
+    if devices.is_empty() {
+        return current.to_string();
+    }
+    let mut ids: Vec<String> = Vec::with_capacity(devices.len() + 1);
+    ids.push(String::new());
+    ids.extend(devices.iter().map(|device| device.id.clone()));
+    let position = ids.iter().position(|id| id == current).unwrap_or(0) as i32;
+    let len = ids.len() as i32;
+    let next = (position + delta.signum()).rem_euclid(len);
+    ids[next as usize].clone()
+}
+
+/// Valor que se muestra a la derecha de una fila de Ajustes.
+fn setting_value(settings: &Settings, id: SettingId, devices: &VoiceDevices) -> String {
+    match id {
+        SettingId::VoiceInput => device_name(&devices.inputs, &settings.voice_input_id),
+        SettingId::VoiceOutput => device_name(&devices.outputs, &settings.voice_output_id),
+        _ => settings.value(id),
+    }
+}
+
+/// Dibuja texto centrado horizontalmente en `cx`, con sombra y alineado a
+/// píxel entero. Usa `chars().count()` a través de `Hud::text_width`, no la
+/// longitud en bytes.
+fn centered_shadow(hud: &mut hud::Hud, cx: f32, y: f32, pixel: f32, color: [f32; 4], text: &str) {
+    let width = hud.text_width(pixel, text);
+    hud.text_shadow((cx - width * 0.5).round(), y.round(), pixel, color, text);
+}

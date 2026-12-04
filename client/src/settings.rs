@@ -1,33 +1,434 @@
 //! Configuración persistente del cliente.
+//!
+//! Las opciones están descritas por [`SettingId`]: cada una sabe a qué
+//! categoría pertenece, cómo se etiqueta y cómo se ajusta. La UI de Ajustes es
+//! genérica y recorre esa descripción, así que añadir una opción nueva no
+//! obliga a tocar el renderer.
 
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io;
+use winit::keyboard::KeyCode;
+
+/// Acciones que el jugador puede reasignar. El melee con clic izquierdo se
+/// mantiene fijo; `F` sigue siendo el atajo de teclado.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BindAction {
+    Forward,
+    Back,
+    Left,
+    Right,
+    Jump,
+    Sneak,
+    Sprint,
+    Grenade,
+    View,
+    PushToTalk,
+}
+
+impl BindAction {
+    pub const ALL: [BindAction; 10] = [
+        BindAction::Forward,
+        BindAction::Back,
+        BindAction::Left,
+        BindAction::Right,
+        BindAction::Jump,
+        BindAction::Sneak,
+        BindAction::Sprint,
+        BindAction::Grenade,
+        BindAction::View,
+        BindAction::PushToTalk,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            BindAction::Forward => "Avanzar",
+            BindAction::Back => "Retroceder",
+            BindAction::Left => "Izquierda",
+            BindAction::Right => "Derecha",
+            BindAction::Jump => "Saltar",
+            BindAction::Sneak => "Agacharse / deslizar",
+            BindAction::Sprint => "Esprintar",
+            BindAction::Grenade => "Granada",
+            BindAction::View => "Cambiar cámara",
+            BindAction::PushToTalk => "Pulsar para hablar",
+        }
+    }
+
+    pub fn key(self, keys: &KeyBindings) -> KeyCode {
+        match self {
+            BindAction::Forward => keys.forward,
+            BindAction::Back => keys.back,
+            BindAction::Left => keys.left,
+            BindAction::Right => keys.right,
+            BindAction::Jump => keys.jump,
+            BindAction::Sneak => keys.sneak,
+            BindAction::Sprint => keys.sprint,
+            BindAction::Grenade => keys.grenade,
+            BindAction::View => keys.view,
+            BindAction::PushToTalk => keys.push_to_talk,
+        }
+    }
+
+    pub fn set(self, keys: &mut KeyBindings, key: KeyCode) {
+        match self {
+            BindAction::Forward => keys.forward = key,
+            BindAction::Back => keys.back = key,
+            BindAction::Left => keys.left = key,
+            BindAction::Right => keys.right = key,
+            BindAction::Jump => keys.jump = key,
+            BindAction::Sneak => keys.sneak = key,
+            BindAction::Sprint => keys.sprint = key,
+            BindAction::Grenade => keys.grenade = key,
+            BindAction::View => keys.view = key,
+            BindAction::PushToTalk => keys.push_to_talk = key,
+        }
+    }
+}
+
+/// Teclas asignadas. Se guardan como `KeyCode` de winit, que serializa a un
+/// nombre estable (`"KeyW"`, `"Space"`, `"ControlLeft"`...).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct KeyBindings {
+    pub forward: KeyCode,
+    pub back: KeyCode,
+    pub left: KeyCode,
+    pub right: KeyCode,
+    pub jump: KeyCode,
+    pub sneak: KeyCode,
+    pub sprint: KeyCode,
+    pub grenade: KeyCode,
+    pub view: KeyCode,
+    pub push_to_talk: KeyCode,
+}
+
+impl Default for KeyBindings {
+    fn default() -> Self {
+        Self {
+            forward: KeyCode::KeyW,
+            back: KeyCode::KeyS,
+            left: KeyCode::KeyA,
+            right: KeyCode::KeyD,
+            jump: KeyCode::Space,
+            // El usuario pidió invertir Shift/Ctrl: Shift esprinta y Ctrl
+            // agacha/desliza. El remapeo permite volver al esquema anterior.
+            sneak: KeyCode::ControlLeft,
+            sprint: KeyCode::ShiftLeft,
+            grenade: KeyCode::KeyG,
+            view: KeyCode::F5,
+            push_to_talk: KeyCode::KeyV,
+        }
+    }
+}
+
+/// Nombre legible de una tecla para la pantalla de controles.
+pub fn key_label(code: KeyCode) -> String {
+    match code {
+        KeyCode::Space => "Espacio".to_string(),
+        KeyCode::ShiftLeft => "Shift izq.".to_string(),
+        KeyCode::ShiftRight => "Shift der.".to_string(),
+        KeyCode::ControlLeft => "Ctrl izq.".to_string(),
+        KeyCode::ControlRight => "Ctrl der.".to_string(),
+        KeyCode::AltLeft => "Alt izq.".to_string(),
+        KeyCode::AltRight => "Alt der.".to_string(),
+        KeyCode::ArrowUp => "Flecha arriba".to_string(),
+        KeyCode::ArrowDown => "Flecha abajo".to_string(),
+        KeyCode::ArrowLeft => "Flecha izquierda".to_string(),
+        KeyCode::ArrowRight => "Flecha derecha".to_string(),
+        KeyCode::Tab => "Tab".to_string(),
+        KeyCode::Enter => "Enter".to_string(),
+        KeyCode::Backspace => "Retroceso".to_string(),
+        KeyCode::KeyA => "A".to_string(),
+        KeyCode::KeyB => "B".to_string(),
+        KeyCode::KeyC => "C".to_string(),
+        KeyCode::KeyD => "D".to_string(),
+        KeyCode::KeyE => "E".to_string(),
+        KeyCode::KeyF => "F".to_string(),
+        KeyCode::KeyG => "G".to_string(),
+        KeyCode::KeyH => "H".to_string(),
+        KeyCode::KeyI => "I".to_string(),
+        KeyCode::KeyJ => "J".to_string(),
+        KeyCode::KeyK => "K".to_string(),
+        KeyCode::KeyL => "L".to_string(),
+        KeyCode::KeyM => "M".to_string(),
+        KeyCode::KeyN => "N".to_string(),
+        KeyCode::KeyO => "O".to_string(),
+        KeyCode::KeyP => "P".to_string(),
+        KeyCode::KeyQ => "Q".to_string(),
+        KeyCode::KeyR => "R".to_string(),
+        KeyCode::KeyS => "S".to_string(),
+        KeyCode::KeyT => "T".to_string(),
+        KeyCode::KeyU => "U".to_string(),
+        KeyCode::KeyV => "V".to_string(),
+        KeyCode::KeyW => "W".to_string(),
+        KeyCode::KeyX => "X".to_string(),
+        KeyCode::KeyY => "Y".to_string(),
+        KeyCode::KeyZ => "Z".to_string(),
+        KeyCode::Digit0 => "0".to_string(),
+        KeyCode::Digit1 => "1".to_string(),
+        KeyCode::Digit2 => "2".to_string(),
+        KeyCode::Digit3 => "3".to_string(),
+        KeyCode::Digit4 => "4".to_string(),
+        KeyCode::Digit5 => "5".to_string(),
+        KeyCode::Digit6 => "6".to_string(),
+        KeyCode::Digit7 => "7".to_string(),
+        KeyCode::Digit8 => "8".to_string(),
+        KeyCode::Digit9 => "9".to_string(),
+        KeyCode::F1 => "F1".to_string(),
+        KeyCode::F2 => "F2".to_string(),
+        KeyCode::F3 => "F3".to_string(),
+        KeyCode::F4 => "F4".to_string(),
+        KeyCode::F5 => "F5".to_string(),
+        KeyCode::F6 => "F6".to_string(),
+        KeyCode::F7 => "F7".to_string(),
+        KeyCode::F8 => "F8".to_string(),
+        KeyCode::F9 => "F9".to_string(),
+        KeyCode::F10 => "F10".to_string(),
+        KeyCode::F11 => "F11".to_string(),
+        KeyCode::F12 => "F12".to_string(),
+        other => format!("{other:?}"),
+    }
+}
+
+/// Modo de captura del micrófono.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum VoiceMode {
+    /// Solo transmite mientras se mantiene la tecla configurada.
+    #[default]
+    PushToTalk,
+    /// Transmite cuando el nivel supera el umbral.
+    OpenMic,
+}
+
+impl VoiceMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            VoiceMode::PushToTalk => "Pulsar para hablar",
+            VoiceMode::OpenMic => "Micrófono abierto",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            VoiceMode::PushToTalk => VoiceMode::OpenMic,
+            VoiceMode::OpenMic => VoiceMode::PushToTalk,
+        }
+    }
+}
+
+/// Categorías de la pantalla de Ajustes. El orden es el que se dibuja a la
+/// izquierda.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SettingsCategory {
+    #[default]
+    General,
+    Video,
+    Audio,
+    Voice,
+    Controls,
+}
+
+impl SettingsCategory {
+    pub const ALL: [SettingsCategory; 5] = [
+        SettingsCategory::General,
+        SettingsCategory::Video,
+        SettingsCategory::Audio,
+        SettingsCategory::Voice,
+        SettingsCategory::Controls,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SettingsCategory::General => "General",
+            SettingsCategory::Video => "Video",
+            SettingsCategory::Audio => "Audio",
+            SettingsCategory::Voice => "Chat de Voz",
+            SettingsCategory::Controls => "Controles",
+        }
+    }
+
+    /// Opciones que se muestran en el panel derecho. Controles se dibuja
+    /// aparte porque sus filas son reasignaciones de teclas.
+    pub fn settings(self) -> &'static [SettingId] {
+        match self {
+            SettingsCategory::General => &[
+                SettingId::PlayerName,
+                SettingId::MouseSensitivity,
+                SettingId::Fullscreen,
+            ],
+            SettingsCategory::Video => &[SettingId::Fov, SettingId::MinimapX, SettingId::MinimapY],
+            SettingsCategory::Audio => &[SettingId::MasterVolume, SettingId::VoiceVolume],
+            SettingsCategory::Voice => &[
+                SettingId::VoiceEnabled,
+                SettingId::VoiceMode,
+                SettingId::VoiceInput,
+                SettingId::VoiceOutput,
+                SettingId::VoicePushToTalk,
+                SettingId::VoiceThreshold,
+                SettingId::MicVolume,
+                SettingId::VoicePositional,
+            ],
+            SettingsCategory::Controls => &[],
+        }
+    }
+}
+
+/// Identificador estable de una opción. La UI y el guardado usan esto, no
+/// índices posicionales que se rompen al reordenar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SettingId {
+    PlayerName,
+    MouseSensitivity,
+    Fullscreen,
+    Fov,
+    MinimapX,
+    MinimapY,
+    MasterVolume,
+    VoiceVolume,
+    VoiceEnabled,
+    VoiceMode,
+    VoiceInput,
+    VoiceOutput,
+    VoicePushToTalk,
+    VoiceThreshold,
+    MicVolume,
+    VoicePositional,
+}
+
+/// Cómo se presenta y se ajusta una opción.
+#[derive(Debug, Clone, Copy)]
+pub enum SettingKind {
+    Text,
+    Slider,
+    Toggle,
+    Choice,
+    InputDevice,
+    OutputDevice,
+    KeyBind(BindAction),
+}
+
+impl SettingId {
+    pub fn label(self) -> &'static str {
+        match self {
+            SettingId::PlayerName => "Nombre",
+            SettingId::MouseSensitivity => "Sensibilidad",
+            SettingId::Fullscreen => "Pantalla completa",
+            SettingId::Fov => "Campo de visión",
+            SettingId::MinimapX => "Minimapa X",
+            SettingId::MinimapY => "Minimapa Y",
+            SettingId::MasterVolume => "Volumen general",
+            SettingId::VoiceVolume => "Volumen de voz recibida",
+            SettingId::VoiceEnabled => "Activar chat de voz",
+            SettingId::VoiceMode => "Modo de activación",
+            SettingId::VoiceInput => "Micrófono",
+            SettingId::VoiceOutput => "Salida de audio",
+            SettingId::VoicePushToTalk => "Tecla push-to-talk",
+            SettingId::VoiceThreshold => "Umbral del micrófono",
+            SettingId::MicVolume => "Volumen del micrófono",
+            SettingId::VoicePositional => "Audio posicional",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            SettingId::PlayerName => "Nombre que se envía al conectar",
+            SettingId::MouseSensitivity => "Velocidad del ratón",
+            SettingId::Fullscreen => "Sin bordes (F11)",
+            SettingId::Fov => "Campo de visión vertical",
+            SettingId::MinimapX => "Posición horizontal",
+            SettingId::MinimapY => "Posición vertical",
+            SettingId::MasterVolume => "Volumen de todos los sonidos",
+            SettingId::VoiceVolume => "Volumen de reproducción",
+            SettingId::VoiceEnabled => "Captura y reproduce voz",
+            SettingId::VoiceMode => "Push-to-talk o micrófono abierto",
+            SettingId::VoiceInput => "Dispositivo de captura",
+            SettingId::VoiceOutput => "Dispositivo de reproducción",
+            SettingId::VoicePushToTalk => "Mantener para transmitir",
+            SettingId::VoiceThreshold => "Sensibilidad del micrófono",
+            SettingId::MicVolume => "Ganancia de entrada",
+            SettingId::VoicePositional => "Atenúa y panea por distancia",
+        }
+    }
+
+    pub fn kind(self) -> SettingKind {
+        match self {
+            SettingId::PlayerName => SettingKind::Text,
+            SettingId::MouseSensitivity
+            | SettingId::Fov
+            | SettingId::MinimapX
+            | SettingId::MinimapY
+            | SettingId::MasterVolume
+            | SettingId::VoiceVolume
+            | SettingId::VoiceThreshold
+            | SettingId::MicVolume => SettingKind::Slider,
+            SettingId::Fullscreen | SettingId::VoiceEnabled | SettingId::VoicePositional => {
+                SettingKind::Toggle
+            }
+            SettingId::VoiceMode => SettingKind::Choice,
+            SettingId::VoiceInput => SettingKind::InputDevice,
+            SettingId::VoiceOutput => SettingKind::OutputDevice,
+            SettingId::VoicePushToTalk => SettingKind::KeyBind(BindAction::PushToTalk),
+        }
+    }
+
+    pub fn is_slider(self) -> bool {
+        matches!(self.kind(), SettingKind::Slider)
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    /// Nombre que se envía en el handshake. El servidor lo sanea otra vez y
+    /// puede añadir un sufijo si ya está en uso.
+    pub player_name: String,
     pub mouse_sensitivity: f32,
     pub fov: f32,
     pub minimap_x: f32,
     pub minimap_y: f32,
+    /// Volumen general (incluye voz y efectos).
+    pub master_volume: f32,
+    /// Volumen de reproducción de la voz de otros.
     pub voice_volume: f32,
+    /// Ganancia de captura del micrófono.
+    pub mic_volume: f32,
+    pub voice_enabled: bool,
+    pub voice_mode: VoiceMode,
+    /// ID estable de cpal (`alsa:hw:0,0`); vacío = dispositivo predeterminado.
+    pub voice_input_id: String,
+    pub voice_output_id: String,
     pub voice_threshold: f32,
-    pub push_to_talk: bool,
+    /// Si es true, la voz se atenúa/panea según la posición del hablante.
+    pub voice_positional: bool,
     pub recent_server: String,
+    /// Pantalla completa sin bordes. Se aplica al cambiar el ajuste y al
+    /// arrancar; F11 sigue funcionando como atajo.
+    pub fullscreen: bool,
+    /// Teclas de movimiento/combate reasignables.
+    pub keys: KeyBindings,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            player_name: "Jugador".to_string(),
             mouse_sensitivity: 0.095,
             fov: 75.0,
             minimap_x: 0.85,
             minimap_y: 0.15,
+            master_volume: 1.0,
             voice_volume: 1.0,
+            mic_volume: 1.0,
+            voice_enabled: false,
+            voice_mode: VoiceMode::PushToTalk,
+            voice_input_id: String::new(),
+            voice_output_id: String::new(),
             voice_threshold: 0.5,
-            push_to_talk: false,
+            voice_positional: true,
             recent_server: String::new(),
+            fullscreen: false,
+            keys: KeyBindings::default(),
         }
     }
 }
@@ -41,96 +442,295 @@ impl Settings {
         save(self)
     }
 
-    pub const COUNT: usize = 7;
-
-    pub fn adjust(&mut self, index: usize, delta: i32) {
-        match index {
-            0 => {
-                let step = if delta > 0 { 0.005 } else { -0.005 };
-                self.mouse_sensitivity = (self.mouse_sensitivity + step).clamp(0.01, 0.5);
-            }
-            1 => {
-                let step = if delta > 0 { 1.0 } else { -1.0 };
-                self.fov = (self.fov + step).clamp(60.0, 110.0);
-            }
-            2 => {
-                let step = if delta > 0 { 0.05 } else { -0.05 };
-                self.minimap_x = (self.minimap_x + step).clamp(0.0, 1.0);
-            }
-            3 => {
-                let step = if delta > 0 { 0.05 } else { -0.05 };
-                self.minimap_y = (self.minimap_y + step).clamp(0.0, 1.0);
-            }
-            4 => {
-                let step = if delta > 0 { 0.05 } else { -0.05 };
-                self.voice_volume = (self.voice_volume + step).clamp(0.0, 1.0);
-            }
-            5 => {
-                let step = if delta > 0 { 0.05 } else { -0.05 };
-                self.voice_threshold = (self.voice_threshold + step).clamp(0.0, 1.0);
-            }
-            6 => {
-                self.push_to_talk = !self.push_to_talk;
-            }
-            _ => {}
+    /// Corrige valores cargados de disco: NaN, infinitos y fuera de rango.
+    /// `adjust()` ya recorta, pero un `settings.json` editado a mano podía
+    /// meter FOV 100000 o NaN y romper la cámara/HUD.
+    pub fn validate(&mut self) {
+        fn finite_or(value: f32, fallback: f32) -> f32 {
+            if value.is_finite() { value } else { fallback }
+        }
+        let defaults = Settings::default();
+        self.player_name = sf_common::nickname::sanitize_nickname(&self.player_name, "Jugador");
+        self.mouse_sensitivity =
+            finite_or(self.mouse_sensitivity, defaults.mouse_sensitivity).clamp(0.01, 0.5);
+        self.fov = finite_or(self.fov, defaults.fov).clamp(60.0, 110.0);
+        self.minimap_x = finite_or(self.minimap_x, defaults.minimap_x).clamp(0.0, 1.0);
+        self.minimap_y = finite_or(self.minimap_y, defaults.minimap_y).clamp(0.0, 1.0);
+        self.master_volume = finite_or(self.master_volume, defaults.master_volume).clamp(0.0, 1.0);
+        self.voice_volume = finite_or(self.voice_volume, defaults.voice_volume).clamp(0.0, 1.0);
+        self.mic_volume = finite_or(self.mic_volume, defaults.mic_volume).clamp(0.0, 1.0);
+        self.voice_threshold =
+            finite_or(self.voice_threshold, defaults.voice_threshold).clamp(0.0, 1.0);
+        self.voice_input_id = self.voice_input_id.trim().to_string();
+        self.voice_output_id = self.voice_output_id.trim().to_string();
+        if !self.recent_server.is_empty()
+            && self.recent_server.parse::<std::net::SocketAddr>().is_err()
+        {
+            self.recent_server.clear();
         }
     }
 
-    pub fn description(index: usize) -> &'static str {
-        match index {
-            0 => "Sensibilidad del ratón",
-            1 => "Campo de visión (FOV)",
-            2 => "Posición del minimapa X/Y",
-            3 => "Posición del minimapa X/Y",
-            4 => "Volumen y umbral de voz",
-            5 => "Volumen y umbral de voz",
-            6 => "Modo Push-to-Talk",
-            _ => "",
-        }
-    }
-
-    pub fn label(index: usize) -> &'static str {
-        match index {
-            0 => "Sensibilidad mouse",
-            1 => "FOV",
-            2 => "Minimapa X",
-            3 => "Minimapa Y",
-            4 => "Volumen voz",
-            5 => "Umbral voz",
-            6 => "Push-to-talk",
-            _ => "",
-        }
-    }
-
-    pub fn value(&self, index: usize) -> String {
-        match index {
-            0 => format!("{:.3}", self.mouse_sensitivity),
-            1 => format!("{:.0}", self.fov),
-            2 => format!("{:.2}", self.minimap_x),
-            3 => format!("{:.2}", self.minimap_y),
-            4 => format!("{:.2}", self.voice_volume),
-            5 => format!("{:.2}", self.voice_threshold),
-            6 => {
-                if self.push_to_talk {
-                    "Si".to_string()
-                } else {
-                    "No".to_string()
+    /// Ajusta una opción numérica o un interruptor. Los dispositivos y las
+    /// teclas se gestionan en la UI porque necesitan listas/eventos.
+    pub fn adjust(&mut self, id: SettingId, delta: i32) {
+        let sign = delta.signum() as f32;
+        match id {
+            SettingId::MouseSensitivity => {
+                self.mouse_sensitivity = (self.mouse_sensitivity + sign * 0.005).clamp(0.01, 0.5);
+            }
+            SettingId::Fov => self.fov = (self.fov + sign).clamp(60.0, 110.0),
+            SettingId::MinimapX => self.minimap_x = (self.minimap_x + sign * 0.05).clamp(0.0, 1.0),
+            SettingId::MinimapY => self.minimap_y = (self.minimap_y + sign * 0.05).clamp(0.0, 1.0),
+            SettingId::MasterVolume => {
+                self.master_volume = (self.master_volume + sign * 0.05).clamp(0.0, 1.0);
+            }
+            SettingId::VoiceVolume => {
+                self.voice_volume = (self.voice_volume + sign * 0.05).clamp(0.0, 1.0);
+            }
+            SettingId::MicVolume => {
+                self.mic_volume = (self.mic_volume + sign * 0.05).clamp(0.0, 1.0);
+            }
+            SettingId::VoiceThreshold => {
+                self.voice_threshold = (self.voice_threshold + sign * 0.05).clamp(0.0, 1.0);
+            }
+            SettingId::Fullscreen => self.fullscreen = !self.fullscreen,
+            SettingId::VoiceEnabled => self.voice_enabled = !self.voice_enabled,
+            SettingId::VoicePositional => self.voice_positional = !self.voice_positional,
+            SettingId::VoiceMode => {
+                if delta != 0 {
+                    self.voice_mode = self.voice_mode.next();
                 }
             }
-            _ => String::new(),
+            SettingId::PlayerName
+            | SettingId::VoiceInput
+            | SettingId::VoiceOutput
+            | SettingId::VoicePushToTalk => {}
         }
+        self.validate();
+    }
+
+    pub fn fraction(&self, id: SettingId) -> f32 {
+        match id {
+            SettingId::MouseSensitivity => (self.mouse_sensitivity - 0.01) / (0.5 - 0.01),
+            SettingId::Fov => (self.fov - 60.0) / (110.0 - 60.0),
+            SettingId::MinimapX => self.minimap_x,
+            SettingId::MinimapY => self.minimap_y,
+            SettingId::MasterVolume => self.master_volume,
+            SettingId::VoiceVolume => self.voice_volume,
+            SettingId::MicVolume => self.mic_volume,
+            SettingId::VoiceThreshold => self.voice_threshold,
+            _ => 0.0,
+        }
+        .clamp(0.0, 1.0)
+    }
+
+    /// Fija un ajuste numérico a partir de la posición del clic en la barra.
+    pub fn set_fraction(&mut self, id: SettingId, t: f32) {
+        let t = t.clamp(0.0, 1.0);
+        match id {
+            SettingId::MouseSensitivity => {
+                self.mouse_sensitivity = ((0.01 + t * (0.5 - 0.01)) / 0.005).round() * 0.005;
+            }
+            SettingId::Fov => self.fov = (60.0 + t * 50.0).round(),
+            SettingId::MinimapX => self.minimap_x = (t * 20.0).round() / 20.0,
+            SettingId::MinimapY => self.minimap_y = (t * 20.0).round() / 20.0,
+            SettingId::MasterVolume => self.master_volume = (t * 20.0).round() / 20.0,
+            SettingId::VoiceVolume => self.voice_volume = (t * 20.0).round() / 20.0,
+            SettingId::MicVolume => self.mic_volume = (t * 20.0).round() / 20.0,
+            SettingId::VoiceThreshold => self.voice_threshold = (t * 20.0).round() / 20.0,
+            _ => {}
+        }
+        self.validate();
+    }
+
+    pub fn value(&self, id: SettingId) -> String {
+        match id {
+            SettingId::PlayerName => self.player_name.clone(),
+            SettingId::MouseSensitivity => format!("{:.3}", self.mouse_sensitivity),
+            SettingId::Fov => format!("{:.0}", self.fov),
+            SettingId::MinimapX => format!("{:.2}", self.minimap_x),
+            SettingId::MinimapY => format!("{:.2}", self.minimap_y),
+            SettingId::MasterVolume => format!("{:.0}%", self.master_volume * 100.0),
+            SettingId::VoiceVolume => format!("{:.0}%", self.voice_volume * 100.0),
+            SettingId::MicVolume => format!("{:.0}%", self.mic_volume * 100.0),
+            SettingId::VoiceThreshold => format!("{:.0}%", self.voice_threshold * 100.0),
+            SettingId::Fullscreen => yes_no(self.fullscreen),
+            SettingId::VoiceEnabled => yes_no(self.voice_enabled),
+            SettingId::VoicePositional => yes_no(self.voice_positional),
+            SettingId::VoiceMode => self.voice_mode.label().to_string(),
+            SettingId::VoiceInput | SettingId::VoiceOutput => String::new(),
+            SettingId::VoicePushToTalk => key_label(self.keys.push_to_talk),
+        }
+    }
+}
+
+fn yes_no(value: bool) -> String {
+    if value { "Si" } else { "No" }.to_string()
+}
+
+/// Estado de navegación de la pantalla de Ajustes. Vive en la app, pero el
+/// renderer lo muta al hacer clic; así el teclado y el ratón comparten foco.
+#[derive(Debug, Clone)]
+pub struct SettingsUiState {
+    pub category: SettingsCategory,
+    pub selected: usize,
+    pub scroll: f32,
+    pub saved_timer: f32,
+}
+
+impl Default for SettingsUiState {
+    fn default() -> Self {
+        Self {
+            category: SettingsCategory::General,
+            selected: 0,
+            scroll: 0.0,
+            saved_timer: 0.0,
+        }
+    }
+}
+
+impl SettingsUiState {
+    pub fn select_category(&mut self, category: SettingsCategory) {
+        if self.category != category {
+            self.category = category;
+            self.selected = 0;
+            self.scroll = 0.0;
+        }
+    }
+
+    pub fn rows(&self) -> usize {
+        match self.category {
+            SettingsCategory::Controls => BindAction::ALL.len(),
+            other => other.settings().len(),
+        }
+    }
+
+    pub fn selected_id(&self) -> Option<SettingId> {
+        self.category.settings().get(self.selected).copied()
+    }
+
+    pub fn move_selection(&mut self, delta: i32) {
+        let count = self.rows();
+        if count == 0 {
+            return;
+        }
+        let next = (self.selected as i32 + delta).clamp(0, count as i32 - 1) as usize;
+        self.selected = next;
+    }
+
+    pub fn tick(&mut self, dt: f32) {
+        self.saved_timer = (self.saved_timer - dt).max(0.0);
     }
 }
 
 pub fn load() -> Settings {
     match fs::read_to_string("settings.json") {
-        Ok(contents) => serde_json::from_str(&contents).unwrap_or_default(),
+        Ok(contents) => {
+            let mut settings: Settings = serde_json::from_str(&contents).unwrap_or_default();
+            settings.validate();
+            settings
+        }
         Err(_) => Settings::default(),
     }
 }
 
 pub fn save(settings: &Settings) -> io::Result<()> {
-    let json = serde_json::to_string_pretty(settings)
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+    let json = serde_json::to_string_pretty(settings).map_err(io::Error::other)?;
     fs::write("settings.json", json)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn valida_nan_y_fuera_de_rango() {
+        let mut s = Settings {
+            mouse_sensitivity: f32::NAN,
+            fov: 500.0,
+            minimap_x: -3.0,
+            minimap_y: f32::INFINITY,
+            voice_volume: 2.0,
+            voice_threshold: -1.0,
+            mic_volume: f32::NAN,
+            recent_server: "no es una dirección".to_string(),
+            ..Default::default()
+        };
+        s.validate();
+        assert_eq!(s.mouse_sensitivity, Settings::default().mouse_sensitivity);
+        assert_eq!(s.fov, 110.0);
+        assert_eq!(s.minimap_x, 0.0);
+        assert_eq!(s.minimap_y, Settings::default().minimap_y);
+        assert_eq!(s.voice_volume, 1.0);
+        assert_eq!(s.voice_threshold, 0.0);
+        assert_eq!(s.mic_volume, Settings::default().mic_volume);
+        assert!(s.recent_server.is_empty());
+    }
+
+    #[test]
+    fn conserva_valores_validos() {
+        let mut s = Settings {
+            mouse_sensitivity: 0.2,
+            fov: 90.0,
+            recent_server: "127.0.0.1:27015".to_string(),
+            ..Default::default()
+        };
+        s.validate();
+        assert_eq!(s.mouse_sensitivity, 0.2);
+        assert_eq!(s.fov, 90.0);
+        assert_eq!(s.recent_server, "127.0.0.1:27015");
+    }
+
+    #[test]
+    fn las_teclas_sobreviven_al_json() {
+        let mut s = Settings::default();
+        s.keys.sprint = KeyCode::ShiftRight;
+        s.keys.sneak = KeyCode::KeyC;
+        s.keys.push_to_talk = KeyCode::KeyB;
+        let json = serde_json::to_string(&s).expect("serializa");
+        assert!(json.contains("ShiftRight"));
+        assert!(json.contains("KeyC"));
+        let back: Settings = serde_json::from_str(&json).expect("deserializa");
+        assert_eq!(back.keys.sprint, KeyCode::ShiftRight);
+        assert_eq!(back.keys.sneak, KeyCode::KeyC);
+        assert_eq!(back.keys.push_to_talk, KeyCode::KeyB);
+        assert_eq!(back.keys.forward, KeyCode::KeyW);
+    }
+
+    #[test]
+    fn cada_categoria_tiene_ids_unicos_y_navegables() {
+        for category in SettingsCategory::ALL {
+            let mut state = SettingsUiState {
+                category,
+                ..Default::default()
+            };
+            state.move_selection(1);
+            state.move_selection(-1);
+            assert!(state.selected < state.rows().max(1));
+            let mut seen = std::collections::HashSet::new();
+            for id in category.settings() {
+                assert!(seen.insert(*id), "id duplicado en {:?}", category);
+            }
+        }
+    }
+
+    #[test]
+    fn los_sliders_recorren_todo_el_rango() {
+        let mut s = Settings::default();
+        for id in [
+            SettingId::MouseSensitivity,
+            SettingId::Fov,
+            SettingId::MinimapX,
+            SettingId::MinimapY,
+            SettingId::MasterVolume,
+            SettingId::VoiceVolume,
+            SettingId::MicVolume,
+            SettingId::VoiceThreshold,
+        ] {
+            s.set_fraction(id, 0.0);
+            assert!((s.fraction(id) - 0.0).abs() < 0.06, "{id:?}");
+            s.set_fraction(id, 1.0);
+            assert!((s.fraction(id) - 1.0).abs() < 0.06, "{id:?}");
+        }
+    }
 }

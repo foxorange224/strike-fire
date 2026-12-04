@@ -62,11 +62,7 @@ impl Shader {
     }
 }
 
-unsafe fn compile(
-    gl: &glow::Context,
-    kind: u32,
-    source: &str,
-) -> Result<glow::Shader, String> {
+unsafe fn compile(gl: &glow::Context, kind: u32, source: &str) -> Result<glow::Shader, String> {
     unsafe {
         let shader = gl.create_shader(kind)?;
         gl.shader_source(shader, source);

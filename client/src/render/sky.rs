@@ -52,12 +52,30 @@ impl Sky {
         let u_horizon = shader.uniform(gl, "u_horizon")?;
 
         let vertices = [
-            SkyVertex { pos: [-1.0, -1.0], height: 0.0 },
-            SkyVertex { pos: [1.0, -1.0], height: 0.0 },
-            SkyVertex { pos: [1.0, 1.0], height: 1.0 },
-            SkyVertex { pos: [-1.0, -1.0], height: 0.0 },
-            SkyVertex { pos: [1.0, 1.0], height: 1.0 },
-            SkyVertex { pos: [-1.0, 1.0], height: 1.0 },
+            SkyVertex {
+                pos: [-1.0, -1.0],
+                height: 0.0,
+            },
+            SkyVertex {
+                pos: [1.0, -1.0],
+                height: 0.0,
+            },
+            SkyVertex {
+                pos: [1.0, 1.0],
+                height: 1.0,
+            },
+            SkyVertex {
+                pos: [-1.0, -1.0],
+                height: 0.0,
+            },
+            SkyVertex {
+                pos: [1.0, 1.0],
+                height: 1.0,
+            },
+            SkyVertex {
+                pos: [-1.0, 1.0],
+                height: 1.0,
+            },
         ];
 
         let vbo = unsafe { gl.create_buffer()? };

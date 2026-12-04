@@ -13,7 +13,14 @@ abierto a OpenGL ES 2.0 / Android.
 | **Paso 2** — cielo degradado, piso cuadriculado, cámara, mapa de prueba | ✅ |
 | **Paso 3** — física estilo Minecraft, colisiones, sneak, deslizamiento | ✅ |
 | **Paso 4** — modelo con skin 64×64, mano en 1ª persona, cámara F5 | ✅ |
-| Paso 5 — servidor autoritativo UDP, predicción/interpolación | pendiente |
+| **Paso 5** — servidor autoritativo UDP, snapshots, melee, granadas, respawn | ✅ |
+| **Paso 6** — LAN, ajustes/rebindings, AO, sombras blob, build Windows | ✅ |
+| **Paso 7** — nombres, flags de movimiento, HUD responsivo, TAB, menú 3D, cine, minimapa/mapa, muerte | ✅ |
+| **Chat estilo Minecraft** (T, historial con desvanecimiento, scroll, TAB, comandos, avisos de conexión) | ✅ |
+| **Texto enriquecido** (cursor parpadeante, selección, portapapeles, Ctrl+A/C/V/X) en todos los campos | ✅ |
+| **Ajustes/Controles** (dos columnas, panel desplazable, sliders arrastrables) | ✅ |
+| **Chat de voz** (captura, remuestreo, PTT/umbral/mic abierto, reproducción posicional) | ✅ |
+| **Scripts Lua** (intérprete `mlua`, puente `print`/`sf.log`, errores en rojo) | ✅ |
 
 ## Requisitos
 
@@ -25,40 +32,140 @@ abierto a OpenGL ES 2.0 / Android.
 
 ```bash
 cargo run -p sf-client              # cliente (modo offline)
-cargo run -p sf-client -- --connect 127.0.0.1:27015   # reservado para el Paso 5
-cargo run -p sf-server              # servidor (esqueleto; simulación en el Paso 5)
-cargo test --workspace              # tests de tick, física y matemáticas
+cargo run -p sf-client -- --connect 127.0.0.1:27015   # conectar a un servidor
+cargo run -p sf-server              # servidor autoritativo (0.0.0.0:27015)
+cargo test --workspace              # tests de física, tick, red y ajustes
 ```
 
-## Controles
+El servidor acepta `--bind`, `--name`, `--map`, `--mode ffa|teams` y
+`--max-players`. El cliente puede crear un servidor local desde el menú; en
+Windows lo lanza sin ventana de consola. La búsqueda LAN escucha anuncios UDP
+en el puerto 27016 y el juego usa el 27015.
 
-| Tecla | Acción |
+Antes de conectar, escribe tu nombre directamente en el menú principal
+(campo **NOMBRE**). Se guarda en `settings.json` y viaja en el handshake. El
+servidor lo limpia, limita a 16 caracteres y, si está ocupado, añade un sufijo
+(`Jugador2`); el nombre final se anuncia al conectar. Las entradas y salidas de
+jugadores se avisan en el HUD y la lista de `Tab` se actualiza en vivo con el
+nombre, ping, K/D, estado y equipo de cada uno.
+
+### Build Windows
+
+```bash
+cargo build --release --target x86_64-pc-windows-gnu -p sf-client -p sf-server
+```
+
+El resultado queda en `target/x86_64-pc-windows-gnu/release/`. El paquete
+distribuible (cliente + servidor + LEEME) se genera en
+`target/windows-dist/strike-fire-windows-x86_64.zip`. El cliente es un
+ejecutable GUI con icono propio y guarda sus logs en `sf-client.log`.
+
+## Chat
+
+El chat es estilo Minecraft: se abre con **T** (o con `/` escribiendo el
+carácter `/`). El cuadro está abajo a la izquierda, el historial se
+desvanece con el tiempo y se desplaza con la rueda del ratón, `PageUp`/
+`PageDown` o las flechas del historial. Al abrirlo se enfoca el campo de
+entrada; `Enter` envía, `Esc` lo cierra y vuelve a capturar el ratón.
+
+- Los mensajes de jugadores se envían al servidor, que los difunde a todos.
+- `"{jugador} se ha conectado."` / `"{jugador} se ha desconectado."` son
+  avisos del sistema (color azul), distintos de los errores (rojo).
+- Los errores de comandos y excepciones de scripts Lua aparecen en rojo.
+
+### Autocompletado (TAB)
+
+`TAB` completa según el contexto:
+
+- Tras `/` completa los comandos (`/connect`, `/disconnect`, `/server`,
+  `/help`).
+- Tras `/server` completa `restart` / `shutdown`.
+- Tras `/connect` completa direcciones conocidas.
+- En texto normal completa nombres de jugadores.
+
+`TAB` cicla entre las coincidencias y puede combinarse con `Shift` para ir
+hacia atrás.
+
+### Comandos
+
+| Comando | Acción |
 |---|---|
-| Ratón | Mirar (el cursor se captura al arrancar; clic para recuperarlo tras perder el foco) |
-| `WASD` | Caminar |
-| `Espacio` | Saltar |
-| `Shift` | Agacharse; en marcha, deslizarse |
-| `Ctrl` o `C` | Esprintar (mantener) |
-| Doble `W` | Esprintar mientras se mantiene `W` |
-| `F5` | Primera / tercera persona |
-| `F11` | Pantalla completa / ventana |
-| `Esc` | Libera el ratón; si ya está libre, cierra |
+| `/connect <ip:puerto>` | Conecta (o cambia) a un servidor; valida la dirección |
+| `/disconnect` | Desconecta y vuelve al menú principal |
+| `/server restart` | Pide reiniciar el servidor (solo el host) |
+| `/server shutdown` | Pide apagar el servidor (solo el host) |
+| `/help` | Muestra la ayuda |
 
-La física es la del jugador desde el Paso 3: caminar, esprintar, saltar y
-agacharse con colisiones contra el piso y los bloques. Agacharse con impulso
-inicia un **deslizamiento**: se conserva la velocidad y el tiempo depende de lo
-rápido que se iba (correr se desliza menos que esprintar). Deslizando, el
-modelo baja, extiende las piernas al frente y atrasa los brazos, y en primera
-persona la cámara baja y se abre un poco el campo de visión. Al moverse de lado
-el cuerpo gira hacia la dirección del movimiento y la cabeza sigue mirando a la
-cámara, como en Minecraft. `F5` alterna entre la mano en primera persona y el
-modelo articulado completo en tercera.
+`/server restart` hace que el proceso del servidor se reemplace (`exec` en
+Unix conserva el PID) y el cliente reconecta automáticamente. `/server
+shutdown` termina el proceso.
+
+## Texto enriquecido
+
+Todos los campos de texto (chat, apodo, IP, nombre de servidor/mapa) soportan:
+
+- Cursor vertical parpadeante.
+- Flechas izquierda/derecha y `Home`/`End`.
+- Selección con `Shift` + flechas.
+- `Ctrl+A` (todo), `Ctrl+C`/`Ctrl+X`/`Ctrl+V` (portapapeles).
+- `Backspace` y `Delete`.
+- Clic y arrastre de ratón dentro del campo.
+
+## Ajustes y Controles
+
+Una sola pantalla con dos columnas: a la izquierda las categorías
+**General**, **Video**, **Audio**, **Chat de Voz** y **Controles**; a la
+derecha el panel con las opciones de la categoría seleccionada. Con el ratón
+puedes hacer clic en una categoría o usar las flechas / `Tab` para cambiar de
+categoría.
+
+- El fondo es oscuro semitransparente tipo pausa (no se anima el mundo 3D).
+- Los sliders se ajustan arrastrando el track (funciona aunque el puntero se
+  salga del eje vertical) o haciendo clic sobre el track.
+- Las teclas se pueden reasignar en **Controles** (Avanzar, Retroceder, Izquierda,
+  Derecha, Saltar, Agacharse / deslizar, Esprintar, Granada, Cambiar cámara,
+  Pulsar para hablar).
+- Los ajustes (FOV, minimapa, volúmenes, dispositivos de voz, umbral, posición
+  de audio, nombre, sensibilidad, pantalla completa) se guardan en
+  `settings.json`.
+
+## Chat de voz
+
+Captura el micrófono con `cpal`, remuestrea a 16 kHz mono y envía paquetes de
+20 ms (320 muestras) por UDP; el servidor los reenvía a todos los clientes.
+
+- **Activar chat de voz**: activar/desactivar.
+- **Modo de activación**: `Pulsar para hablar` (tecla configurable, por
+  defecto `V`) o `Micrófono abierto`.
+- **Tecla push-to-talk**, **Umbral del micrófono** y **Volumen del micrófono**
+  en Ajustes → Chat de Voz.
+- **Volumen de voz recibida** y **Audio posicional** ajustan la mezcla.
+- El micrófono de entrada y la salida de audio se eligen en Ajustes → Chat de
+  Voz; la barra de nivel se actualiza en tiempo real y hay un indicador de
+  volumen en el HUD.
+
+## Scripts Lua
+
+Los scripts `.lua` del directorio `scripts/` (en el directorio de ejecución)
+se cargan al arrancar en el servidor. El runtime usa `mlua` con Lua 5.4
+(vendored) y solo abre el subconjunto seguro de las std libs. Los logs se
+envían a los clientes con `ServerMsg::ScriptLog` y se pintan en el chat.
+
+Puente disponible en Lua:
+
+- `print(...)` → log de nivel `info`.
+- `sf.log("info" | "warn" | "error", mensaje)`.
+- `sf.chat(mensaje)` → equivalente a `sf.log("info", mensaje)`.
+
+Los logs se muestran en el chat (vía `ScriptLog`). Un error de sintaxis o una
+excepción en un script se convierte en un log de nivel `error` con el nombre
+del archivo y se pinta en rojo en el chat.
 
 ## Estructura
 
 ```
 common/   sf-common: constantes, tick fijo, tuning y física del jugador, mundo
-server/   sf-server: servidor autoritativo (esqueleto hasta el Paso 5)
+server/   sf-server: servidor autoritativo UDP, sesiones, snapshots y LAN
 client/   sf-client: ventana, OpenGL, render, entrada, cámara y HUD
 ```
 
@@ -71,9 +178,14 @@ Dentro de `client/src`:
   `world.rs` (piso + bloques), `mod.rs` (orden del frame).
 - `render/player.rs` — modelo articulado (cabeza, torso, brazos, piernas),
   piel 64×64 con UV de caja, animación de marcha/agache y mano en 1ª persona.
-- `view/camera.rs` — cámara (look de ratón, matrices, vista invertida para la mano).
+- `view/camera.rs` — cámara (look de ratón, matrices, vista invertida para la
+  mano).
 - `app.rs` — bucle de `winit`, acumulador de ticks fijos, entrada → `InputCommand`,
-  vista (F5), pantalla completa (F11), *bobbing* y estadísticas.
+  vista (F5), pantalla completa (F11), modo cine (F1), mapa (M), nombre,
+  avisos de conexión, *bobbing* y estadísticas.
+- `ui/text.rs` — campos de texto reutilizables (cursor, selección, portapapeles).
+- `chat.rs` — estado del chat (historial, desvanecimiento, scroll, autocompletado).
+- `voice.rs` — captura, remuestreo, PTT/umbral y mezcla de audio.
 
 Dentro de `common/src`:
 
@@ -82,6 +194,8 @@ Dentro de `common/src`:
 - `world.rs` — mapa y sólidos; `tuning.rs` — constantes de movimiento;
   `tick.rs` — acumulador de paso fijo.
 - `input.rs` — teclado/ratón.
+- `chat.rs`, `script.rs`, `voice.rs`, `lua.rs` — chat compartido, puente de
+  logs Lua, constantes de voz y runtime Lua.
 
 ## Notas de diseño
 
@@ -90,33 +204,54 @@ Dentro de `common/src`:
   juego. El render interpola con el `alpha` del acumulador.
 - **Física estilo Minecraft** (`common/src/tuning.rs` y `common/src/physics`):
   la fricción de Minecraft es multiplicativa por tick, y aquí se aplica como
-  exponencial (`e^-k·dt`) integrada en forma **exacta**, no con Euler. Así la
-  velocidad terminal, la de crucero y el ápice del salto no dependen del tick
-  rate: simular a 20, 60 o 144 Hz da la misma trayectoria (hay test).
-  `JUMP_VELOCITY` está calibrado por medición para el ápice de 1.2522 bloques.
+  un exponencial (`e^-k·dt`) integrado de forma **exacta**, no con Euler. Así la
+  velocidad terminal, la de crucero y el ápice del salto son calibrados por
+  medición (test). `JUMP_VELOCITY` está calibrado para el ápice de 1.2522 bloques.
 - **Colisiones** (`common/src/physics/player.rs`): la caja del jugador se barre
-  eje a eje en orden Y→X→Z contra los bloques y las baldosas del piso, con
-  `COLLISION_EPSILON` de holgura. Agachado se sondea el suelo antes de moverse
-  en horizontal: si el borde se acaba, el paso se cancela (protección de borde).
-  El servidor podrá ejecutar exactamente el mismo `step()`.
+  eje a eje en orden Y→X→Z contra el piso y los bloques. Agachado se sondea
+  un suelo en el que el borde no está agotado (protección de borde).
 - **Pixel art**: sin multisampling (se elige la config GL con 0 muestras),
-  quads del HUD alineados a píxel entero, texto dibujado píxel a píxel.
+  quads de HUD alineados a píxel entero, texto dibujado píxel a píxel.
 - **Mundo** (`common/src/world.rs`): lista de cajas alineadas a ejes + un piso
-  con huecos. El cliente hornea la malla en coordenadas de mundo (una pasada de
-  dibujo para el piso y otra para los bloques) y el servidor usará los mismos
-  datos como *colliders* en el Paso 3. Una baldosa = 1 bloque = 1 unidad.
+  con huecos. El cliente hornea la malla en coordenadas de mundo: el piso en
+  una pasada y los bloques en chunks de 8×8 con *frustum culling*. El
+  servidor usa los mismos datos como *colliders*. Una baldosa = 1 bloque = 1
+  unidad.
+- **Iluminación barata** (`client/src/render/world.rs`): oclusión ambiental
+  horneada a esquina, sombreado por orientación de cara, niebla de distancia
+  y sombras blob sobre jugadores y granadas. Todo compatible con OpenGL 2.1,
+  sin shadow maps ni FBO.
+- **Postprocesado** (`client/src/render/post.rs`): tinte cálido muy suave y
+  viñeta radial en un shader de pantalla completa; no necesita framebuffer.
+- **Estado de movimiento en red** (`common/src/physics/movement.rs`): cada
+  snapshot lleva un byte de flags (en el suelo, moviéndose, agachado, deslizándose,
+  en el aire, subiendo, cayendo). El servidor los construye en el tick que simula;
+  el cliente no deduce el slide ni el agachado de la velocidad. Los remotos
+  suavizan crouch/slide en el render.
+- **HUD responsivo** (`client/src/render/hud.rs`): `ui_scale` entero derivado
+  del alto y del ancho (1× hasta 1080p, 2× a partir de 1440p). Los paneles usan
+  anclajes relativos (esquinas, centro, bordes) y el texto que no cabe se
+  reduce con `text_pixel_to_fit`; el minimapa y el mapa completo recortan su
+  contenido con `glScissor` para no invadir el resto de la pantalla.
+- **Menú y cine**: el menú dibuja el mundo de prueba en vivo con una cámara que
+  orbita y un panel lateral estilo Minecraft; el nombre se edita ahí mismo.
+  `F1` interpola la mano fuera de cámara y oculta HUD, minimapa, crosshair,
+  viñeta y flashes; al desactivarlo todo vuelve a su pose base.
+- **Muerte cinematográfica**: al morir, la cámara baja hasta el suelo y ladea
+  el horizonte durante 1,2 s, la mano se desliza fuera del encuadre y una
+  viñeta oscura cierra la pantalla; el HUD normal se oculta y solo queda el
+  aviso de respawn. En tercera persona el modelo se desploma hacia delante y
+  los jugadores remotos caen con la misma pose. La muerte y el respawn siguen
+  siendo autoritativos del servidor: esto es solo presentación.
 - **Texturas**: 16×16 procedurales, `MAG = NEAREST` y
-  `MIN = NEAREST_MIPMAP_LINEAR` (nítidas de cerca, sin *aliasing* al fondo).
-  Una textura por bloque (la rejilla mide 1 bloque y tiene subdivisiones a
-  0,5), con el sombreado por cara horneado en el color de vértice y `GL_CULL_FACE`
-  con *winding* antihorario.
+  `MIN = NEAREST_MIPMAP_LINEAR` (nítidas de cerca, sin *aliasing*). Una
+  textura por bloque (la rejilla mide 1 bloque y tiene subdivisión en 0,5), con
+  el sombreado por cara horneado a partir de posición de vértice.
 - **Skin 64×64** (`client/src/render/player.rs`): gris por defecto, generada
-  con ruido y una cara mínima. Cada caja muestrea sus seis rectángulos del
-  atlas (formato Minecraft clásico), sin mipmaps y con `NEAREST`. El cuerpo son
-  seis cajas en un único VBO dibujadas con una matriz por articulación; la
-  escala es `1,8 / 32` para que el modelo mida exactamente la caja de colisión.
-- **Deslizamiento** (`common/src/tuning.rs`): al agacharse con velocidad ≥ 90 %
-  de la de caminar, la fricción de suelo se sustituye por `SLIDE_DAMPING` y no
-  se acepta dirección. Dura `SLIDE_MAX_TIME` escalado por la velocidad de
-  entrada (con un mínimo), así que esprintar desliza más lejos que caminar. La
-  pose (`slide` en `PlayerView`) se mezcla con la de agachado en `player.rs`.
+  con ruido y una cara mínima. Cada caja muestra sus seis rectángulos del
+  atlas, sin mipmaps. El cuerpo son seis cajas en un único VBO dibujado con
+  una sola matriz de modelo por articulación; la escala es `1,8 / 32`.
+- **Chat y voz**: el chat comparte tipos, saneado y autocompletado en
+  `common/src/chat.rs`; el audio viaja como PCM mono 16 kHz en paquetes de
+  20 ms (`common/src/voice.rs`). El servidor retransmite la voz y aplica un
+  burst máximo por jugador para no inundar la red.
