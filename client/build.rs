@@ -128,10 +128,11 @@ fn main() {
     }
 
     let obj = out.join("strike-fire-icon.o");
-    let windres = if std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("x86_64") {
-        "x86_64-w64-mingw32-windres"
-    } else {
-        "windres"
+    let arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+    let windres = match arch.as_str() {
+        "x86_64" => "x86_64-w64-mingw32-windres",
+        "x86" => "i686-w64-mingw32-windres",
+        _ => "windres",
     };
     let status = Command::new(windres)
         .arg(&rc)

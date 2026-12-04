@@ -52,34 +52,54 @@ nombre, ping, K/D, estado y equipo de cada uno.
 
 ### Build Windows
 
+Hay cuatro paquetes, separados por arquitectura y compatibilidad:
+
+| Paquete | Sistema | Chat de voz |
+|---|---|---|
+| `strike-fire-windows-x86_64.zip` | Windows 10/11 de 64 bits | Sí |
+| `strike-fire-windows-x86.zip` | Windows 10 de 32 bits | Sí |
+| `strike-fire-windows7-x86_64.zip` | Windows 7 SP1+ de 64 bits | No |
+| `strike-fire-windows7-x86.zip` | Windows 7 SP1+ de 32 bits | No |
+
+Build estándar (Windows 8+; con voz):
+
 ```bash
+rustup target add i686-pc-windows-gnu   # solo para el build de 32 bits
 cargo build --release --target x86_64-pc-windows-gnu -p sf-client -p sf-server
+cargo build --release --target i686-pc-windows-gnu -p sf-client -p sf-server
 ```
 
-El resultado queda en `target/x86_64-pc-windows-gnu/release/`. El paquete
-distribuible (cliente + servidor + LEEME) se genera en
-`target/windows-dist/strike-fire-windows-x86_64.zip`. El cliente es un
-ejecutable GUI con icono propio y guarda sus logs en `sf-client.log`.
-
-El build estándar requiere **Windows 10 u 11 de 64 bits** y no arranca en
-Windows 7. Para Windows 7 SP1 hay un build específico, sin chat de voz:
+Build para Windows 7 SP1 (sin chat de voz):
 
 ```bash
 rustup toolchain install nightly --component rust-src
+
+# 64 bits
 CC_x86_64_win7_windows_gnu=x86_64-w64-mingw32-gcc \
 AR_x86_64_win7_windows_gnu=x86_64-w64-mingw32-ar \
 CARGO_TARGET_X86_64_WIN7_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc \
 cargo +nightly build --release -Z build-std=std \
   --target x86_64-win7-windows-gnu -p sf-client -p sf-server
+
+# 32 bits
+CC_i686_win7_windows_gnu=i686-w64-mingw32-gcc \
+AR_i686_win7_windows_gnu=i686-w64-mingw32-ar \
+CARGO_TARGET_I686_WIN7_WINDOWS_GNU_LINKER=i686-w64-mingw32-gcc \
+cargo +nightly build --release -Z build-std=std \
+  --target i686-win7-windows-gnu -p sf-client -p sf-server
 ```
 
-El resultado queda en `target/x86_64-win7-windows-gnu/release/` y el paquete
-en `target/windows-dist/strike-fire-windows7-x86_64.zip`. El target tier 3
-`x86_64-win7-windows-gnu` usa un `std` que evita las APIs de Windows 8+, y el
-cliente compila `client/src/voice_win7.rs` en lugar de `cpal`: el chat de voz
-no está disponible en esta build, pero el resto del juego funciona igual.
-Requiere Windows 7 SP1 de 64 bits y el Universal C Runtime (KB2999226), que
-suele venir con Windows Update. También funciona en Windows 8/8.1/10/11.
+El cliente es un ejecutable GUI con icono propio y guarda sus logs en
+`sf-client.log`. Los binarios quedan en `target/<target>/release/` y los
+paquetes en `target/windows-dist/`.
+
+El build estándar usa el `std` de Rust estable y enlaza APIs de Windows 8+;
+no arranca en Windows 7. El build `win7` usa los targets tier 3
+`x86_64-win7-windows-gnu` / `i686-win7-windows-gnu`, que evitan esas APIs y
+compilan `client/src/voice_win7.rs` en lugar de `cpal`: el chat de voz no está
+disponible, pero el resto del juego funciona igual. Requiere Windows 7 SP1 y
+el Universal C Runtime (KB2999226), que suele venir con Windows Update.
+También funciona en Windows 8/8.1/10/11 (32 bits solo hasta Windows 10).
 
 ## Chat
 
