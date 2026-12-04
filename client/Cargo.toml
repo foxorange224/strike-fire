@@ -18,5 +18,8 @@ glutin = { workspace = true }
 glutin-winit = { workspace = true }
 glow = { workspace = true }
 bytemuck = { workspace = true }
-cpal = { workspace = true }
 arboard = { workspace = true }
+
+# cpal/WASAPI requiere Windows 8; en el target win7 se usa un stub sin voz.
+[target.'cfg(not(target_vendor = "win7"))'.dependencies]
+cpal = { workspace = true }
