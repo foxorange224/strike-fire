@@ -61,6 +61,17 @@ distribuible (cliente + servidor + LEEME) se genera en
 `target/windows-dist/strike-fire-windows-x86_64.zip`. El cliente es un
 ejecutable GUI con icono propio y guarda sus logs en `sf-client.log`.
 
+El build estándar requiere **Windows 10 u 11 de 64 bits**. No arranca en
+Windows 7: el `std` de Rust para `x86_64-pc-windows-gnu` enlaza APIs que no
+existen en Windows 7 (`WaitOnAddress`, `ProcessPrng`,
+`GetSystemTimePreciseAsFileTime`) y el backend de audio `cpal`/WASAPI exige
+Windows 8. El servidor sí se puede compilar para Windows 7 con el target tier
+3 `x86_64-win7-windows-gnu` (nightly, `-Z build-std=std` y
+`CC_x86_64_win7_windows_gnu=x86_64-w64-mingw32-gcc`); el binario resultante
+solo necesita el Universal C Runtime (KB2999226) en Windows 7 SP1. El cliente
+no, porque `cpal`/WASAPI exige Windows 8 y habría que desactivar o sustituir
+el chat de voz.
+
 ## Chat
 
 El chat es estilo Minecraft: se abre con **T** (o con `/` escribiendo el
