@@ -10,7 +10,7 @@ use crate::settings::{
 };
 use crate::ui::{TextFieldId, TextFields};
 use crate::voice::{VoiceChat, VoiceDevices, enumerate_devices};
-use glam::Vec3;
+use glam::{Vec2, Vec3};
 use sf_common::chat::{COMMANDS, ChatCommand, ChatLine, parse_command};
 use sf_common::consts::{
     MAX_CATCHUP_STEPS, PLAYER_EYE_HEIGHT, PLAYER_SNEAK_EYE_HEIGHT, TICK_DT, TICK_HZ,
@@ -383,6 +383,8 @@ pub struct App {
     /// pulsar los botones de zoom y salir.
     map_open: bool,
     map_zoom: f32,
+    /// Desplazamiento del mapa completo respecto al centro del suelo.
+    map_pan: Vec2,
     /// Avisos de conexión/desconexión en pantalla, con su tiempo restante.
     notices: Vec<(String, f32)>,
     pub voice: VoiceChat,
@@ -490,6 +492,7 @@ impl App {
             cinematic_amount: 0.0,
             map_open: false,
             map_zoom: 1.0,
+            map_pan: Vec2::ZERO,
             notices: Vec::new(),
             voice: VoiceChat::new(),
         }
@@ -741,8 +744,13 @@ impl App {
             return;
         }
         self.map_open = true;
-        self.map_zoom = self.map_zoom.clamp(1.0, 3.0);
+        self.map_zoom = 1.0;
+        self.map_pan = Vec2::ZERO;
         self.menu_clicked = false;
+        self.menu_cooldown = 0.0;
+        if let Some(renderer) = self.renderer.as_mut() {
+            renderer.reset_map_drag();
+        }
         self.release_cursor();
     }
 
@@ -752,6 +760,9 @@ impl App {
         }
         self.map_open = false;
         self.menu_clicked = false;
+        if let Some(renderer) = self.renderer.as_mut() {
+            renderer.reset_map_drag();
+        }
         if self.app_state == AppState::Playing {
             self.grab_cursor();
         }
@@ -1417,17 +1428,15 @@ impl App {
             return;
         };
 
-        // La escena 3D solo se dibuja en el menú principal. Ajustes usa
-        // un fondo oscuro: no tiene sentido animar el
-        // mundo detrás de una pantalla de configuración y así no consume
-        // GPU. Desde el pausa se usa el fondo semitransparente del
-        // overlay para mantener la escena visible debajo.
-        if self.menu_screen == MenuScreen::Main {
-            renderer.draw_menu_background(&gl_window.gl, width, height, self.menu_time);
-        } else if self.settings_return_pause {
-            renderer.draw_dark_overlay(&gl_window.gl, width, height);
-        } else {
+        // Ajustes usa un fondo oscuro opaco, también cuando se abre desde la
+        // pausa: el overlay semitransparente anterior dependía del frame que
+        // quedaba en el buffer y podía verse negro. El resto de pantallas de
+        // menú comparten el mundo animado del menú principal; la pausa sigue
+        // mostrando la escena del juego.
+        if self.menu_screen == MenuScreen::Settings {
             renderer.draw_dark_background(&gl_window.gl, width, height);
+        } else {
+            renderer.draw_menu_background(&gl_window.gl, width, height, self.menu_time);
         }
 
         let action = if self.menu_screen == MenuScreen::CreateServer {
@@ -2869,13 +2878,15 @@ impl App {
                 &self.net_players,
                 self.net.as_ref().and_then(|net| net.id()),
                 self.map_zoom,
+                &mut self.map_pan,
                 self.mouse_pos,
                 self.menu_clicked,
+                self.mouse_left_down,
             );
             self.menu_clicked = false;
             match action {
-                MapAction::ZoomIn => self.map_zoom = (self.map_zoom * 1.25).clamp(1.0, 3.0),
-                MapAction::ZoomOut => self.map_zoom = (self.map_zoom / 1.25).clamp(1.0, 3.0),
+                MapAction::ZoomIn => self.map_zoom = (self.map_zoom * 1.25).clamp(1.0, 4.0),
+                MapAction::ZoomOut => self.map_zoom = (self.map_zoom / 1.25).clamp(1.0, 4.0),
                 MapAction::Close => close_map_after = true,
                 MapAction::None => {}
             }
@@ -3104,7 +3115,12 @@ impl ApplicationHandler for App {
                     MouseScrollDelta::LineDelta(_, y) => y.round() as i32,
                     MouseScrollDelta::PixelDelta(pos) => (pos.y / 30.0).round() as i32,
                 };
-                if self.chat.open {
+                if self.map_open {
+                    if lines != 0 {
+                        let factor = 1.2_f32.powi(lines);
+                        self.map_zoom = (self.map_zoom * factor).clamp(1.0, 4.0);
+                    }
+                } else if self.chat.open {
                     if lines != 0 {
                         self.chat.scroll_by(lines * 3);
                     }
@@ -3132,6 +3148,22 @@ impl ApplicationHandler for App {
                     let shift = self.modifiers.shift_key();
                     let hit_field = (self.app_state == AppState::Menu || self.chat.open)
                         && self.text_fields.press_at(self.mouse_pos, shift).is_some();
+                    // El apodo de Ajustes vive en General: si se pulsa su campo,
+                    // selecciona también la fila para que el teclado sepa qué
+                    // ajuste editar (el foco del campo por sí solo no basta).
+                    if hit_field
+                        && self.menu_screen == MenuScreen::Settings
+                        && self.text_fields.focused() == Some(TextFieldId::Nickname)
+                    {
+                        self.settings_ui.select_category(SettingsCategory::General);
+                        if let Some(index) = SettingsCategory::General
+                            .settings()
+                            .iter()
+                            .position(|id| *id == SettingId::PlayerName)
+                        {
+                            self.settings_ui.selected = index;
+                        }
+                    }
                     if !hit_field {
                         self.menu_clicked = true;
                         // Un clic fuera de un campo de texto saca el foco

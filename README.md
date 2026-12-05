@@ -101,6 +101,14 @@ disponible, pero el resto del juego funciona igual. Requiere Windows 7 SP1 y
 el Universal C Runtime (KB2999226), que suele venir con Windows Update.
 También funciona en Windows 8/8.1/10/11 (32 bits solo hasta Windows 10).
 
+## Mapa
+
+El minimapa y el mapa completo (**M**) usan la misma flecha para el jugador.
+Con el mapa abierto, arrastra con el botón izquierdo para desplazarte (el
+centro queda limitado a los bordes del terreno) y usa la rueda del ratón para
+acercar o alejar entre 1× y 4×. Los botones **ACERCAR +**, **ALEJAR -** y
+**SALIR (M)** siguen disponibles, y al abrirlo se muestra centrado a 1×.
+
 ## Chat
 
 El chat es estilo Minecraft: se abre con **T** (o con `/` escribiendo el
@@ -162,7 +170,12 @@ derecha el panel con las opciones de la categoría seleccionada. Con el ratón
 puedes hacer clic en una categoría o usar las flechas / `Tab` para cambiar de
 categoría.
 
-- El fondo es oscuro semitransparente tipo pausa (no se anima el mundo 3D).
+- El fondo es oscuro y opaco, también al abrir Ajustes desde la pausa. El resto
+  de pantallas de menú (Multijugador, Crear servidor, Buscar servidor) usan el
+  mundo animado del menú principal; durante la partida y la pausa se sigue
+  viendo la escena del juego.
+- El nombre se edita en su propio campo y las teclas se cambian haciendo clic
+  en el valor: esas filas no muestran botones `+`/`-`.
 - Los sliders se ajustan arrastrando el track (funciona aunque el puntero se
   salga del eje vertical) o haciendo clic sobre el track.
 - Las teclas se pueden reasignar en **Controles** (Avanzar, Retroceder, Izquierda,
@@ -220,7 +233,8 @@ Dentro de `client/src`:
   bitmap 5×7), `texture.rs` (texturas procedurales), `sky.rs` (degradado),
   `world.rs` (piso + bloques), `mod.rs` (orden del frame).
 - `render/player.rs` — modelo articulado (cabeza, torso, brazos, piernas),
-  piel 64×64 con UV de caja, animación de marcha/agache y mano en 1ª persona.
+  piel 64×64 con UV de caja, animación de marcha/agache, respiración de brazos
+  en reposo y mano en 1ª persona con un brazo alargado solo para el viewmodel.
 - `view/camera.rs` — cámara (look de ratón, matrices, vista invertida para la
   mano).
 - `app.rs` — bucle de `winit`, acumulador de ticks fijos, entrada → `InputCommand`,
@@ -230,7 +244,8 @@ Dentro de `client/src`:
 - `chat.rs` — estado del chat (historial, desvanecimiento, scroll, autocompletado).
 - `voice.rs` — captura, remuestreo, PTT/umbral y mezcla de audio.
 - `ragdoll.rs` — simulación Verlet del cuerpo al morir (siete partículas con
-  masa, restricciones de distancia, gravedad y colisión con el mapa).
+  masa, restricciones de distancia, gravedad, colisión con el mapa y colisión
+  entre las propias partes).
 
 Dentro de `common/src`:
 
@@ -280,18 +295,26 @@ Dentro de `common/src`:
   anclajes relativos (esquinas, centro, bordes) y el texto que no cabe se
   reduce con `text_pixel_to_fit`; el minimapa y el mapa completo recortan su
   contenido con `glScissor` para no invadir el resto de la pantalla.
+- **Mapa completo** (`client/src/render/mod.rs`): marco rectangular con el
+  terreno sin deformar, paneo arrastrando con el botón izquierdo (limitado a
+  los bordes del suelo), zoom con la rueda entre 1× y 4× y botones de
+  acercar/alejar/salir. La flecha del jugador comparte geometría con la del
+  minimapa.
 - **Menú y cine**: el menú dibuja el mundo de prueba en vivo con una cámara que
   orbita y un panel lateral estilo Minecraft; el nombre se edita ahí mismo.
-  `F1` interpola la mano fuera de cámara y oculta HUD, minimapa, crosshair,
-  viñeta y flashes; al desactivarlo todo vuelve a su pose base.
+  El mismo fondo animado se usa en Multijugador y en Crear/Buscar servidor,
+  mientras que Ajustes mantiene un fondo oscuro opaco. `F1` interpola la mano
+  fuera de cámara y oculta HUD, minimapa, crosshair, viñeta y flashes; al
+  desactivarlo todo vuelve a su pose base.
 - **Muerte cinematográfica**: al morir, la cámara baja hasta el suelo y ladea
   el horizonte durante 1,2 s, la mano se desliza fuera del encuadre y una
   viñeta oscura cierra la pantalla; el HUD normal se oculta y solo queda el
   aviso de respawn. En tercera persona el cuerpo cae como un ragdoll de siete
   partículas (cabeza, pecho, pelvis, manos y pies) con masas y restricciones
-  distintas; el impulso de muerte nace en la zona impactada y arrastra al
-  resto. La muerte y el respawn siguen siendo autoritativos del servidor:
-  esto es solo presentación.
+  distintas; las partes también colisionan entre sí salvo las unidas por una
+  restricción, así que los brazos no se funden con el torso. El impulso de
+  muerte nace en la zona impactada y arrastra al resto. La muerte y el respawn
+  siguen siendo autoritativos del servidor: esto es solo presentación.
 - **Combate por zonas**: el servidor lanza el rayo de melee contra cajas
   locales de cabeza, torso, brazos y piernas. La cabeza hace `2×` de daño, el
   torso `1×`, los brazos `0,5×` y las piernas `0,6×`; el cooldown de `0,35 s`
@@ -305,7 +328,10 @@ Dentro de `common/src`:
 - **Skin 64×64** (`client/src/render/player.rs`): gris por defecto, generada
   con ruido y una cara mínima. Cada caja muestra sus seis rectángulos del
   atlas, sin mipmaps. El cuerpo son seis cajas en un único VBO dibujado con
-  una sola matriz de modelo por articulación; la escala es `1,8 / 32`.
+  una sola matriz de modelo por articulación; la escala es `1,8 / 32`. Los
+  brazos de todos los jugadores respiran en reposo con la misma frecuencia que
+  la mano en primera persona, y el viewmodel usa un brazo alargado para que la
+  tapa inferior no aparezca al golpear.
 - **Chat y voz**: el chat comparte tipos, saneado y autocompletado en
   `common/src/chat.rs`; el audio viaja como PCM mono 16 kHz en paquetes de
   20 ms (`common/src/voice.rs`). El servidor retransmite la voz y aplica un

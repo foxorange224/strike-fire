@@ -113,6 +113,14 @@ const CONSTRAINTS: [Constraint; 9] = [
     },
 ];
 
+/// ¿El par ya está unido por una restricción? Esos pares no deben colisionar
+/// como esferas: la restricción ya define su distancia.
+fn constrained_pair(a: usize, b: usize) -> bool {
+    CONSTRAINTS.iter().any(|constraint| {
+        (constraint.a == a && constraint.b == b) || (constraint.a == b && constraint.b == a)
+    })
+}
+
 pub struct Ragdoll {
     particles: [Particle; PARTICLE_COUNT],
     /// Guiñada inicial: da una referencia estable para separar izquierda y
@@ -234,6 +242,7 @@ impl Ragdoll {
             for _ in 0..SOLVER_ITERATIONS {
                 self.solve_constraints();
                 self.collide(world);
+                self.collide_particles();
             }
         }
     }
@@ -340,6 +349,45 @@ impl Ragdoll {
                         particle.prev.z = particle.pos.z;
                     }
                 }
+            }
+        }
+    }
+
+    /// Colisión entre partes del mismo ragdoll. Se modelan como esferas con
+    /// los radios de cada partícula; los pares unidos por una restricción se
+    /// omiten para no pelear con el esqueleto. Mover `pos` y `prev` a la vez
+    /// conserva la velocidad de Verlet y evita que la corrección inyecte
+    /// energía.
+    fn collide_particles(&mut self) {
+        for i in 0..PARTICLE_COUNT {
+            for j in (i + 1)..PARTICLE_COUNT {
+                if constrained_pair(i, j) {
+                    continue;
+                }
+                let a = self.particles[i];
+                let b = self.particles[j];
+                let delta = b.pos - a.pos;
+                let distance = delta.length();
+                let min_distance = a.radius + b.radius;
+                if distance >= min_distance {
+                    continue;
+                }
+                let total = a.inv_mass + b.inv_mass;
+                if total <= 0.0 {
+                    continue;
+                }
+                let normal = if distance > 1e-6 {
+                    delta / distance
+                } else {
+                    Vec3::X
+                };
+                let correction = normal * (min_distance - distance);
+                let move_a = correction * (a.inv_mass / total);
+                let move_b = correction * (b.inv_mass / total);
+                self.particles[i].pos -= move_a;
+                self.particles[i].prev -= move_a;
+                self.particles[j].pos += move_b;
+                self.particles[j].prev += move_b;
             }
         }
     }
@@ -515,5 +563,56 @@ mod tests {
             difference < 0.05,
             "el ragdoll cambió con los FPS: {difference:.3}"
         );
+    }
+
+    #[test]
+    fn las_partes_no_restringidas_no_se_solapan() {
+        let mut ragdoll = Ragdoll::from_death(
+            Vec3::new(0.0, 0.0, 8.0),
+            0.0,
+            1.62,
+            death(HitZone::Torso, Vec3::ZERO),
+        );
+        // Dos manos solapadas en el mismo punto: la colisión entre partículas
+        // debe separarlas hasta la suma de sus radios.
+        ragdoll.particles[LEFT_HAND].pos = Vec3::new(0.0, 1.0, 8.0);
+        ragdoll.particles[LEFT_HAND].prev = ragdoll.particles[LEFT_HAND].pos;
+        ragdoll.particles[RIGHT_HAND].pos = Vec3::new(0.0, 1.0, 8.0);
+        ragdoll.particles[RIGHT_HAND].prev = ragdoll.particles[RIGHT_HAND].pos;
+        ragdoll.collide_particles();
+        let distance =
+            (ragdoll.particles[LEFT_HAND].pos - ragdoll.particles[RIGHT_HAND].pos).length();
+        let minimum = ragdoll.particles[LEFT_HAND].radius + ragdoll.particles[RIGHT_HAND].radius;
+        assert!(
+            distance >= minimum - 1e-4,
+            "las manos siguen solapadas: {distance:.4} < {minimum:.4}"
+        );
+    }
+
+    #[test]
+    fn tras_simular_las_partes_no_restringidas_no_se_penetran() {
+        let world = World::test_map();
+        let mut ragdoll = Ragdoll::from_death(
+            Vec3::new(0.0, 0.0, 8.0),
+            0.0,
+            1.62,
+            death(HitZone::Torso, Vec3::new(2.0, 1.0, 0.0)),
+        );
+        for _ in 0..240 {
+            ragdoll.step(&world, 1.0 / 60.0);
+        }
+        for i in 0..PARTICLE_COUNT {
+            for j in (i + 1)..PARTICLE_COUNT {
+                if constrained_pair(i, j) {
+                    continue;
+                }
+                let distance = (ragdoll.particles[i].pos - ragdoll.particles[j].pos).length();
+                let minimum = ragdoll.particles[i].radius + ragdoll.particles[j].radius;
+                assert!(
+                    distance + 2e-3 >= minimum,
+                    "partículas {i} y {j} se penetran: {distance:.4} < {minimum:.4}"
+                );
+            }
+        }
     }
 }

@@ -78,6 +78,8 @@ pub struct Renderer {
     /// resuelve en `draw_menu` aunque el ratón salga del eje vertical.
     settings_slider_drag: Option<SettingId>,
     settings_slider_tracks: Vec<(SettingId, f32, f32)>,
+    /// Última posición del ratón mientras se arrastra el mapa completo.
+    map_drag_last: Option<(f32, f32)>,
 }
 
 impl Renderer {
@@ -121,7 +123,14 @@ void main() {
             last_frame_time: 0.0,
             settings_slider_drag: None,
             settings_slider_tracks: Vec::new(),
+            map_drag_last: None,
         })
+    }
+
+    /// Cancela un arrastre del mapa si se cierra o se reabre mientras el
+    /// botón sigue pulsado.
+    pub fn reset_map_drag(&mut self) {
+        self.map_drag_last = None;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -221,7 +230,7 @@ void main() {
 
         // Jugadores remotos: mismo modelo, con profundidad y culling activos.
         for remote in remotes {
-            self.player.draw(gl, &view_projection, remote);
+            self.player.draw(gl, &view_projection, remote, time);
         }
 
         if view.first_person {
@@ -241,7 +250,7 @@ void main() {
                 view.death,
             );
         } else {
-            self.player.draw(gl, &view_projection, view);
+            self.player.draw(gl, &view_projection, view, time);
         }
 
         // Postprocesado de la escena (tinte + viñeta) antes del HUD.
@@ -492,16 +501,16 @@ void main() {
             death: 0.0,
             ragdoll: None,
         };
-        self.player.draw(gl, &view_projection, &model);
+        self.player.draw(gl, &view_projection, &model, time);
         unsafe {
             gl.disable(glow::CULL_FACE);
             gl.disable(glow::DEPTH_TEST);
         }
     }
 
-    /// Limpia la pantalla con un fondo oscuro. Ajustes lo usa en
-    /// vez de la escena 3D del menú principal: no tiene sentido animar el
-    /// mundo detrás de una pantalla de configuración y así no consume GPU.
+    /// Limpia la pantalla con un fondo oscuro. Ajustes lo usa en vez de la
+    /// escena 3D del menú principal: no tiene sentido animar el mundo detrás
+    /// de una pantalla de configuración y así no consume GPU.
     pub fn draw_dark_background(&self, gl: &glow::Context, width: u32, height: u32) {
         if width == 0 || height == 0 {
             return;
@@ -510,35 +519,6 @@ void main() {
             gl.viewport(0, 0, width as i32, height as i32);
             gl.clear_color(0.02, 0.03, 0.055, 1.0);
             gl.clear(glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT);
-        }
-    }
-
-    /// Fondo oscuro semitransparente tipo pausa, sin limpiar el buffer:
-    /// deja visible el frame anterior (la escena del juego) bajo una capa
-    /// oscura. Se usa al abrir Ajustes desde el pausa.
-    pub fn draw_dark_overlay(&mut self, gl: &glow::Context, width: u32, height: u32) {
-        if width == 0 || height == 0 {
-            return;
-        }
-        let hud = &mut self.hud;
-        hud.begin(width as f32, height as f32);
-        unsafe {
-            gl.enable(glow::BLEND);
-            gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
-            gl.disable(glow::DEPTH_TEST);
-            gl.depth_mask(false);
-        }
-        hud.rect(
-            0.0,
-            0.0,
-            width as f32,
-            height as f32,
-            [0.02, 0.03, 0.055, 0.85],
-        );
-        let _ = hud.draw(gl);
-        unsafe {
-            gl.depth_mask(true);
-            gl.enable(glow::DEPTH_TEST);
         }
     }
 
@@ -921,10 +901,23 @@ void main() {
                     hud.rect(row_x, ry, row_w, row_h, bg);
 
                     let btn_sz = (26.0 * px).min(row_h * 0.62).max(14.0);
+                    // Solo los ajustes que se incrementan/decrementan llevan
+                    // steppers. El nombre se edita en su campo y las teclas se
+                    // cambian haciendo clic en el valor.
+                    let steppers =
+                        !matches!(id.kind(), SettingKind::Text | SettingKind::KeyBind(_));
                     let plus_x = row_x + row_w - 8.0 * px - btn_sz;
                     let minus_x = plus_x - btn_sz - 5.0 * px;
-                    let value_w = (120.0 * px).min(row_w * 0.34);
-                    let val_x = (minus_x - value_w - 6.0 * px).max(row_x + 8.0 * px);
+                    let (val_x, value_w) = if steppers {
+                        let value_w = (120.0 * px).min(row_w * 0.34);
+                        (
+                            (minus_x - value_w - 6.0 * px).max(row_x + 8.0 * px),
+                            value_w,
+                        )
+                    } else {
+                        let val_x = row_x + row_w * 0.48;
+                        (val_x, (row_x + row_w - 8.0 * px - val_x).max(40.0))
+                    };
                     let label_room = (val_x - row_x - 16.0 * px).max(20.0);
                     let label_px = mpx.min(hud.text_pixel_to_fit(label_room, id.label()));
                     hud.text_shadow(
@@ -948,36 +941,40 @@ void main() {
                     }
 
                     let by = ry + (row_h - btn_sz) * 0.5;
-                    let minus_hover = mouse.0 >= minus_x
+                    let minus_hover = steppers
+                        && mouse.0 >= minus_x
                         && mouse.0 <= minus_x + btn_sz
                         && mouse.1 >= by
                         && mouse.1 <= by + btn_sz;
-                    let plus_hover = mouse.0 >= plus_x
+                    let plus_hover = steppers
+                        && mouse.0 >= plus_x
                         && mouse.0 <= plus_x + btn_sz
                         && mouse.1 >= by
                         && mouse.1 <= by + btn_sz;
-                    for (bx, hover_btn, symbol) in
-                        [(minus_x, minus_hover, "-"), (plus_x, plus_hover, "+")]
-                    {
-                        hud.rect(
-                            bx,
-                            by,
-                            btn_sz,
-                            btn_sz,
-                            if hover_btn {
-                                [0.38, 0.44, 0.62, 0.95]
-                            } else {
-                                [0.16, 0.20, 0.29, 0.95]
-                            },
-                        );
-                        let sym_px = mpx.min((btn_sz / 5.5).max(1.0));
-                        hud.text_shadow(
-                            (bx + (btn_sz - hud.text_width(sym_px, symbol)) * 0.5).round(),
-                            (by + (btn_sz - 7.0 * sym_px) * 0.5).round(),
-                            sym_px,
-                            [1.0, 1.0, 1.0, 1.0],
-                            symbol,
-                        );
+                    if steppers {
+                        for (bx, hover_btn, symbol) in
+                            [(minus_x, minus_hover, "-"), (plus_x, plus_hover, "+")]
+                        {
+                            hud.rect(
+                                bx,
+                                by,
+                                btn_sz,
+                                btn_sz,
+                                if hover_btn {
+                                    [0.38, 0.44, 0.62, 0.95]
+                                } else {
+                                    [0.16, 0.20, 0.29, 0.95]
+                                },
+                            );
+                            let sym_px = mpx.min((btn_sz / 5.5).max(1.0));
+                            hud.text_shadow(
+                                (bx + (btn_sz - hud.text_width(sym_px, symbol)) * 0.5).round(),
+                                (by + (btn_sz - 7.0 * sym_px) * 0.5).round(),
+                                sym_px,
+                                [1.0, 1.0, 1.0, 1.0],
+                                symbol,
+                            );
+                        }
                     }
 
                     let value_y = ry + 6.0 * px;
@@ -1081,21 +1078,17 @@ void main() {
                     }
                     if clicked && minus_hover {
                         ui.selected = i;
-                        if let Some(id) = ui.selected_id() {
-                            if let Some(next_action) = adjust(id, -1, settings) {
-                                action = next_action;
-                            }
-                            ui.saved_timer = 2.0;
+                        if let Some(next_action) = adjust(*id, -1, settings) {
+                            action = next_action;
                         }
+                        ui.saved_timer = 2.0;
                     }
                     if clicked && plus_hover {
                         ui.selected = i;
-                        if let Some(id) = ui.selected_id() {
-                            if let Some(next_action) = adjust(id, 1, settings) {
-                                action = next_action;
-                            }
-                            ui.saved_timer = 2.0;
+                        if let Some(next_action) = adjust(*id, 1, settings) {
+                            action = next_action;
                         }
+                        ui.saved_timer = 2.0;
                     }
                     if clicked && hover && !minus_hover && !plus_hover && !value_hover {
                         ui.selected = i;
@@ -1917,18 +1910,11 @@ void main() {
             );
         }
 
-        // Flecha del jugador: siempre centrada y apuntando hacia arriba.
+        // Flecha del jugador: siempre centrada y apuntando hacia arriba. Usa
+        // la misma geometría que la flecha del mapa completo.
         let len = (size * 0.17).max(12.0 * scale);
-        let half_w = len * 0.52;
-        let tip = [cx, cy - len * 0.55];
-        let left = [cx + half_w, cy + len * 0.45];
-        let notch = [cx, cy + len * 0.10];
-        let right = [cx - half_w, cy + len * 0.45];
-        let cursor = [tip, left, notch, right];
-        let outline =
-            cursor.map(|point| [cx + (point[0] - cx) * 1.28, cy + (point[1] - cy) * 1.28]);
-        self.hud.quad(outline, [0.02, 0.03, 0.05, 0.92]);
-        self.hud.quad(cursor, [1.0, 0.9, 0.3, 1.0]);
+        self.hud
+            .player_arrow(cx, cy, 0.0, len, [1.0, 0.9, 0.3, 1.0]);
 
         // Indicadores de equipo (placeholder) dentro del área recortada.
         if server_mode == GameMode::Teams {
@@ -2152,8 +2138,9 @@ void main() {
         }
     }
     /// Mapa completo (M): terreno estático visto desde arriba, marcadores en
-    /// su posición real y botones de zoom/salida. Sustituye al minimapa
-    /// mientras está abierto.
+    /// su posición real, paneo con el ratón y zoom con la rueda. El marco es
+    /// rectangular para aprovechar la pantalla; el contenido mantiene la
+    /// proporción del mundo.
     #[allow(clippy::too_many_arguments)]
     pub fn draw_full_map(
         &mut self,
@@ -2164,50 +2151,68 @@ void main() {
         players: &[NetPlayerState],
         my_id: Option<u32>,
         zoom: f32,
+        pan: &mut glam::Vec2,
         mouse: (f32, f32),
         clicked: bool,
+        mouse_down: bool,
     ) -> MapAction {
         let (w, h) = (width as f32, height as f32);
+        self.hud.begin(w, h);
         let px = self.hud.scale();
         let mpx = px.max(2.0);
-        let side = (h * 0.66).min(w * 0.82).max(120.0);
-        let map_x = ((w - side) * 0.5).round();
-        let map_y = ((h - side) * 0.42).max(42.0 * px).round();
         let b = 2.0 * px.max(1.0);
+        let gap = 10.0 * px;
+        let margin = 24.0 * px;
+        let title_h = 10.0 * px;
+        let btn_h = (36.0 * px).max(24.0);
+
+        // Viewport rectangular 3:2, con sitio para el título y los botones.
+        let max_w = (w - margin * 2.0).max(160.0);
+        let max_h = (h - margin * 2.0 - title_h - gap * 2.0 - btn_h).max(120.0);
+        let mut map_h = (h * 0.58).min(max_h);
+        let mut map_w = map_h * 1.5;
+        if map_w > max_w {
+            map_w = max_w;
+            map_h = map_w / 1.5;
+        }
+        let map_x = ((w - map_w) * 0.5).round();
+        let map_y = (margin + title_h + gap).round();
+        let view_x = map_x + b;
+        let view_y = map_y + b;
+        let view_w = (map_w - b * 2.0).max(1.0);
+        let view_h = (map_h - b * 2.0).max(1.0);
 
         unsafe {
             gl.enable(glow::BLEND);
             gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
         }
-        self.hud.begin(w, h);
         self.hud.rect(0.0, 0.0, w, h, [0.015, 0.025, 0.045, 0.9]);
         self.hud.rect(
             map_x - b,
             map_y - b,
-            side + b * 2.0,
-            side + b * 2.0,
+            map_w + b * 2.0,
+            map_h + b * 2.0,
             [0.55, 0.62, 0.75, 0.95],
         );
         self.hud
-            .rect(map_x, map_y, side, side, [0.035, 0.06, 0.09, 1.0]);
+            .rect(map_x, map_y, map_w, map_h, [0.035, 0.06, 0.09, 1.0]);
 
-        let title = format!("MAPA COMPLETO   X{zoom:.1}");
-        let tw = self.hud.text_width(mpx, &title);
+        let title = format!("MAPA COMPLETO   X{zoom:.1}   ARRASTRA PARA MOVER");
+        let title_px = mpx.min(self.hud.text_pixel_to_fit(w - margin * 2.0, &title));
+        let tw = self.hud.text_width(title_px, &title);
         self.hud.text_shadow(
             ((w - tw) * 0.5).round(),
-            (10.0 * px).round(),
-            mpx,
+            (margin * 0.5).round(),
+            title_px,
             [0.92, 0.95, 1.0, 1.0],
             &title,
         );
 
         // Botones anclados bajo el mapa, siempre dentro de la pantalla.
-        let gap = 10.0 * px;
-        let btn_h = (36.0 * px).max(24.0);
-        let btn_w = (((w - 48.0 * px - gap * 2.0) / 3.0).min(190.0 * px)).max(54.0);
+        let btn_w = (((w - margin * 2.0 - gap * 2.0) / 3.0).min(190.0 * px)).max(54.0);
         let row_w = btn_w * 3.0 + gap * 2.0;
         let row_x = ((w - row_w) * 0.5).round();
-        let row_y = ((map_y + side + 12.0 * px).min(h - 10.0 * px - btn_h)).max(map_y + side);
+        let row_y = (map_y + map_h + gap).round();
         let labels = ["ACERCAR +", "ALEJAR -", "SALIR (M)"];
         let mut action = MapAction::None;
         for (i, label) in labels.iter().enumerate() {
@@ -2248,23 +2253,53 @@ void main() {
             log::error!("mapa: {e}");
         }
 
+        // Geometría del mundo y límites del paneo. La escala usa el lado que
+        // menos encaja para que el mapa completo quepa entero a zoom 1.
+        let floor = &self.world_data.floor;
+        let floor_w = (floor.max.x - floor.min.x).max(0.001);
+        let floor_h = (floor.max.y - floor.min.y).max(0.001);
+        let floor_center = (floor.min + floor.max) * 0.5;
+        let zoom = zoom.clamp(1.0, 4.0);
+        let fit_scale = (view_w / floor_w).min(view_h / floor_h);
+        let world_scale = fit_scale * zoom;
+        let visible_half = glam::Vec2::new(view_w * 0.5 / world_scale, view_h * 0.5 / world_scale);
+        let floor_half = glam::Vec2::new(floor_w * 0.5, floor_h * 0.5);
+        let limit = glam::Vec2::new(
+            (floor_half.x - visible_half.x).max(0.0),
+            (floor_half.y - visible_half.y).max(0.0),
+        );
+
+        // Arrastre con el botón izquierdo dentro del viewport.
+        let inside_viewport = mouse.0 >= view_x
+            && mouse.0 <= view_x + view_w
+            && mouse.1 >= view_y
+            && mouse.1 <= view_y + view_h;
+        if clicked && inside_viewport {
+            self.map_drag_last = Some(mouse);
+        }
+        if !mouse_down {
+            self.map_drag_last = None;
+        } else if let Some(last) = self.map_drag_last {
+            pan.x -= (mouse.0 - last.0) / world_scale;
+            pan.y -= (mouse.1 - last.1) / world_scale;
+            self.map_drag_last = Some(mouse);
+        }
+        pan.x = pan.x.clamp(-limit.x, limit.x);
+        pan.y = pan.y.clamp(-limit.y, limit.y);
+        let world_center = floor_center + *pan;
+
         // Contenido recortado al interior del marco.
-        let sx = (map_x + b).round() as i32;
-        let sy = (h - map_y - side + b).round() as i32;
-        let ss = (side - b * 2.0).round().max(1.0) as i32;
+        let sx = view_x.round() as i32;
+        let sy = (h - view_y - view_h).round() as i32;
+        let sw = view_w.round().max(1.0) as i32;
+        let sh = view_h.round().max(1.0) as i32;
         unsafe {
             gl.enable(glow::SCISSOR_TEST);
-            gl.scissor(sx, sy.max(0), ss, ss);
+            gl.scissor(sx, sy.max(0), sw, sh);
         }
         self.hud.begin(w, h);
-        let floor = &self.world_data.floor;
-        let span = (floor.max.x - floor.min.x)
-            .max(floor.max.y - floor.min.y)
-            .max(0.001);
-        let world_scale = (side - b * 4.0) / span * zoom.clamp(1.0, 3.0);
-        let world_center = (floor.min + floor.max) * 0.5;
-        let map_cx = map_x + side * 0.5;
-        let map_cy = map_y + side * 0.5;
+        let map_cx = map_x + map_w * 0.5;
+        let map_cy = map_y + map_h * 0.5;
         let map_point = |x: f32, z: f32| -> [f32; 2] {
             [
                 map_cx + (x - world_center.x) * world_scale,
@@ -2305,57 +2340,25 @@ void main() {
             );
         }
 
-        // Marcadores: el local es la flecha amarilla orientada; los remotos
-        // son puntos del color de su equipo (o grises si están muertos).
+        // Marcadores remotos; el local siempre se dibuja desde la vista para
+        // que la flecha no desaparezca si aún no ha llegado el snapshot.
+        let len = (12.0 * px).max(7.0);
         for p in players {
-            let [mxp, myp] = map_point(p.pos.x, p.pos.z);
             if Some(p.id) == my_id {
-                let yaw = p.yaw.to_radians();
-                let fx = -yaw.sin();
-                let fy = -yaw.cos();
-                let pxp = -fy;
-                let pyp = fx;
-                let len = (12.0 * px).max(7.0);
-                let tip = [mxp + fx * len * 0.6, myp + fy * len * 0.6];
-                let left = [
-                    mxp - fx * len * 0.4 + pxp * len * 0.42,
-                    myp - fy * len * 0.4 + pyp * len * 0.42,
-                ];
-                let right = [
-                    mxp - fx * len * 0.4 - pxp * len * 0.42,
-                    myp - fy * len * 0.4 - pyp * len * 0.42,
-                ];
-                self.hud
-                    .triangle([mxp, myp - len * 0.1], tip, left, [0.02, 0.03, 0.05, 0.95]);
-                self.hud
-                    .triangle([mxp, myp - len * 0.1], right, tip, [0.02, 0.03, 0.05, 0.95]);
-                self.hud
-                    .triangle([mxp, myp - len * 0.1], tip, left, [1.0, 0.9, 0.3, 1.0]);
-                self.hud
-                    .triangle([mxp, myp - len * 0.1], right, tip, [1.0, 0.9, 0.3, 1.0]);
-            } else {
-                let d = (4.0 * px).max(3.0);
-                let color = if p.health <= 0.0 {
-                    [0.45, 0.47, 0.5, 0.95]
-                } else {
-                    p.team.color()
-                };
-                self.hud.rect(mxp - d * 0.5, myp - d * 0.5, d, d, color);
+                continue;
             }
+            let [mxp, myp] = map_point(p.pos.x, p.pos.z);
+            let d = (4.0 * px).max(3.0);
+            let color = if p.health <= 0.0 {
+                [0.45, 0.47, 0.5, 0.95]
+            } else {
+                p.team.color()
+            };
+            self.hud.rect(mxp - d * 0.5, myp - d * 0.5, d, d, color);
         }
-
-        // La vista se usa para mantener el marcador local aunque el snapshot
-        // aún no haya llegado (por ejemplo, justo al abrir el mapa).
-        if players.is_empty() {
-            let [mxp, myp] = map_point(view.feet.x, view.feet.z);
-            let len = (12.0 * px).max(7.0);
-            self.hud.triangle(
-                [mxp, myp - len * 0.6],
-                [mxp + len * 0.45, myp + len * 0.4],
-                [mxp - len * 0.45, myp + len * 0.4],
-                [1.0, 0.9, 0.3, 1.0],
-            );
-        }
+        let [mxp, myp] = map_point(view.feet.x, view.feet.z);
+        self.hud
+            .player_arrow(mxp, myp, view.yaw_deg, len, [1.0, 0.9, 0.3, 1.0]);
 
         if let Err(e) = self.hud.draw(gl) {
             log::error!("mapa terreno: {e}");

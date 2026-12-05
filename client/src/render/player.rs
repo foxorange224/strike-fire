@@ -49,6 +49,10 @@ const HAND_BASE_POS: Vec3 = Vec3::new(0.711, -1.135, -0.82);
 const HAND_PITCH: f32 = -37.7_f32.to_radians();
 const HAND_YAW: f32 = 16.0_f32.to_radians();
 const HAND_ROLL: f32 = -21.4_f32.to_radians();
+/// Lo que se alarga el brazo del viewmodel hacia abajo, en píxeles de modelo.
+/// La tapa inferior queda así fuera de cámara al golpear; el brazo del cuerpo
+/// (tercera persona y ragdoll) conserva su longitud original.
+const HAND_VIEWMODEL_EXTENSION: f32 = 8.0;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
@@ -200,6 +204,8 @@ pub struct PlayerModel {
     u_model: glow::UniformLocation,
     texture: Texture,
     parts: [PartRange; 6],
+    /// Brazo alargado exclusivo del viewmodel en primera persona.
+    hand: PartRange,
     // Estado de inercia de la mano al mover el raton.
     hand_sway: Vec3,
     hand_prev_yaw: f32,
@@ -228,6 +234,16 @@ impl PlayerModel {
                 count: vertices.len() as i32 - first,
             };
         }
+
+        // El viewmodel necesita un brazo más largo que el del cuerpo para que
+        // la tapa inferior no entre en el encuadre durante el golpe.
+        let first = vertices.len() as i32;
+        let (min, max, rects) = viewmodel_arm_spec();
+        push_box(&mut vertices, min, max, rects);
+        let hand = PartRange {
+            first,
+            count: vertices.len() as i32 - first,
+        };
 
         let shader = Shader::new(
             gl,
@@ -259,6 +275,7 @@ impl PlayerModel {
             u_model,
             texture,
             parts,
+            hand,
             hand_sway: Vec3::ZERO,
             hand_prev_yaw: 0.0,
             hand_prev_pitch: 0.0,
@@ -267,7 +284,7 @@ impl PlayerModel {
     }
 
     /// Dibuja el cuerpo entero (tercera persona).
-    pub fn draw(&self, gl: &glow::Context, view_projection: &Mat4, view: &PlayerView) {
+    pub fn draw(&self, gl: &glow::Context, view_projection: &Mat4, view: &PlayerView, time: f32) {
         unsafe {
             self.begin(gl, view_projection);
             if let Some(ragdoll) = view.ragdoll {
@@ -277,7 +294,7 @@ impl PlayerModel {
             } else {
                 let root = self.root_matrix(view);
                 for part in PARTS {
-                    let model = root * view.part_matrix(part);
+                    let model = root * view.part_matrix(part, time);
                     self.draw_part(gl, part, &model);
                 }
             }
@@ -375,7 +392,7 @@ impl PlayerModel {
 
         unsafe {
             self.begin(gl, view_projection);
-            self.draw_part(gl, Part::RightArm, &world);
+            self.draw_range(gl, self.hand, &world);
             self.end(gl);
         }
     }
@@ -420,8 +437,13 @@ impl PlayerModel {
 
     unsafe fn draw_part(&self, gl: &glow::Context, part: Part, model: &Mat4) {
         unsafe {
+            self.draw_range(gl, self.parts[part.index()], model);
+        }
+    }
+
+    unsafe fn draw_range(&self, gl: &glow::Context, range: PartRange, model: &Mat4) {
+        unsafe {
             gl.uniform_matrix_4_f32_slice(Some(&self.u_model), false, &model.to_cols_array());
-            let range = self.parts[part.index()];
             gl.draw_arrays(glow::TRIANGLES, range.first, range.count);
         }
     }
@@ -439,12 +461,18 @@ impl PlayerModel {
 
 impl PlayerView {
     /// Matriz local de cada parte en píxeles de modelo (antes de escala/raíz).
-    fn part_matrix(&self, part: Part) -> Mat4 {
+    fn part_matrix(&self, part: Part, time: f32) -> Mat4 {
         let slide = self.slide.clamp(0.0, 1.0);
         let walk = 1.0 - slide;
         // El ciclo de marcha se apaga al deslizarse, que tiene pose propia.
         let swing = self.walk_phase.sin() * 0.85 * self.walk_amount * walk;
         let crouch = self.crouch.clamp(0.0, 1.0) * walk;
+
+        // Respiración en reposo: los brazos se abren y cierran muy despacio,
+        // con la misma frecuencia que la mano en primera persona. Se apaga al
+        // caminar y al morir para no competir con el balanceo ni el colapso.
+        let idle = (1.0 - self.walk_amount.clamp(0.0, 1.0)).max(0.0);
+        let breathe = (time * 1.7).sin() * 0.03 * idle * (1.0 - self.death.clamp(0.0, 1.0));
 
         // El torso se inclina hacia delante al agacharse y hacia atrás al
         // deslizarse; cabeza y brazos son hijos suyos, así que acompañan.
@@ -469,14 +497,14 @@ impl PlayerView {
                 torso
                     * rotate_about(
                         Vec3::new(6.0, 22.0, 0.0),
-                        Mat4::from_rotation_x(-swing - 0.4 * crouch - 0.9 * slide),
+                        Mat4::from_rotation_x(-swing - 0.4 * crouch - 0.9 * slide + breathe),
                     )
             }
             Part::LeftArm => {
                 torso
                     * rotate_about(
                         Vec3::new(-6.0, 22.0, 0.0),
-                        Mat4::from_rotation_x(swing - 0.4 * crouch - 0.9 * slide),
+                        Mat4::from_rotation_x(swing - 0.4 * crouch - 0.9 * slide - breathe),
                     )
             }
             Part::RightLeg => rotate_about(
@@ -592,6 +620,17 @@ fn part_spec(part: Part) -> (Vec3, Vec3, [SkinRect; 6]) {
             ],
         ),
     }
+}
+
+/// Geometría del brazo del viewmodel: el mismo brazo derecho, alargado hacia
+/// abajo para que su tapa inferior quede fuera de cámara durante el golpe.
+fn viewmodel_arm_spec() -> (Vec3, Vec3, [SkinRect; 6]) {
+    let (min, max, rects) = part_spec(Part::RightArm);
+    (
+        Vec3::new(min.x, min.y - HAND_VIEWMODEL_EXTENSION, min.z),
+        max,
+        rects,
+    )
 }
 
 /// Emite las seis caras de una caja. Los vértices siguen el mismo bobinado

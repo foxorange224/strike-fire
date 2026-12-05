@@ -233,6 +233,33 @@ impl Hud {
         self.triangle(points[0], points[2], points[3], color);
     }
 
+    /// Flecha del jugador compartida por el minimapa y el mapa completo. Con
+    /// `yaw_deg = 0` apunta hacia arriba; el resto de ángulos la giran como la
+    /// dirección de vista en el mapa.
+    pub fn player_arrow(&mut self, cx: f32, cy: f32, yaw_deg: f32, len: f32, fill: [f32; 4]) {
+        let (sin_yaw, cos_yaw) = yaw_deg.to_radians().sin_cos();
+        let fx = -sin_yaw;
+        let fy = -cos_yaw;
+        let px = -fy;
+        let py = fx;
+        let tip = [cx + fx * len * 0.6, cy + fy * len * 0.6];
+        let left = [
+            cx - fx * len * 0.4 + px * len * 0.42,
+            cy - fy * len * 0.4 + py * len * 0.42,
+        ];
+        let right = [
+            cx - fx * len * 0.4 - px * len * 0.42,
+            cy - fy * len * 0.4 - py * len * 0.42,
+        ];
+        let notch = [cx - fx * len * 0.1, cy - fy * len * 0.1];
+        let outline = |point: [f32; 2]| [cx + (point[0] - cx) * 1.28, cy + (point[1] - cy) * 1.28];
+        let outline_color = [0.02, 0.03, 0.05, 0.92];
+        self.triangle(outline(notch), outline(tip), outline(left), outline_color);
+        self.triangle(outline(notch), outline(right), outline(tip), outline_color);
+        self.triangle(notch, tip, left, fill);
+        self.triangle(notch, right, tip, fill);
+    }
+
     /// Texto con la fuente 5×7. `pixel` es el tamaño de un píxel de glifo.
     /// Se fuerza a píxeles enteros para que el texto se vea nítido sin
     /// subpixel blur ni aliasing.
