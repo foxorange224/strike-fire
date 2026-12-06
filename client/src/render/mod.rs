@@ -26,7 +26,8 @@ use crate::app::MenuAction;
 use crate::app::MenuScreen;
 use crate::chat::ChatState;
 use crate::settings::{
-    BindAction, SettingId, SettingKind, Settings, SettingsCategory, SettingsUiState, key_label,
+    BindAction, MinimapEditorState, SettingId, SettingKind, Settings, SettingsCategory,
+    SettingsUiState, key_label,
 };
 use crate::ui::{TextFieldId, TextFields};
 use crate::view::Camera;
@@ -42,6 +43,15 @@ pub enum MapAction {
     ZoomIn,
     ZoomOut,
     Close,
+}
+
+/// Acción pedida desde el editor visual del minimapa.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MinimapEditorAction {
+    None,
+    Apply,
+    Restore,
+    Exit,
 }
 
 /// Datos de la tabla de TAB. La lista incluye al jugador local (el servidor
@@ -904,8 +914,10 @@ void main() {
                     // Solo los ajustes que se incrementan/decrementan llevan
                     // steppers. El nombre se edita en su campo y las teclas se
                     // cambian haciendo clic en el valor.
-                    let steppers =
-                        !matches!(id.kind(), SettingKind::Text | SettingKind::KeyBind(_));
+                    let steppers = !matches!(
+                        id.kind(),
+                        SettingKind::Text | SettingKind::KeyBind(_) | SettingKind::Action
+                    );
                     let plus_x = row_x + row_w - 8.0 * px - btn_sz;
                     let minus_x = plus_x - btn_sz - 5.0 * px;
                     let (val_x, value_w) = if steppers {
@@ -915,7 +927,14 @@ void main() {
                             value_w,
                         )
                     } else {
-                        let val_x = row_x + row_w * 0.48;
+                        // La fila de acción necesita más espacio para su
+                        // etiqueta larga; el botón sigue siendo holgado.
+                        let label_share = if matches!(id.kind(), SettingKind::Action) {
+                            0.55
+                        } else {
+                            0.48
+                        };
+                        let val_x = row_x + row_w * label_share;
                         (val_x, (row_x + row_w - 8.0 * px - val_x).max(40.0))
                     };
                     let label_room = (val_x - row_x - 16.0 * px).max(20.0);
@@ -930,7 +949,11 @@ void main() {
                     let desc = id.description();
                     let desc_px = px.min(hud.text_pixel_to_fit(label_room, desc));
                     let desc_y = ry + 6.0 * px + 9.0 * label_px;
-                    if desc_y + 7.0 * desc_px <= ry + row_h - 2.0 * px {
+                    // En ventanas muy estrechas ni siquiera a 1 px cabe: es
+                    // preferible ocultarla antes que invadir el botón/valor.
+                    if hud.text_width(desc_px, desc) <= label_room
+                        && desc_y + 7.0 * desc_px <= ry + row_h - 2.0 * px
+                    {
                         hud.text_shadow(
                             row_x + 10.0 * px,
                             desc_y.round(),
@@ -978,6 +1001,22 @@ void main() {
                     }
 
                     let value_y = ry + 6.0 * px;
+                    // El botón de acción ocupa menos que la fila; el clic debe
+                    // limitarse a su caja para que no se active al pulsar el
+                    // fondo de la fila.
+                    let action_button_h = (row_h - 12.0 * px).max(22.0 * px);
+                    let action_button_y = (ry + (row_h - action_button_h) * 0.5).round();
+                    let value_hover = if matches!(id.kind(), SettingKind::Action) {
+                        mouse.0 >= val_x
+                            && mouse.0 <= val_x + value_w
+                            && mouse.1 >= action_button_y
+                            && mouse.1 <= action_button_y + action_button_h
+                    } else {
+                        mouse.0 >= val_x
+                            && mouse.0 <= val_x + value_w
+                            && mouse.1 >= ry
+                            && mouse.1 <= ry + row_h
+                    };
                     if matches!(id.kind(), SettingKind::Text) {
                         let focused = text_fields.focused() == Some(TextFieldId::Nickname);
                         let input = text_fields.get_mut(TextFieldId::Nickname);
@@ -991,6 +1030,32 @@ void main() {
                             focused,
                             [1.0, 0.9, 0.55, 1.0],
                             "JUGADOR",
+                        );
+                    } else if matches!(id.kind(), SettingKind::Action) {
+                        let button_w = value_w;
+                        let button_h = action_button_h;
+                        let button_y = action_button_y;
+                        hud.rect(
+                            val_x,
+                            button_y,
+                            button_w,
+                            button_h,
+                            if value_hover {
+                                [0.38, 0.50, 0.72, 0.98]
+                            } else {
+                                [0.18, 0.24, 0.36, 0.96]
+                            },
+                        );
+                        let label = "CONFIGURAR";
+                        let label_px = mpx.min(hud.text_pixel_to_fit(button_w - 10.0 * px, label));
+                        let label_x =
+                            val_x + (button_w - hud.text_width(label_px, label)).max(0.0) * 0.5;
+                        hud.text_shadow(
+                            label_x.round(),
+                            (button_y + (button_h - 7.0 * label_px) * 0.5).round(),
+                            label_px,
+                            [1.0, 1.0, 1.0, 1.0],
+                            label,
                         );
                     } else {
                         let value = setting_value(settings, *id, devices);
@@ -1050,10 +1115,6 @@ void main() {
                         }
                     }
 
-                    let value_hover = mouse.0 >= val_x
-                        && mouse.0 <= val_x + value_w
-                        && mouse.1 >= ry
-                        && mouse.1 <= ry + row_h;
                     let clickable_value = matches!(
                         id.kind(),
                         SettingKind::Toggle
@@ -1061,12 +1122,16 @@ void main() {
                             | SettingKind::InputDevice
                             | SettingKind::OutputDevice
                             | SettingKind::KeyBind(_)
+                            | SettingKind::Action
                     );
                     if clicked && value_hover && clickable_value {
                         ui.selected = i;
                         match id.kind() {
                             SettingKind::KeyBind(action_bind) => {
                                 action = MenuAction::Rebind(bind_index(action_bind));
+                            }
+                            SettingKind::Action => {
+                                action = MenuAction::OpenMinimapEditor;
                             }
                             _ => {
                                 if let Some(next_action) = adjust(*id, 1, settings) {
@@ -1664,6 +1729,375 @@ void main() {
         action
     }
 
+    /// Editor visual de la posición del minimapa. Devuelve la acción de los
+    /// botones; el arrastre muta el borrador que vive en la app.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_minimap_editor(
+        &mut self,
+        gl: &glow::Context,
+        width: u32,
+        height: u32,
+        mouse: (f32, f32),
+        clicked: bool,
+        mouse_down: bool,
+        editor: &mut MinimapEditorState,
+    ) -> MinimapEditorAction {
+        let (w, h) = (width as f32, height as f32);
+        if w <= 0.0 || h <= 0.0 {
+            return MinimapEditorAction::None;
+        }
+        // `begin` fija la escala del HUD para este tamaño; hacerlo antes de
+        // calcular la geometría evita usar la escala del frame anterior.
+        self.hud.begin(w, h);
+        let px = self.hud.scale();
+        let mpx = px.max(2.0);
+        // Sin redondear: es el mismo punto que usa el crosshair del HUD, así
+        // el origen 0,0 coincide exactamente con él también en tamaños impares.
+        let cx = w * 0.5;
+        let cy = h * 0.5;
+        let minor = (16.0 * px).max(10.0);
+        let (size, margin, avail_x, avail_y) = minimap_geometry(w, h, px);
+        let safe = margin.max(1.0);
+
+        // Geometría de los botones, necesaria antes del arrastre: pulsar un
+        // botón cubierto por el minimapa no debe iniciar un arrastre.
+        let button_h = (38.0 * px).max(26.0);
+        let button_w = (170.0 * px).min((w - 80.0 * px) / 3.0).max(90.0);
+        let gap = (12.0 * px).max(6.0);
+        let total_w = button_w * 3.0 + gap * 2.0;
+        let start_x = ((w - total_w) * 0.5).round();
+        let button_y = (h - safe - button_h - 8.0 * px).round();
+
+        let (mx, my, _) = minimap_layout(w, h, px, editor.draft_x, editor.draft_y);
+        let map_hover =
+            mouse.0 >= mx && mouse.0 <= mx + size && mouse.1 >= my && mouse.1 <= my + size;
+        let over_buttons = (0..3).any(|index| {
+            let bx = start_x + index as f32 * (button_w + gap);
+            mouse.0 >= bx
+                && mouse.0 <= bx + button_w
+                && mouse.1 >= button_y
+                && mouse.1 <= button_y + button_h
+        });
+
+        if clicked && map_hover && !over_buttons {
+            editor.drag_offset = Some([mouse.0 - mx, mouse.1 - my]);
+        }
+        if !mouse_down {
+            editor.drag_offset = None;
+        } else if let Some(offset) = editor.drag_offset {
+            // Snap magnético a la cuadrícula. Si el puntero está cerca de una
+            // línea, el minimapa se pega a ella; si no, sigue libre.
+            let tolerance = 6.0 * px;
+            let target_x = snap_to_grid(mouse.0 - offset[0], cx, minor, tolerance);
+            let target_y = snap_to_grid(mouse.1 - offset[1], cy, minor, tolerance);
+            editor.draft_x = ((target_x - margin) / avail_x.max(1.0)).clamp(0.0, 1.0);
+            editor.draft_y = ((target_y - margin) / avail_y.max(1.0)).clamp(0.0, 1.0);
+        }
+
+        unsafe {
+            gl.enable(glow::BLEND);
+            gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
+        }
+
+        // Fondo opaco y papel milimetrado con el origen exactamente en el
+        // centro de la pantalla (el mismo punto del crosshair).
+        self.hud.rect(0.0, 0.0, w, h, [0.018, 0.032, 0.065, 1.0]);
+        let k_min_x = (-cx / minor).floor() as i32;
+        let k_max_x = ((w - cx) / minor).ceil() as i32;
+        for k in k_min_x..=k_max_x {
+            let (line_w, color) = if k == 0 {
+                (2.0 * px.max(1.0), [0.35, 0.58, 0.95, 0.85])
+            } else if k % 5 == 0 {
+                (px.max(1.0), [0.13, 0.24, 0.43, 0.75])
+            } else {
+                (px.max(1.0), [0.06, 0.12, 0.23, 0.65])
+            };
+            // La línea del origen se centra en el píxel del crosshair, no
+            // empieza en él: así el cruce queda exactamente en el centro.
+            let x = if k == 0 {
+                (cx - line_w * 0.5).round()
+            } else {
+                (cx + k as f32 * minor).round()
+            };
+            self.hud.rect(x, 0.0, line_w, h, color);
+        }
+        let k_min_y = (-cy / minor).floor() as i32;
+        let k_max_y = ((h - cy) / minor).ceil() as i32;
+        for k in k_min_y..=k_max_y {
+            let (line_h, color) = if k == 0 {
+                (2.0 * px.max(1.0), [0.35, 0.58, 0.95, 0.85])
+            } else if k % 5 == 0 {
+                (px.max(1.0), [0.13, 0.24, 0.43, 0.75])
+            } else {
+                (px.max(1.0), [0.06, 0.12, 0.23, 0.65])
+            };
+            let y = if k == 0 {
+                (cy - line_h * 0.5).round()
+            } else {
+                (cy + k as f32 * minor).round()
+            };
+            self.hud.rect(0.0, y, w, line_h, color);
+        }
+        // Zona segura en la que puede vivir el minimapa.
+        let safe_color = [0.22, 0.42, 0.7, 0.35];
+        self.hud
+            .rect(safe, safe, w - safe * 2.0, px.max(1.0), safe_color);
+        self.hud.rect(
+            safe,
+            h - safe - px.max(1.0),
+            w - safe * 2.0,
+            px.max(1.0),
+            safe_color,
+        );
+        self.hud
+            .rect(safe, safe, px.max(1.0), h - safe * 2.0, safe_color);
+        self.hud.rect(
+            w - safe - px.max(1.0),
+            safe,
+            px.max(1.0),
+            h - safe * 2.0,
+            safe_color,
+        );
+        self.hud.text_shadow(
+            (cx + 8.0 * px).round(),
+            (cy + 6.0 * px).round(),
+            px,
+            [0.62, 0.78, 1.0, 1.0],
+            "0,0",
+        );
+        self.hud.text_shadow(
+            (safe + 8.0 * px).round(),
+            (safe + 8.0 * px).round(),
+            px,
+            [0.55, 0.68, 0.86, 1.0],
+            "X →",
+        );
+        self.hud.text_shadow(
+            (safe + 8.0 * px).round(),
+            (safe + 19.0 * px).round(),
+            px,
+            [0.55, 0.68, 0.86, 1.0],
+            "Y ↓",
+        );
+
+        // HUD de ejemplo: salud y hotbar. El minimapa se dibuja después para
+        // respetar el mismo orden de capas que el HUD real. La hotbar queda
+        // por encima de la fila de botones para que no se solapen.
+        let bar_w = 160.0 * px;
+        let bar_h = 14.0 * px;
+        let bx = 16.0 * px;
+        let slots = 5usize;
+        let slot = (40.0 * px).round();
+        let slot_gap = (4.0 * px).round();
+        let hotbar_w = slots as f32 * slot + (slots as f32 - 1.0) * slot_gap;
+        let hotbar_x = ((w - hotbar_w) * 0.5).round();
+        let hotbar_y = (h - 22.0 * px - slot - 48.0 * px).round();
+        let by = (hotbar_y - 8.0 * px - bar_h).round();
+        self.hud.rect(bx, by, bar_w, bar_h, [0.15, 0.15, 0.18, 0.9]);
+        self.hud
+            .rect(bx, by, bar_w * 0.82, bar_h, [0.2, 0.8, 0.3, 0.95]);
+        self.hud.text(
+            bx + 4.0 * px,
+            by + 3.0 * px,
+            px,
+            [1.0, 1.0, 1.0, 1.0],
+            "HP 82",
+        );
+        for i in 0..slots {
+            let sx = hotbar_x + i as f32 * (slot + slot_gap);
+            self.hud.rect(
+                sx,
+                hotbar_y,
+                slot,
+                slot,
+                if i == 0 {
+                    [0.45, 0.52, 0.68, 0.95]
+                } else {
+                    [0.09, 0.13, 0.21, 0.92]
+                },
+            );
+            self.hud.rect(
+                sx,
+                hotbar_y,
+                slot,
+                px.max(1.0),
+                if i == 0 {
+                    [0.85, 0.92, 1.0, 1.0]
+                } else {
+                    [0.38, 0.46, 0.6, 0.8]
+                },
+            );
+            let number = (i + 1).to_string();
+            self.hud.text_shadow(
+                (sx + 3.0 * px).round(),
+                (hotbar_y + 3.0 * px).round(),
+                px,
+                [0.9, 0.94, 1.0, 1.0],
+                &number,
+            );
+            // Icono de arma de ejemplo, sin depender de assets.
+            if i == 0 {
+                self.hud.rect(
+                    sx + 13.0 * px,
+                    hotbar_y + 18.0 * px,
+                    14.0 * px,
+                    4.0 * px,
+                    [1.0, 0.9, 0.5, 1.0],
+                );
+                self.hud.rect(
+                    sx + 21.0 * px,
+                    hotbar_y + 14.0 * px,
+                    5.0 * px,
+                    8.0 * px,
+                    [1.0, 0.9, 0.5, 1.0],
+                );
+            }
+        }
+        self.hud.text_shadow(
+            hotbar_x.round(),
+            (hotbar_y - 10.0 * px).round(),
+            px,
+            [0.62, 0.72, 0.88, 1.0],
+            "SLOTS DE EJEMPLO",
+        );
+        if let Err(err) = self.hud.draw(gl) {
+            log::error!("editor minimapa fondo: {err}");
+        }
+
+        let sample = PlayerView {
+            feet: self.world_data.spawn(),
+            yaw_deg: 35.0,
+            body_yaw_deg: 35.0,
+            pitch_deg: 0.0,
+            walk_phase: 0.0,
+            walk_amount: 0.0,
+            crouch: 0.0,
+            slide: 0.0,
+            first_person: true,
+            health: 82.0,
+            death: 0.0,
+            ragdoll: None,
+        };
+        self.draw_minimap_at(
+            gl,
+            width,
+            height,
+            &sample,
+            editor.draft_x,
+            editor.draft_y,
+            GameMode::Ffa,
+        );
+
+        // Capa superior: crosshair, título, ayuda, botones y confirmación.
+        // El minimapa desactiva BLEND al terminar; hay que reactivarlo para
+        // las sombras y los fondos translúcidos de esta capa.
+        unsafe {
+            gl.enable(glow::BLEND);
+            gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
+        }
+        self.hud.begin(w, h);
+        let crosshair = hud::CrosshairPose::from_state(
+            hud::CrosshairState {
+                time: self.last_frame_time,
+                ..Default::default()
+            },
+            px,
+        );
+        self.hud.crosshair(crosshair);
+        let title = "POSICIÓN DEL MINIMAPA";
+        let title_px = mpx * 1.5;
+        let title_x = ((w - self.hud.text_width(title_px, title)) * 0.5).round();
+        self.hud.text_shadow(
+            title_x,
+            (safe + 8.0 * px).round(),
+            title_px,
+            [0.96, 0.98, 1.0, 1.0],
+            title,
+        );
+        let help = "ARRASTRA EL MINIMAPA PARA COLOCARLO. EL ORIGEN 0,0 ESTÁ EN EL CENTRO.";
+        let help_px = px.min(self.hud.text_pixel_to_fit((w - 32.0 * px).max(1.0), help));
+        let help_x = ((w - self.hud.text_width(help_px, help)) * 0.5).round();
+        self.hud.text_shadow(
+            help_x,
+            (safe + 8.0 * px + 12.0 * title_px).round(),
+            help_px,
+            [0.66, 0.78, 0.94, 1.0],
+            help,
+        );
+        self.hud.text_shadow(
+            (safe + 8.0 * px).round(),
+            (hotbar_y - 40.0 * px).round(),
+            px,
+            [0.55, 0.68, 0.86, 1.0],
+            &format!("POSICIÓN {:.2}, {:.2}", editor.draft_x, editor.draft_y),
+        );
+
+        if editor.toast_timer > 0.0 {
+            let msg = "Posición del minimapa aplicada";
+            let msg_px = mpx.min(self.hud.text_pixel_to_fit((w - 80.0 * px).max(1.0), msg));
+            let msg_w = self.hud.text_width(msg_px, msg);
+            let toast_w = msg_w + 24.0 * px;
+            let toast_x = ((w - toast_w) * 0.5).round();
+            let toast_y = (safe + 62.0 * px).round();
+            self.hud.rect(
+                toast_x,
+                toast_y,
+                toast_w,
+                22.0 * px,
+                [0.08, 0.25, 0.12, 0.96],
+            );
+            self.hud.text_shadow(
+                (toast_x + 12.0 * px).round(),
+                (toast_y + 7.0 * px).round(),
+                msg_px,
+                [0.7, 1.0, 0.75, 1.0],
+                msg,
+            );
+        }
+
+        let mut result = MinimapEditorAction::None;
+        for (index, (label, requested)) in [
+            ("Aplicar", MinimapEditorAction::Apply),
+            ("Restaurar", MinimapEditorAction::Restore),
+            ("Salir", MinimapEditorAction::Exit),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let bx = start_x + index as f32 * (button_w + gap);
+            let hover = mouse.0 >= bx
+                && mouse.0 <= bx + button_w
+                && mouse.1 >= button_y
+                && mouse.1 <= button_y + button_h;
+            let color = match requested {
+                MinimapEditorAction::Apply if hover => [0.18, 0.52, 0.3, 0.98],
+                MinimapEditorAction::Apply => [0.12, 0.34, 0.21, 0.96],
+                _ if hover => [0.28, 0.4, 0.62, 0.98],
+                _ => [0.12, 0.18, 0.29, 0.96],
+            };
+            self.hud.rect(bx, button_y, button_w, button_h, color);
+            let label_px = mpx.min(self.hud.text_pixel_to_fit(button_w - 12.0 * px, label));
+            let label_x = bx + (button_w - self.hud.text_width(label_px, label)).max(0.0) * 0.5;
+            self.hud.text_shadow(
+                label_x.round(),
+                (button_y + (button_h - 7.0 * label_px) * 0.5).round(),
+                label_px,
+                [1.0, 1.0, 1.0, 1.0],
+                label,
+            );
+            if clicked && hover {
+                result = requested;
+            }
+        }
+        if let Err(err) = self.hud.draw(gl) {
+            log::error!("editor minimapa: {err}");
+        }
+        unsafe {
+            gl.disable(glow::BLEND);
+        }
+        result
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn draw_hud(
         &mut self,
@@ -1818,16 +2252,31 @@ void main() {
         settings: &Settings,
         server_mode: GameMode,
     ) {
+        self.draw_minimap_at(
+            gl,
+            width,
+            height,
+            view,
+            settings.minimap_x,
+            settings.minimap_y,
+            server_mode,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_minimap_at(
+        &mut self,
+        gl: &glow::Context,
+        width: u32,
+        height: u32,
+        view: &PlayerView,
+        minimap_x: f32,
+        minimap_y: f32,
+        server_mode: GameMode,
+    ) {
         let (w, h) = (width as f32, height as f32);
         let scale = self.hud.scale();
-        let size = (128.0 * scale).round().max(1.0);
-        // Margen extra: el panel nunca toca el borde ni invade el resto de la
-        // pantalla, y el recorte del mapa queda dentro del marco.
-        let margin = 8.0 * scale;
-        let avail_x = (w - size - margin * 2.0).max(0.0);
-        let avail_y = (h - size - margin * 2.0).max(0.0);
-        let mx = (margin + settings.minimap_x.clamp(0.0, 1.0) * avail_x).round();
-        let my = (margin + settings.minimap_y.clamp(0.0, 1.0) * avail_y).round();
+        let (mx, my, size) = minimap_layout(w, h, scale, minimap_x, minimap_y);
 
         unsafe {
             gl.enable(glow::BLEND);
@@ -2862,6 +3311,38 @@ fn cycle_device(devices: &[VoiceDevice], current: &str, delta: i32) -> String {
     ids[next as usize].clone()
 }
 
+/// Tamaño, margen y recorrido disponible del minimapa para una escala de HUD.
+fn minimap_geometry(w: f32, h: f32, scale: f32) -> (f32, f32, f32, f32) {
+    let size = (128.0 * scale).round().max(1.0);
+    // Margen extra: el panel nunca toca el borde ni invade el resto de la
+    // pantalla, y el recorte del mapa queda dentro del marco.
+    let margin = 8.0 * scale;
+    let avail_x = (w - size - margin * 2.0).max(0.0);
+    let avail_y = (h - size - margin * 2.0).max(0.0);
+    (size, margin, avail_x, avail_y)
+}
+
+/// Esquina superior izquierda del minimapa a partir de su posición normalizada.
+fn minimap_layout(w: f32, h: f32, scale: f32, x: f32, y: f32) -> (f32, f32, f32) {
+    let (size, margin, avail_x, avail_y) = minimap_geometry(w, h, scale);
+    let mx = (margin + x.clamp(0.0, 1.0) * avail_x).round();
+    let my = (margin + y.clamp(0.0, 1.0) * avail_y).round();
+    (mx, my, size)
+}
+
+/// Snap magnético de una coordenada a la cuadrícula del editor. Si el punto
+/// está a menos de `tolerance` de una línea, se pega; si no, conserva su
+/// posición para que el arrastre siga siendo libre.
+fn snap_to_grid(value: f32, origin: f32, step: f32, tolerance: f32) -> f32 {
+    let step = step.max(1.0);
+    let nearest = origin + ((value - origin) / step).round() * step;
+    if (value - nearest).abs() <= tolerance {
+        nearest
+    } else {
+        value
+    }
+}
+
 /// Valor que se muestra a la derecha de una fila de Ajustes.
 fn setting_value(settings: &Settings, id: SettingId, devices: &VoiceDevices) -> String {
     match id {
@@ -2877,4 +3358,39 @@ fn setting_value(settings: &Settings, id: SettingId, devices: &VoiceDevices) -> 
 fn centered_shadow(hud: &mut hud::Hud, cx: f32, y: f32, pixel: f32, color: [f32; 4], text: &str) {
     let width = hud.text_width(pixel, text);
     hud.text_shadow((cx - width * 0.5).round(), y.round(), pixel, color, text);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{minimap_geometry, minimap_layout, snap_to_grid};
+
+    #[test]
+    fn la_posicion_del_minimapa_se_guarda_normalizada() {
+        let (size, margin, avail_x, avail_y) = minimap_geometry(1280.0, 720.0, 1.0);
+        assert_eq!(size, 128.0);
+        assert_eq!(margin, 8.0);
+        assert_eq!(avail_x, 1136.0);
+        assert_eq!(avail_y, 576.0);
+
+        let (x, y, _) = minimap_layout(1280.0, 720.0, 1.0, 0.0, 0.0);
+        assert_eq!((x, y), (8.0, 8.0));
+        let (x, y, _) = minimap_layout(1280.0, 720.0, 1.0, 1.0, 1.0);
+        assert_eq!((x, y), (8.0 + 1136.0, 8.0 + 576.0));
+        // Valores fuera de rango se recortan a la zona segura.
+        assert_eq!(
+            minimap_layout(1280.0, 720.0, 1.0, 2.0, -1.0),
+            (8.0 + 1136.0, 8.0, 128.0)
+        );
+    }
+
+    #[test]
+    fn el_snap_solo_actua_cerca_de_la_cuadricula() {
+        let origin = 500.0;
+        let step = 20.0;
+        assert_eq!(snap_to_grid(503.0, origin, step, 6.0), 500.0);
+        assert_eq!(snap_to_grid(497.0, origin, step, 6.0), 500.0);
+        assert_eq!(snap_to_grid(510.0, origin, step, 6.0), 510.0);
+        assert_eq!(snap_to_grid(540.0, origin, step, 6.0), 540.0);
+        assert_eq!(snap_to_grid(534.0, origin, step, 6.0), 540.0);
+    }
 }

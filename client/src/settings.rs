@@ -257,8 +257,12 @@ impl SettingsCategory {
                 SettingId::MouseSensitivity,
                 SettingId::Fullscreen,
             ],
-            SettingsCategory::Video => &[SettingId::Fov, SettingId::MinimapX, SettingId::MinimapY],
-            SettingsCategory::Audio => &[SettingId::MasterVolume, SettingId::VoiceVolume],
+            SettingsCategory::Video => &[SettingId::Fov, SettingId::MinimapPosition],
+            SettingsCategory::Audio => &[
+                SettingId::MasterVolume,
+                SettingId::MusicVolume,
+                SettingId::VoiceVolume,
+            ],
             SettingsCategory::Voice => &[
                 SettingId::VoiceEnabled,
                 SettingId::VoiceMode,
@@ -282,9 +286,9 @@ pub enum SettingId {
     MouseSensitivity,
     Fullscreen,
     Fov,
-    MinimapX,
-    MinimapY,
+    MinimapPosition,
     MasterVolume,
+    MusicVolume,
     VoiceVolume,
     VoiceEnabled,
     VoiceMode,
@@ -306,6 +310,8 @@ pub enum SettingKind {
     InputDevice,
     OutputDevice,
     KeyBind(BindAction),
+    /// Fila con un botón que abre otra pantalla o ejecuta una acción.
+    Action,
 }
 
 impl SettingId {
@@ -315,9 +321,9 @@ impl SettingId {
             SettingId::MouseSensitivity => "Sensibilidad",
             SettingId::Fullscreen => "Pantalla completa",
             SettingId::Fov => "Campo de visión",
-            SettingId::MinimapX => "Minimapa X",
-            SettingId::MinimapY => "Minimapa Y",
+            SettingId::MinimapPosition => "CONFIGURAR POSICIÓN DE MINIMAPA",
             SettingId::MasterVolume => "Volumen general",
+            SettingId::MusicVolume => "VOLUMEN DE MÚSICA",
             SettingId::VoiceVolume => "Volumen de voz recibida",
             SettingId::VoiceEnabled => "Activar chat de voz",
             SettingId::VoiceMode => "Modo de activación",
@@ -336,9 +342,11 @@ impl SettingId {
             SettingId::MouseSensitivity => "Velocidad del ratón",
             SettingId::Fullscreen => "Sin bordes (F11)",
             SettingId::Fov => "Campo de visión vertical",
-            SettingId::MinimapX => "Posición horizontal",
-            SettingId::MinimapY => "Posición vertical",
+            SettingId::MinimapPosition => {
+                "MUEVE EL MINIMAPA EN EL LUGAR QUE MAS TE RESULTE CÓMODO."
+            }
             SettingId::MasterVolume => "Volumen de todos los sonidos",
+            SettingId::MusicVolume => "Música base y pistas de scripts/mods",
             SettingId::VoiceVolume => "Volumen de reproducción",
             SettingId::VoiceEnabled => "Captura y reproduce voz",
             SettingId::VoiceMode => "Push-to-talk o micrófono abierto",
@@ -356,15 +364,15 @@ impl SettingId {
             SettingId::PlayerName => SettingKind::Text,
             SettingId::MouseSensitivity
             | SettingId::Fov
-            | SettingId::MinimapX
-            | SettingId::MinimapY
             | SettingId::MasterVolume
+            | SettingId::MusicVolume
             | SettingId::VoiceVolume
             | SettingId::VoiceThreshold
             | SettingId::MicVolume => SettingKind::Slider,
             SettingId::Fullscreen | SettingId::VoiceEnabled | SettingId::VoicePositional => {
                 SettingKind::Toggle
             }
+            SettingId::MinimapPosition => SettingKind::Action,
             SettingId::VoiceMode => SettingKind::Choice,
             SettingId::VoiceInput => SettingKind::InputDevice,
             SettingId::VoiceOutput => SettingKind::OutputDevice,
@@ -387,8 +395,10 @@ pub struct Settings {
     pub fov: f32,
     pub minimap_x: f32,
     pub minimap_y: f32,
-    /// Volumen general (incluye voz y efectos).
+    /// Volumen general (incluye voz, música y efectos).
     pub master_volume: f32,
+    /// Volumen independiente del bus de música.
+    pub music_volume: f32,
     /// Volumen de reproducción de la voz de otros.
     pub voice_volume: f32,
     /// Ganancia de captura del micrófono.
@@ -418,6 +428,7 @@ impl Default for Settings {
             minimap_x: 0.85,
             minimap_y: 0.15,
             master_volume: 1.0,
+            music_volume: 1.0,
             voice_volume: 1.0,
             mic_volume: 1.0,
             voice_enabled: false,
@@ -457,6 +468,7 @@ impl Settings {
         self.minimap_x = finite_or(self.minimap_x, defaults.minimap_x).clamp(0.0, 1.0);
         self.minimap_y = finite_or(self.minimap_y, defaults.minimap_y).clamp(0.0, 1.0);
         self.master_volume = finite_or(self.master_volume, defaults.master_volume).clamp(0.0, 1.0);
+        self.music_volume = finite_or(self.music_volume, defaults.music_volume).clamp(0.0, 1.0);
         self.voice_volume = finite_or(self.voice_volume, defaults.voice_volume).clamp(0.0, 1.0);
         self.mic_volume = finite_or(self.mic_volume, defaults.mic_volume).clamp(0.0, 1.0);
         self.voice_threshold =
@@ -479,10 +491,11 @@ impl Settings {
                 self.mouse_sensitivity = (self.mouse_sensitivity + sign * 0.005).clamp(0.01, 0.5);
             }
             SettingId::Fov => self.fov = (self.fov + sign).clamp(60.0, 110.0),
-            SettingId::MinimapX => self.minimap_x = (self.minimap_x + sign * 0.05).clamp(0.0, 1.0),
-            SettingId::MinimapY => self.minimap_y = (self.minimap_y + sign * 0.05).clamp(0.0, 1.0),
             SettingId::MasterVolume => {
                 self.master_volume = (self.master_volume + sign * 0.05).clamp(0.0, 1.0);
+            }
+            SettingId::MusicVolume => {
+                self.music_volume = (self.music_volume + sign * 0.05).clamp(0.0, 1.0);
             }
             SettingId::VoiceVolume => {
                 self.voice_volume = (self.voice_volume + sign * 0.05).clamp(0.0, 1.0);
@@ -502,6 +515,7 @@ impl Settings {
                 }
             }
             SettingId::PlayerName
+            | SettingId::MinimapPosition
             | SettingId::VoiceInput
             | SettingId::VoiceOutput
             | SettingId::VoicePushToTalk => {}
@@ -513,9 +527,8 @@ impl Settings {
         match id {
             SettingId::MouseSensitivity => (self.mouse_sensitivity - 0.01) / (0.5 - 0.01),
             SettingId::Fov => (self.fov - 60.0) / (110.0 - 60.0),
-            SettingId::MinimapX => self.minimap_x,
-            SettingId::MinimapY => self.minimap_y,
             SettingId::MasterVolume => self.master_volume,
+            SettingId::MusicVolume => self.music_volume,
             SettingId::VoiceVolume => self.voice_volume,
             SettingId::MicVolume => self.mic_volume,
             SettingId::VoiceThreshold => self.voice_threshold,
@@ -532,9 +545,8 @@ impl Settings {
                 self.mouse_sensitivity = ((0.01 + t * (0.5 - 0.01)) / 0.005).round() * 0.005;
             }
             SettingId::Fov => self.fov = (60.0 + t * 50.0).round(),
-            SettingId::MinimapX => self.minimap_x = (t * 20.0).round() / 20.0,
-            SettingId::MinimapY => self.minimap_y = (t * 20.0).round() / 20.0,
             SettingId::MasterVolume => self.master_volume = (t * 20.0).round() / 20.0,
+            SettingId::MusicVolume => self.music_volume = (t * 20.0).round() / 20.0,
             SettingId::VoiceVolume => self.voice_volume = (t * 20.0).round() / 20.0,
             SettingId::MicVolume => self.mic_volume = (t * 20.0).round() / 20.0,
             SettingId::VoiceThreshold => self.voice_threshold = (t * 20.0).round() / 20.0,
@@ -548,9 +560,8 @@ impl Settings {
             SettingId::PlayerName => self.player_name.clone(),
             SettingId::MouseSensitivity => format!("{:.3}", self.mouse_sensitivity),
             SettingId::Fov => format!("{:.0}", self.fov),
-            SettingId::MinimapX => format!("{:.2}", self.minimap_x),
-            SettingId::MinimapY => format!("{:.2}", self.minimap_y),
             SettingId::MasterVolume => format!("{:.0}%", self.master_volume * 100.0),
+            SettingId::MusicVolume => format!("{:.0}%", self.music_volume * 100.0),
             SettingId::VoiceVolume => format!("{:.0}%", self.voice_volume * 100.0),
             SettingId::MicVolume => format!("{:.0}%", self.mic_volume * 100.0),
             SettingId::VoiceThreshold => format!("{:.0}%", self.voice_threshold * 100.0),
@@ -558,7 +569,9 @@ impl Settings {
             SettingId::VoiceEnabled => yes_no(self.voice_enabled),
             SettingId::VoicePositional => yes_no(self.voice_positional),
             SettingId::VoiceMode => self.voice_mode.label().to_string(),
-            SettingId::VoiceInput | SettingId::VoiceOutput => String::new(),
+            SettingId::MinimapPosition | SettingId::VoiceInput | SettingId::VoiceOutput => {
+                String::new()
+            }
             SettingId::VoicePushToTalk => key_label(self.keys.push_to_talk),
         }
     }
@@ -623,6 +636,52 @@ impl SettingsUiState {
     }
 }
 
+/// Borrador del editor visual del minimapa. La posición se guarda normalizada
+/// al aplicar; el arrastre solo mueve este borrador.
+#[derive(Debug, Clone)]
+pub struct MinimapEditorState {
+    pub draft_x: f32,
+    pub draft_y: f32,
+    /// Desplazamiento entre el puntero y la esquina del minimapa mientras se
+    /// arrastra, en píxeles de pantalla.
+    pub drag_offset: Option<[f32; 2]>,
+    pub toast_timer: f32,
+}
+
+impl Default for MinimapEditorState {
+    fn default() -> Self {
+        let defaults = Settings::default();
+        Self {
+            draft_x: defaults.minimap_x,
+            draft_y: defaults.minimap_y,
+            drag_offset: None,
+            toast_timer: 0.0,
+        }
+    }
+}
+
+impl MinimapEditorState {
+    /// Prepara el editor con la posición guardada actual.
+    pub fn open(&mut self, settings: &Settings) {
+        self.draft_x = settings.minimap_x;
+        self.draft_y = settings.minimap_y;
+        self.drag_offset = None;
+        self.toast_timer = 0.0;
+    }
+
+    /// Vuelve al borrador a la posición predeterminada sin guardar.
+    pub fn restore_default(&mut self) {
+        let defaults = Settings::default();
+        self.draft_x = defaults.minimap_x;
+        self.draft_y = defaults.minimap_y;
+        self.drag_offset = None;
+    }
+
+    pub fn tick(&mut self, dt: f32) {
+        self.toast_timer = (self.toast_timer - dt).max(0.0);
+    }
+}
+
 pub fn load() -> Settings {
     match fs::read_to_string("settings.json") {
         Ok(contents) => {
@@ -650,6 +709,7 @@ mod tests {
             fov: 500.0,
             minimap_x: -3.0,
             minimap_y: f32::INFINITY,
+            music_volume: f32::NAN,
             voice_volume: 2.0,
             voice_threshold: -1.0,
             mic_volume: f32::NAN,
@@ -661,6 +721,7 @@ mod tests {
         assert_eq!(s.fov, 110.0);
         assert_eq!(s.minimap_x, 0.0);
         assert_eq!(s.minimap_y, Settings::default().minimap_y);
+        assert_eq!(s.music_volume, Settings::default().music_volume);
         assert_eq!(s.voice_volume, 1.0);
         assert_eq!(s.voice_threshold, 0.0);
         assert_eq!(s.mic_volume, Settings::default().mic_volume);
@@ -720,9 +781,8 @@ mod tests {
         for id in [
             SettingId::MouseSensitivity,
             SettingId::Fov,
-            SettingId::MinimapX,
-            SettingId::MinimapY,
             SettingId::MasterVolume,
+            SettingId::MusicVolume,
             SettingId::VoiceVolume,
             SettingId::MicVolume,
             SettingId::VoiceThreshold,
@@ -732,5 +792,54 @@ mod tests {
             s.set_fraction(id, 1.0);
             assert!((s.fraction(id) - 1.0).abs() < 0.06, "{id:?}");
         }
+    }
+
+    #[test]
+    fn la_musica_se_guarda_aparte_del_volumen_general() {
+        let s = Settings {
+            master_volume: 0.4,
+            music_volume: 0.65,
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&s).expect("serializa");
+        let back: Settings = serde_json::from_str(&json).expect("deserializa");
+        assert_eq!(back.master_volume, 0.4);
+        assert_eq!(back.music_volume, 0.65);
+        assert!(
+            SettingsCategory::Audio
+                .settings()
+                .contains(&SettingId::MusicVolume)
+        );
+    }
+
+    #[test]
+    fn la_posicion_del_minimapa_es_una_accion() {
+        assert!(matches!(
+            SettingId::MinimapPosition.kind(),
+            SettingKind::Action
+        ));
+        assert!(
+            SettingsCategory::Video
+                .settings()
+                .contains(&SettingId::MinimapPosition)
+        );
+    }
+
+    #[test]
+    fn el_editor_del_minimapa_restaura_sin_tocar_ajustes() {
+        let s = Settings {
+            minimap_x: 0.2,
+            minimap_y: 0.9,
+            ..Default::default()
+        };
+        let mut editor = MinimapEditorState::default();
+        editor.open(&s);
+        assert_eq!(editor.draft_x, 0.2);
+        assert_eq!(editor.draft_y, 0.9);
+        editor.draft_x = 0.5;
+        editor.restore_default();
+        assert_eq!(editor.draft_x, Settings::default().minimap_x);
+        assert_eq!(editor.draft_y, Settings::default().minimap_y);
+        assert_eq!(s.minimap_x, 0.2);
     }
 }

@@ -5,8 +5,10 @@
 //! solo avanza en pasos de `TICK_DT`, tantos como indique el acumulador.
 
 use crate::chat::ChatState;
+use crate::music::MusicPlayer;
 use crate::settings::{
-    BindAction, SettingId, SettingKind, Settings, SettingsCategory, SettingsUiState,
+    BindAction, MinimapEditorState, SettingId, SettingKind, Settings, SettingsCategory,
+    SettingsUiState,
 };
 use crate::ui::{TextFieldId, TextFields};
 use crate::voice::{VoiceChat, VoiceDevices, enumerate_devices};
@@ -31,10 +33,10 @@ use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::window::WindowId;
 
 use crate::input::InputState;
-use crate::platform::GlWindow;
+use crate::platform::{GlWindow, dialog, graphics};
 use crate::ragdoll::Ragdoll;
 use crate::render::player::PlayerView;
-use crate::render::{MapAction, Renderer, ScoreboardData};
+use crate::render::{MapAction, MinimapEditorAction, Renderer, ScoreboardData};
 use crate::view::Camera;
 use glow::HasContext;
 use sf_common::combat::{HitZone, closest_zone};
@@ -129,6 +131,7 @@ pub enum MenuAction {
     Play,
     OpenPlay,
     OpenSettings,
+    OpenMinimapEditor,
     Back,
     CreateServer,
     FindServer,
@@ -143,6 +146,7 @@ pub enum MenuScreen {
     Main,
     Play,
     Settings,
+    MinimapEditor,
     CreateServer,
     FindServer,
 }
@@ -264,6 +268,8 @@ pub struct App {
     /// del panel derecho. El renderer la muta al hacer clic; el teclado usa la
     /// misma selección.
     settings_ui: SettingsUiState,
+    /// Borrador y arrastre del editor visual del minimapa.
+    minimap_editor: MinimapEditorState,
     /// Campos de texto editables (apodo, chat, IP, crear servidor). Comparten
     /// foco para que el cursor y el portapapeles se comporten igual en todos.
     text_fields: TextFields,
@@ -388,6 +394,8 @@ pub struct App {
     /// Avisos de conexión/desconexión en pantalla, con su tiempo restante.
     notices: Vec<(String, f32)>,
     pub voice: VoiceChat,
+    /// Bus de música, independiente del chat de voz.
+    pub music: MusicPlayer,
 }
 
 impl App {
@@ -408,6 +416,12 @@ impl App {
         let mut camera = Camera::new(player.eye_position(), 0.0, -4.0);
         camera.fov_y_deg = settings.fov;
 
+        let mut music = MusicPlayer::new();
+        // Fija la ganancia antes de la primera pista para no sonar un instante
+        // al volumen por defecto si el jugador lo tenía bajado. La pista base
+        // arranca cuando la ventana ya es visible (`resumed`), no antes.
+        music.apply(&settings);
+
         Self {
             gl_window: None,
             renderer: None,
@@ -427,6 +441,7 @@ impl App {
             settings_return_pause: false,
             settings,
             settings_ui: SettingsUiState::default(),
+            minimap_editor: MinimapEditorState::default(),
             text_fields,
             chat: ChatState::new(),
             voice_devices: VoiceDevices::default(),
@@ -495,6 +510,31 @@ impl App {
             map_pan: Vec2::ZERO,
             notices: Vec::new(),
             voice: VoiceChat::new(),
+            music,
+        }
+    }
+
+    /// Gestiona un fallo de OpenGL o del renderer. Si el proceso ya es el
+    /// intento software, el diálogo solo permite cerrar para no entrar en un
+    /// bucle de relanzamientos.
+    fn graphics_failure(&mut self, event_loop: &ActiveEventLoop, reason: &str) {
+        log::error!("requisitos gráficos: {reason}");
+        let allow_software = !dialog::software_attempted();
+        match dialog::show_graphics_failure(allow_software) {
+            dialog::GraphicsChoice::Software => {
+                match dialog::restart_with_software() {
+                    Ok(()) => log::info!("relanzando el cliente en modo software"),
+                    Err(err) => {
+                        log::error!("{err}");
+                        dialog::show_graphics_failure(false);
+                    }
+                }
+                event_loop.exit();
+            }
+            dialog::GraphicsChoice::Close => {
+                log::info!("cerrando por requisitos gráficos");
+                event_loop.exit();
+            }
         }
     }
 
@@ -731,12 +771,42 @@ impl App {
             SettingKind::KeyBind(action) => {
                 return Some(bind_index(action));
             }
+            SettingKind::Action => return None,
             _ => self.settings.adjust(id, delta),
         }
         self.settings.validate();
         let _ = self.settings.save();
         self.settings_ui.saved_timer = 2.0;
         None
+    }
+
+    fn open_minimap_editor(&mut self) {
+        self.rebinding = None;
+        self.text_fields.blur();
+        self.minimap_editor.open(&self.settings);
+        self.menu_screen = MenuScreen::MinimapEditor;
+        self.menu_clicked = false;
+        self.menu_cooldown = 0.0;
+    }
+
+    fn apply_minimap_editor(&mut self) {
+        self.settings.minimap_x = self.minimap_editor.draft_x.clamp(0.0, 1.0);
+        self.settings.minimap_y = self.minimap_editor.draft_y.clamp(0.0, 1.0);
+        self.settings.validate();
+        let _ = self.settings.save();
+        self.minimap_editor.toast_timer = 2.0;
+        log::info!(
+            "minimapa: posición {:.3}, {:.3}",
+            self.settings.minimap_x,
+            self.settings.minimap_y
+        );
+    }
+
+    fn close_minimap_editor(&mut self) {
+        self.minimap_editor.drag_offset = None;
+        self.menu_screen = MenuScreen::Settings;
+        self.menu_clicked = false;
+        self.menu_cooldown = 0.0;
     }
 
     fn open_map(&mut self) {
@@ -975,6 +1045,8 @@ impl App {
                         self.menu_screen = MenuScreen::Main;
                         self.app_state = AppState::Paused;
                         self.release_cursor();
+                    } else if self.menu_screen == MenuScreen::MinimapEditor {
+                        self.close_minimap_editor();
                     } else if matches!(
                         self.menu_screen,
                         MenuScreen::Play | MenuScreen::CreateServer | MenuScreen::FindServer
@@ -1099,7 +1171,7 @@ impl App {
                     None
                 }
             }
-            MenuScreen::Play => None,
+            MenuScreen::Play | MenuScreen::MinimapEditor => None,
         }
     }
 
@@ -1191,6 +1263,13 @@ impl App {
             return false;
         };
         match self.menu_screen {
+            MenuScreen::MinimapEditor => match code {
+                KeyCode::Escape | KeyCode::Backspace => {
+                    self.close_minimap_editor();
+                    true
+                }
+                _ => false,
+            },
             MenuScreen::Settings => {
                 match code {
                     KeyCode::Tab => {
@@ -1221,7 +1300,9 @@ impl App {
                         if self.settings_ui.category == SettingsCategory::Controls {
                             self.rebinding = Some(self.settings_ui.selected);
                         } else if let Some(id) = self.settings_ui.selected_id() {
-                            if let Some(index) = self.adjust_setting(id, 1) {
+                            if id == SettingId::MinimapPosition {
+                                self.open_minimap_editor();
+                            } else if let Some(index) = self.adjust_setting(id, 1) {
                                 self.rebinding = Some(index);
                             }
                         }
@@ -1433,12 +1514,16 @@ impl App {
         // quedaba en el buffer y podía verse negro. El resto de pantallas de
         // menú comparten el mundo animado del menú principal; la pausa sigue
         // mostrando la escena del juego.
-        if self.menu_screen == MenuScreen::Settings {
+        if matches!(
+            self.menu_screen,
+            MenuScreen::Settings | MenuScreen::MinimapEditor
+        ) {
             renderer.draw_dark_background(&gl_window.gl, width, height);
         } else {
             renderer.draw_menu_background(&gl_window.gl, width, height, self.menu_time);
         }
 
+        let mut editor_action = MinimapEditorAction::None;
         let action = if self.menu_screen == MenuScreen::CreateServer {
             renderer.draw_create_server(
                 &gl_window.gl,
@@ -1465,6 +1550,17 @@ impl App {
                 self.find_scan.is_some(),
                 self.find_error.as_deref(),
             )
+        } else if self.menu_screen == MenuScreen::MinimapEditor {
+            editor_action = renderer.draw_minimap_editor(
+                &gl_window.gl,
+                width,
+                height,
+                self.mouse_pos,
+                self.menu_clicked,
+                self.mouse_left_down,
+                &mut self.minimap_editor,
+            );
+            MenuAction::None
         } else {
             renderer.draw_menu(
                 &gl_window.gl,
@@ -1493,6 +1589,13 @@ impl App {
             self.sync_nickname();
         }
 
+        match editor_action {
+            MinimapEditorAction::None => {}
+            MinimapEditorAction::Apply => self.apply_minimap_editor(),
+            MinimapEditorAction::Restore => self.minimap_editor.restore_default(),
+            MinimapEditorAction::Exit => self.close_minimap_editor(),
+        }
+
         match action {
             MenuAction::None => {}
             MenuAction::Play => {
@@ -1513,6 +1616,9 @@ impl App {
                 self.settings_ui.select_category(SettingsCategory::General);
                 self.menu_screen = MenuScreen::Settings;
                 self.settings_return_pause = self.app_state == AppState::Paused;
+            }
+            MenuAction::OpenMinimapEditor => {
+                self.open_minimap_editor();
             }
             MenuAction::Back => {
                 self.rebinding = None;
@@ -2348,6 +2454,8 @@ impl App {
         self.chat.tick(frame_dt);
         self.text_fields.tick(frame_dt);
         self.settings_ui.tick(frame_dt);
+        self.minimap_editor.tick(frame_dt);
+        self.music.apply(&self.settings);
         self.apply_fullscreen_setting();
         self.net_health_grace = (self.net_health_grace - frame_dt).max(0.0);
 
@@ -3015,6 +3123,7 @@ fn cycle_voice_device(devices: &[crate::voice::VoiceDevice], current: &str, delt
 
 impl Drop for App {
     fn drop(&mut self) {
+        self.music.stop();
         self.shutdown_server();
     }
 }
@@ -3028,25 +3137,46 @@ impl ApplicationHandler for App {
         let gl_window = match GlWindow::new(event_loop, WINDOW_TITLE, WINDOW_WIDTH, WINDOW_HEIGHT) {
             Ok(gl_window) => gl_window,
             Err(err) => {
-                log::error!("{err}");
-                event_loop.exit();
+                self.graphics_failure(event_loop, &err);
                 return;
             }
         };
 
-        log::info!("OpenGL: {}", gl_window.gl_version());
+        let info = match graphics::check(&gl_window.gl) {
+            Ok(info) => info,
+            Err(err) => {
+                self.graphics_failure(event_loop, &err);
+                return;
+            }
+        };
+        log::info!(
+            "OpenGL: {} — {} — GLSL {} — {}",
+            info.version,
+            info.renderer,
+            info.glsl,
+            info.vendor
+        );
+        if info.software_hint() {
+            log::info!("renderizador software detectado");
+        }
 
         let renderer = match Renderer::new(&gl_window.gl, &self.world) {
             Ok(renderer) => renderer,
             Err(err) => {
-                log::error!("no se pudo inicializar el renderer: {err}");
-                event_loop.exit();
+                self.graphics_failure(
+                    event_loop,
+                    &format!("no se pudo inicializar el renderer: {err}"),
+                );
                 return;
             }
         };
 
         let size = gl_window.window.inner_size();
         self.size = (size.width, size.height);
+        // La ventana permanece oculta hasta que OpenGL y los shaders están
+        // listos; así un fallo solo muestra el diálogo nativo.
+        gl_window.show_window();
+        self.music.play_base();
         self.grabbed = gl_window.grab_cursor();
 
         event_loop.listen_device_events(DeviceEvents::Always);

@@ -10,6 +10,11 @@
 mod app;
 mod chat;
 mod input;
+#[cfg(not(target_vendor = "win7"))]
+mod music;
+#[cfg(target_vendor = "win7")]
+#[path = "music_win7.rs"]
+mod music;
 mod net;
 mod platform;
 mod ragdoll;

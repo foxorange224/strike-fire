@@ -25,9 +25,20 @@ abierto a OpenGL ES 2.0 / Android.
 
 ## Requisitos
 
-- Rust 1.85+ (edición 2024).
-- Linux/Windows con OpenGL 2.1+ (Mesa sirve). En Linux: `libxkbcommon`,
-  `libwayland` o X11 y driver GL instalados por el sistema.
+- Rust 1.87+ (edición 2024).
+- Linux/Windows con OpenGL 2.1+ y GLSL 1.20 (Mesa sirve). En Linux:
+  `libxkbcommon`, `libwayland` o X11 y driver GL instalados por el sistema.
+- Para compilar el cliente en Linux, GTK3 (`libgtk-3-dev`) y ALSA
+  (`libasound2-dev`): se usan para el diálogo nativo de requisitos gráficos y
+  el audio. En Windows no hacen falta: el diálogo usa la API nativa y el audio
+  va por WASAPI.
+
+Si el driver no cumple el mínimo, el cliente muestra un diálogo nativo con
+las opciones **Ejecutar por Software** y **Cerrar**. La primera relanza el
+juego forzando el renderizador software del sistema (Mesa llvmpipe en Linux);
+la segunda cierra el proceso limpiamente. El modo software se marca con
+`SF_SOFTWARE_RENDER=1`, de modo que si también falla se muestra un último
+aviso solo con **Cerrar** y no se entra en un bucle de relanzamientos.
 
 ## Ejecutar
 
@@ -54,14 +65,14 @@ nombre, ping, K/D, estado y equipo de cada uno.
 
 Hay cuatro paquetes, separados por arquitectura y compatibilidad:
 
-| Paquete | Sistema | Chat de voz |
-|---|---|---|
-| `strike-fire-windows-x86_64.zip` | Windows 10/11 de 64 bits | Sí |
-| `strike-fire-windows-x86.zip` | Windows 10 de 32 bits | Sí |
-| `strike-fire-windows7-x86_64.zip` | Windows 7 SP1+ de 64 bits | No |
-| `strike-fire-windows7-x86.zip` | Windows 7 SP1+ de 32 bits | No |
+| Paquete | Sistema | Chat de voz | Música |
+|---|---|---|---|
+| `strike-fire-windows-x86_64.zip` | Windows 10/11 de 64 bits | Sí | Sí |
+| `strike-fire-windows-x86.zip` | Windows 10 de 32 bits | Sí | Sí |
+| `strike-fire-windows7-x86_64.zip` | Windows 7 SP1+ de 64 bits | No | No |
+| `strike-fire-windows7-x86.zip` | Windows 7 SP1+ de 32 bits | No | No |
 
-Build estándar (Windows 8+; con voz):
+Build estándar (Windows 8+; con voz y música):
 
 ```bash
 rustup target add i686-pc-windows-gnu   # solo para el build de 32 bits
@@ -69,7 +80,7 @@ cargo build --release --target x86_64-pc-windows-gnu -p sf-client -p sf-server
 cargo build --release --target i686-pc-windows-gnu -p sf-client -p sf-server
 ```
 
-Build para Windows 7 SP1 (sin chat de voz):
+Build para Windows 7 SP1 (sin chat de voz ni música):
 
 ```bash
 rustup toolchain install nightly --component rust-src
@@ -96,10 +107,32 @@ paquetes en `target/windows-dist/`.
 El build estándar usa el `std` de Rust estable y enlaza APIs de Windows 8+;
 no arranca en Windows 7. El build `win7` usa los targets tier 3
 `x86_64-win7-windows-gnu` / `i686-win7-windows-gnu`, que evitan esas APIs y
-compilan `client/src/voice_win7.rs` en lugar de `cpal`: el chat de voz no está
-disponible, pero el resto del juego funciona igual. Requiere Windows 7 SP1 y
-el Universal C Runtime (KB2999226), que suele venir con Windows Update.
-También funciona en Windows 8/8.1/10/11 (32 bits solo hasta Windows 10).
+compilan `client/src/voice_win7.rs` y `client/src/music_win7.rs` en lugar de
+`cpal`/`rodio`: el chat de voz y la música no están disponibles, pero el resto
+del juego funciona igual. Requiere Windows 7 SP1 y el Universal C Runtime
+(KB2999226), que suele venir con Windows Update. También funciona en Windows
+8/8.1/10/11 (32 bits solo hasta Windows 10).
+
+### OpenGL software en Windows
+
+Windows solo garantiza OpenGL 1.1 por GDI, insuficiente para GLSL 120. Para que
+**Ejecutar por Software** funcione de verdad, el paquete debe incluir Mesa3D:
+
+1. Descarga un build de Mesa3D para Windows (por ejemplo, *mesa-dist-win* de
+   pal1000) y elige la carpeta `x64` o `x86` según el paquete. Para el paquete
+   de Windows 7 usa una versión de Mesa que todavía soporte Windows 7 SP1.
+2. Copia sus DLLs (como mínimo `opengl32.dll` y sus dependencias) a
+   `target/windows-dist/software/`, junto a `sf-client.exe`. No las añadas al
+   repositorio: `software/` está ignorado por Git.
+3. Al pulsar **Ejecutar por Software**, el cliente se relanza con
+   `GLUTIN_WGL_OPENGL_DLL` apuntando a `software/opengl32.dll`, antepone esa
+   carpeta al `PATH` para resolver sus dependencias, fuerza
+   `GALLIUM_DRIVER=llvmpipe` y marca `SF_SOFTWARE_RENDER=1`.
+
+En Linux el fallback usa el driver software del sistema (Mesa llvmpipe) con
+`LIBGL_ALWAYS_SOFTWARE=1`, `GALLIUM_DRIVER=llvmpipe` y
+`MESA_LOADER_DRIVER_OVERRIDE=llvmpipe` (cubre GLX y EGL); no hay que empaquetar
+nada adicional.
 
 ## Mapa
 
@@ -108,6 +141,18 @@ Con el mapa abierto, arrastra con el botón izquierdo para desplazarte (el
 centro queda limitado a los bordes del terreno) y usa la rueda del ratón para
 acercar o alejar entre 1× y 4×. Los botones **ACERCAR +**, **ALEJAR -** y
 **SALIR (M)** siguen disponibles, y al abrirlo se muestra centrado a 1×.
+
+### Posición del minimapa
+
+En **Ajustes → Video**, la fila **CONFIGURAR POSICIÓN DE MINIMAPA** abre un
+editor a pantalla completa con una cuadrícula milimétrica y el origen `(0,0)`
+en el centro exacto de la pantalla. Arrastra el minimapa con el ratón: se
+limita al área segura y se pega suavemente a las líneas de la cuadrícula.
+**Aplicar** guarda la posición y muestra `Posición del minimapa aplicada`;
+**Restaurar** vuelve a la esquina predeterminada sin guardar; **Salir** o
+`Esc` descarta los cambios y vuelve a Ajustes. La posición se guarda
+normalizada (`0.0..=1.0`), así que se mantiene al cambiar de resolución. La
+rotación del minimapa no cambia.
 
 ## Chat
 
@@ -181,9 +226,14 @@ categoría.
 - Las teclas se pueden reasignar en **Controles** (Avanzar, Retroceder, Izquierda,
   Derecha, Saltar, Agacharse / deslizar, Esprintar, Granada, Cambiar cámara,
   Pulsar para hablar).
-- Los ajustes (FOV, minimapa, volúmenes, dispositivos de voz, umbral, posición
-  de audio, nombre, sensibilidad, pantalla completa) se guardan en
-  `settings.json`.
+- Los ajustes (FOV, posición del minimapa, volúmenes, dispositivos de voz,
+  umbral, posición de audio, nombre, sensibilidad, pantalla completa) se
+  guardan en `settings.json`.
+- **VOLUMEN DE MÚSICA** (Ajustes → Audio) es independiente del volumen
+  general y del de voz. El bus de música aplica `volumen general × volumen de
+  música` a la música base y a cualquier pista que añadan scripts o mods. Si
+  no hay pistas instaladas, el bus queda silencioso y no abre el dispositivo
+  de audio.
 
 ## Chat de voz
 
@@ -199,6 +249,22 @@ Captura el micrófono con `cpal`, remuestrea a 16 kHz mono y envía paquetes de
 - El micrófono de entrada y la salida de audio se eligen en Ajustes → Chat de
   Voz; la barra de nivel se actualiza en tiempo real y hay un indicador de
   volumen en el HUD.
+
+## Música
+
+La música pasa por un bus propio (`client/src/music.rs`) separado del chat de
+voz. El dispositivo de salida se abre de forma perezosa, solo cuando hay una
+pista que reproducir.
+
+- Pistas base: coloca `assets/music/base.ogg`, `base.wav`, `menu.ogg` o
+  `menu.wav` en `assets/music/` (junto al ejecutable si se arranca desde su
+  carpeta). Se reproduce en bucle al arrancar y respeta
+  `volumen general × VOLUMEN DE MÚSICA`.
+- API preparada para el futuro puente cliente→scripts/mods:
+  `MusicPlayer::play_file(ruta, bucle)` y `MusicPlayer::stop()`. La ganancia se
+  aplica en un único punto, así que cualquier pista nueva hereda el ajuste.
+- En el build de Windows 7 se usa un stub silencioso (`music_win7.rs`) para no
+  depender de `cpal`/`rodio`, igual que ocurre con la voz.
 
 ## Scripts Lua
 
@@ -229,6 +295,10 @@ Dentro de `client/src`:
 
 - `platform/gl_window.rs` — única capa que conoce `winit`/`glutin` (punto de
   sustitución para Android).
+- `platform/graphics.rs` — comprobación de OpenGL 2.1 / GLSL 1.20 y shader de
+  prueba antes de inicializar el renderer.
+- `platform/dialog.rs` — diálogo nativo de requisitos y relanzamiento en modo
+  software (GTK3 en Linux, TaskDialog en Windows).
 - `render/` — `gl.rs` (shaders), `hud.rs` (batch de quads), `font.rs` (fuente
   bitmap 5×7), `texture.rs` (texturas procedurales), `sky.rs` (degradado),
   `world.rs` (piso + bloques), `mod.rs` (orden del frame).
@@ -243,6 +313,8 @@ Dentro de `client/src`:
 - `ui/text.rs` — campos de texto reutilizables (cursor, selección, portapapeles).
 - `chat.rs` — estado del chat (historial, desvanecimiento, scroll, autocompletado).
 - `voice.rs` — captura, remuestreo, PTT/umbral y mezcla de audio.
+- `music.rs` — bus de música con salida perezosa, volumen general × música y
+  API `play_file`/`stop` para pistas base y futuras pistas de scripts/mods.
 - `ragdoll.rs` — simulación Verlet del cuerpo al morir (siete partículas con
   masa, restricciones de distancia, gravedad, colisión con el mapa y colisión
   entre las propias partes).

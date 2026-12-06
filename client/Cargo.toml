@@ -20,6 +20,25 @@ glow = { workspace = true }
 bytemuck = { workspace = true }
 arboard = { workspace = true }
 
-# cpal/WASAPI requiere Windows 8; en el target win7 se usa un stub sin voz.
+# cpal/WASAPI requiere Windows 8; en el target win7 se usan stubs sin voz ni
+# música.
 [target.'cfg(not(target_vendor = "win7"))'.dependencies]
 cpal = { workspace = true }
+# El bus de música usa rodio (playback + decodificadores) solo donde hay
+# backend de audio; en Windows 7 se compila music_win7.rs.
+rodio = { version = "0.23", default-features = false, features = [
+    "playback",
+    "wav",
+    "vorbis",
+    "flac",
+    "mp3",
+] }
+
+# Diálogos nativos con etiquetas de botón personalizadas. En Linux usa GTK3
+# (paquete libgtk-3-dev); en Windows, TaskDialogIndirect + manifiesto de
+# Common Controls v6. xdg-portal no permite etiquetas personalizadas.
+[target.'cfg(target_os = "linux")'.dependencies]
+rfd = { version = "0.15.4", default-features = false, features = ["gtk3"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+rfd = { version = "0.15.4", default-features = false, features = ["common-controls-v6"] }

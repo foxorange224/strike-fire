@@ -8,7 +8,6 @@ use std::ffi::CString;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
-use glow::HasContext;
 use glutin::config::{Config, ConfigTemplateBuilder, GlConfig};
 use glutin::context::{
     ContextApi, ContextAttributesBuilder, NotCurrentGlContext, PossiblyCurrentContext, Version,
@@ -117,6 +116,7 @@ impl GlWindow {
         let attributes: WindowAttributes = Window::default_attributes()
             .with_title(title)
             .with_window_icon(window_icon())
+            .with_visible(false)
             .with_inner_size(LogicalSize::new(
                 target_w.round() as u32,
                 target_h.round() as u32,
@@ -129,20 +129,38 @@ impl GlWindow {
             .with_stencil_size(0)
             .with_transparency(false);
 
-        let (window, gl_config) = DisplayBuilder::new()
-            .with_window_attributes(Some(attributes))
-            .build(event_loop, template, |configs| {
-                configs
-                    .reduce(|best, candidate| {
-                        if config_score(&candidate) > config_score(&best) {
-                            candidate
-                        } else {
-                            best
-                        }
-                    })
-                    .expect("el driver no ofreció ninguna configuración OpenGL")
-            })
-            .map_err(|err| format!("no se pudo crear la ventana / plataforma GL: {err}"))?;
+        // La API de `glutin-winit` exige devolver una `Config` del iterador y
+        // entra en pánico si el driver no ofrece ninguna. Se captura ese caso
+        // para convertirlo en un error normal y poder mostrar el diálogo
+        // nativo en vez de abortar el proceso.
+        let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            DisplayBuilder::new()
+                .with_window_attributes(Some(attributes))
+                .build(event_loop, template, |configs| {
+                    configs
+                        .reduce(|best, candidate| {
+                            if config_score(&candidate) > config_score(&best) {
+                                candidate
+                            } else {
+                                best
+                            }
+                        })
+                        .expect("el driver no ofreció ninguna configuración OpenGL")
+                })
+        }));
+        let (window, gl_config) = match built {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(err)) => {
+                return Err(format!(
+                    "no se pudo crear la ventana / plataforma GL: {err}"
+                ));
+            }
+            Err(_) => {
+                return Err(
+                    "el driver no ofreció ninguna configuración OpenGL compatible".to_string(),
+                );
+            }
+        };
 
         let window =
             Arc::new(window.ok_or_else(|| "la plataforma GL no devolvió una ventana".to_string())?);
@@ -189,14 +207,19 @@ impl GlWindow {
             })
         };
 
-        window.set_visible(true);
-
         Ok(Self {
             window,
             gl,
             context,
             surface,
         })
+    }
+
+    /// Muestra la ventana. Se llama solo después de superar la comprobación
+    /// de OpenGL y crear el renderer, para no enseñar una ventana negra que
+    /// luego vaya a cerrarse.
+    pub fn show_window(&self) {
+        self.window.set_visible(true);
     }
 
     /// Ajusta la superficie al nuevo tamaño de la ventana.
@@ -255,13 +278,5 @@ impl GlWindow {
         let enabled = self.window.fullscreen().is_none();
         self.set_fullscreen(enabled)?;
         Ok(enabled)
-    }
-
-    pub fn gl_version(&self) -> String {
-        unsafe {
-            let version = self.gl.get_parameter_string(glow::VERSION);
-            let renderer = self.gl.get_parameter_string(glow::RENDERER);
-            format!("{version} — {renderer}")
-        }
     }
 }

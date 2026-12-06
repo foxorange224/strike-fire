@@ -121,7 +121,28 @@ fn main() {
     }
 
     let rc = out.join("strike-fire.rc");
-    let rc_body = format!("IDI_ICON1 ICON \"{}\"\n", ico.display());
+    // Common Controls v6 es necesario para que `TaskDialogIndirect` (los
+    // botones con texto personalizado del diálogo gráfico) esté disponible.
+    // Windows 7 SP1 ya incluye esta versión en Side-by-Side.
+    let manifest = out.join("strike-fire.manifest");
+    let manifest_body = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <dependency>
+    <dependentAssembly>
+      <assemblyIdentity type="win32" name="Microsoft.Windows.Common-Controls" version="6.0.0.0" processorArchitecture="*" publicKeyToken="6595b64144ccf1df" language="*"/>
+    </dependentAssembly>
+  </dependency>
+</assembly>
+"#;
+    if let Err(err) = fs::write(&manifest, manifest_body) {
+        println!("cargo:warning=no se pudo escribir el manifiesto: {err}");
+        return;
+    }
+    let rc_body = format!(
+        "IDI_ICON1 ICON \"{}\"\n1 24 \"{}\"\n",
+        ico.display(),
+        manifest.display()
+    );
     if let Err(err) = fs::write(&rc, rc_body) {
         println!("cargo:warning=no se pudo escribir el .rc: {err}");
         return;
