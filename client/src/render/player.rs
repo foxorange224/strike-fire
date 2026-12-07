@@ -481,7 +481,46 @@ impl PlayerModel {
 
         unsafe {
             self.begin(gl, view_projection);
-            self.draw_range(gl, self.hand, &world);
+            if let Some(custom) = &self.custom {
+                // Primera persona con modelo custom: dibujar el brazo derecho
+                // (rígido 2) como viewmodel anclado a la cámara.
+                if let Some((_name, first, count, hierarchy_matrix, rig_idx)) =
+                    custom.ranges.iter().find(|(_, _, _, _, rig)| *rig == Some(2))
+                {
+                    let local = Mat4::from_translation(pos)
+                        * Mat4::from_rotation_y(HAND_YAW)
+                        * Mat4::from_rotation_x(HAND_PITCH)
+                        * Mat4::from_rotation_z(HAND_ROLL)
+                        * Mat4::from_scale(Vec3::splat(MODEL_SCALE));
+                    let world =
+                        camera.view_matrix().inverse() * local * custom.normalize * hierarchy_matrix;
+
+                    let _ = rig_idx; // Siempre es Some(2) por el filtro
+
+                    gl.bind_buffer(glow::ARRAY_BUFFER, Some(custom.vbo));
+                    let stride = size_of::<skin::atlas::CustomVertex>() as i32;
+                    gl.enable_vertex_attrib_array(0);
+                    gl.vertex_attrib_pointer_f32(0, 3, glow::FLOAT, false, stride, 0);
+                    gl.enable_vertex_attrib_array(1);
+                    gl.vertex_attrib_pointer_f32(1, 2, glow::FLOAT, false, stride, 12);
+                    gl.enable_vertex_attrib_array(2);
+                    gl.vertex_attrib_pointer_f32(2, 3, glow::FLOAT, false, stride, 20);
+
+                    gl.uniform_matrix_4_f32_slice(
+                        Some(&self.u_model),
+                        false,
+                        &world.to_cols_array(),
+                    );
+                    gl.draw_arrays(glow::TRIANGLES, *first as i32, *count as i32);
+
+                    gl.disable_vertex_attrib_array(0);
+                    gl.disable_vertex_attrib_array(1);
+                    gl.disable_vertex_attrib_array(2);
+                    gl.bind_buffer(glow::ARRAY_BUFFER, None);
+                }
+            } else {
+                self.draw_range(gl, self.hand, &world);
+            }
             self.end(gl);
         }
     }
