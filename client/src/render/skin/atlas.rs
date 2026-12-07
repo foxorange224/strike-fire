@@ -399,8 +399,29 @@ pub fn generate_geometry(
     })
 }
 
+/// Aplica la transformación de una forma (posición, rotación, escala) a dos
+/// puntos (from y to) y devuelve los puntos transformados.
+fn transform_shape_points(
+    from: [f32; 3],
+    to: [f32; 3],
+    shape: &Shape,
+) -> ([f32; 3], [f32; 3]) {
+    let pos = Vec3::from_array(shape.position);
+    let rot = Mat4::from_rotation_x(shape.rotation[0].to_radians())
+        * Mat4::from_rotation_y(shape.rotation[1].to_radians())
+        * Mat4::from_rotation_z(shape.rotation[2].to_radians());
+    let sca = Vec3::from_array(shape.scale);
+    let shape_matrix = Mat4::from_translation(pos) * rot * Mat4::from_scale(sca);
+
+    let from_t = shape_matrix.transform_point3(Vec3::from_array(from));
+    let to_t = shape_matrix.transform_point3(Vec3::from_array(to));
+
+    (from_t.to_array(), to_t.to_array())
+}
+
 /// Genera los vértices de una forma (block o plane) y los añade al vector.
-/// Los vértices se generan en espacio local; la matriz de modelo se aplica
+/// Los vértices se generan en espacio local de la forma (incluyendo su
+/// posición, rotación y escala); la matriz jerárquica de la parte se aplica
 /// en el dibujo.
 fn push_shape_vertices(
     shape: &Shape,
@@ -421,21 +442,24 @@ fn push_shape_vertices(
     let uv_x = shape.uv[0] as f32;
     let uv_y = shape.uv[1] as f32;
 
-    // Tamaño de la forma en unidades del modelo.
-    let size_x = (shape.to[0] - shape.from[0]).abs();
-    let size_y = (shape.to[1] - shape.from[1]).abs();
-    let size_z = (shape.to[2] - shape.from[2]).abs();
+    // Aplicar transformación de la forma (posición, rotación, escala) a from/to.
+    let (from_t, to_t) = transform_shape_points(shape.from, shape.to, shape);
+
+    // Tamaño de la forma transformada en unidades del modelo.
+    let size_x = (to_t[0] - from_t[0]).abs();
+    let size_y = (to_t[1] - from_t[1]).abs();
+    let size_z = (to_t[2] - from_t[2]).abs();
 
     match shape.r#type.as_str() {
         "block" => {
             push_block_vertices(
-                shape.from, shape.to, uv_x, uv_y, size_x, size_y, size_z,
+                from_t, to_t, uv_x, uv_y, size_x, size_y, size_z,
                 tex, atlas, vertices,
             )?;
         }
         "plane" => {
             push_plane_vertices(
-                shape.from, shape.to, uv_x, uv_y, size_x, size_z,
+                from_t, to_t, uv_x, uv_y, size_x, size_z,
                 vertices,
                 shape.hide_front.unwrap_or(false),
                 shape.hide_back.unwrap_or(false),
