@@ -44,8 +44,8 @@ impl Skin {
             // Subir también como textura individual (para referencia directa)
             let gl_tex = Texture::new_nearest(gl, tex.width, tex.height, &tex.rgba)
                 .map_err(|e| format!("no se pudo subir textura de cara {label}: {e}"))?;
-            face_textures.insert(label.clone(), gl_tex);
-            face_pngs.push((label.clone(), tex.width, tex.height, tex.rgba));
+            face_textures.insert(file.clone(), gl_tex);
+            face_pngs.push((file.clone(), tex.width, tex.height, tex.rgba));
         }
 
         // 4. Crear el atlas combinado y subirlo a OpenGL
