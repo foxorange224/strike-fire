@@ -8,12 +8,12 @@
 pub mod atlas;
 pub mod loader;
 pub mod model;
+#[allow(clippy::module_inception)]
 pub mod skin;
 pub use self::skin::Skin;
 
 use glam::Vec3;
 
-#[allow(dead_code)]
 /// Escalado de un píxel de modelo a bloques: 32 píxeles = 1,8 bloques.
 #[allow(dead_code)]
 pub(crate) const MODEL_SCALE: f32 = 1.8 / 32.0;

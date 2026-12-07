@@ -227,7 +227,9 @@ impl PlayerModel {
     pub fn new(gl: &glow::Context, skin: Option<Skin>) -> Result<Self, String> {
         let (texture, custom) = match skin {
             Some(skin) => {
-                let atlas_texture = Texture { id: skin.atlas_id() };
+                let atlas_texture = Texture {
+                    id: skin.atlas_id(),
+                };
                 let custom = skin::atlas::CustomModel::new(gl, &skin.model, &skin.atlas)
                     .map_err(|e| format!("no se pudo crear el modelo custom: {e}"))?;
                 (atlas_texture, Some(custom))
@@ -259,7 +261,11 @@ impl PlayerModel {
                 // El VBO del modelo custom ya se creó en CustomModel::new.
                 // Usamos un VBO vacío como placeholder.
                 let vbo = unsafe { gl.create_buffer()? };
-                (vbo, [PartRange { first: 0, count: 0 }; 6], PartRange { first: 0, count: 0 })
+                (
+                    vbo,
+                    [PartRange { first: 0, count: 0 }; 6],
+                    PartRange { first: 0, count: 0 },
+                )
             }
             None => {
                 let mut vertices = Vec::with_capacity(6 * 6 * 6);
@@ -360,26 +366,25 @@ impl PlayerModel {
 
         let root = self.root_matrix(view);
 
-        for (_name, first, count, hierarchy_matrix, rig_idx) in &custom.ranges {
-            // Matriz de animación del rig para esta parte (si aplica).
-            let rig_matrix = rig_idx.map(|idx| view.part_matrix(PARTS[idx], time));
+        for range in &custom.ranges {
+            // Rotaciones del rig alrededor de los pivotes reales del modelo.
+            // El orden de la cadena va de la raíz a la articulación más
+            // cercana, de modo que el cuerpo arrastra a la cabeza y a los
+            // brazos, y cada articulación gira sobre su propio pivote.
+            let mut rig = Mat4::IDENTITY;
+            for joint in &range.rig {
+                rig *= rotate_about(
+                    custom.pivots[joint.index()],
+                    view.rig_rotation(*joint, time),
+                );
+            }
 
-            // Modelo final: root_model * normalize * jerarquía * animación_del_rig.
-            // root_model lleva el modelo a los pies del jugador, lo escala por
-            // MODEL_SCALE y lo gira según body_yaw.
-            // normalize ajusta el modelo .mimodel para que tenga 32 píxeles de
-            // altura y los pies en y=0.
-            // hierarchy_matrix rota 180° (mira -Z) y aplica la jerarquía de
-            // partes del .mimodel.
-            // rig_matrix añade animación de rig (cabeza, cuerpo, etc.).
-            let model = match rig_matrix {
-                Some(rm) => root * custom.normalize * hierarchy_matrix * rm,
-                None => root * custom.normalize * hierarchy_matrix,
-            };
+            // root_model * rig * normalize * jerarquía de la parte.
+            let model = root * rig * custom.normalize * range.hierarchy;
 
             unsafe {
                 gl.uniform_matrix_4_f32_slice(Some(&self.u_model), false, &model.to_cols_array());
-                gl.draw_arrays(glow::TRIANGLES, *first as i32, *count as i32);
+                gl.draw_arrays(glow::TRIANGLES, range.first as i32, range.count as i32);
             }
         }
 
@@ -483,19 +488,30 @@ impl PlayerModel {
             self.begin(gl, view_projection);
             if let Some(custom) = &self.custom {
                 // Primera persona con modelo custom: dibujar el brazo derecho
-                // (rígido 2) como viewmodel anclado a la cámara.
-                if let Some((_name, first, count, hierarchy_matrix, rig_idx)) =
-                    custom.ranges.iter().find(|(_, _, _, _, rig)| *rig == Some(2))
-                {
-                    let local = Mat4::from_translation(pos)
-                        * Mat4::from_rotation_y(HAND_YAW)
-                        * Mat4::from_rotation_x(HAND_PITCH)
-                        * Mat4::from_rotation_z(HAND_ROLL)
-                        * Mat4::from_scale(Vec3::splat(MODEL_SCALE));
+                // como viewmodel anclado a la cámara.
+                if let Some(hand) = &custom.hand {
+                    // La pata se ancla delante de la cámara y el brazo se
+                    // orienta con su eje real (calculado por PCA) para que
+                    // entre desde la esquina inferior derecha como en
+                    // Minecraft, mostrando la pata y el dorso del brazo.
+                    let base = Vec3::new(0.35, -0.30, -0.98) + (pos - HAND_BASE_POS);
+                    let target = Vec3::new(-0.7, 1.0, 0.7).normalize();
+                    let axis = hand.axis.normalize();
+                    let align = Mat4::from_quat(glam::Quat::from_rotation_arc(axis, target));
+                    let roll = Mat4::from_axis_angle(axis, 20.0_f32.to_radians());
+                    let anim = Mat4::from_rotation_x(
+                        -0.35 * punch + 0.35 * death_pitch + 0.25 * self.hand_sway.y * 0.012,
+                    ) * Mat4::from_rotation_z(
+                        0.35 * melee_roll + 0.4 * death_roll + self.hand_sway.x * 0.012,
+                    );
+                    let local = Mat4::from_translation(base)
+                        * anim
+                        * align
+                        * roll
+                        * Mat4::from_scale(Vec3::splat(MODEL_SCALE * 2.31))
+                        * Mat4::from_translation(-hand.paw);
                     let world =
-                        camera.view_matrix().inverse() * local * custom.normalize * hierarchy_matrix;
-
-                    let _ = rig_idx; // Siempre es Some(2) por el filtro
+                        camera.view_matrix().inverse() * local * custom.normalize * hand.hierarchy;
 
                     gl.bind_buffer(glow::ARRAY_BUFFER, Some(custom.vbo));
                     let stride = size_of::<skin::atlas::CustomVertex>() as i32;
@@ -511,7 +527,7 @@ impl PlayerModel {
                         false,
                         &world.to_cols_array(),
                     );
-                    gl.draw_arrays(glow::TRIANGLES, *first as i32, *count as i32);
+                    gl.draw_arrays(glow::TRIANGLES, hand.first as i32, hand.count as i32);
 
                     gl.disable_vertex_attrib_array(0);
                     gl.disable_vertex_attrib_array(1);
@@ -588,6 +604,35 @@ impl PlayerModel {
 }
 
 impl PlayerView {
+    /// Rotación de una articulación para el modelo custom, sin traslaciones.
+    /// Las traslaciones las aporta el pivote real de cada parte.
+    pub(crate) fn rig_rotation(&self, joint: skin::atlas::RigJoint, time: f32) -> Mat4 {
+        use skin::atlas::RigJoint;
+
+        let slide = self.slide.clamp(0.0, 1.0);
+        let walk = 1.0 - slide;
+        let swing = self.walk_phase.sin() * 0.85 * self.walk_amount * walk;
+        let crouch = self.crouch.clamp(0.0, 1.0) * walk;
+        let idle = (1.0 - self.walk_amount.clamp(0.0, 1.0)).max(0.0);
+        let breathe = (time * 1.7).sin() * 0.03 * idle * (1.0 - self.death.clamp(0.0, 1.0));
+        let lean = -0.7 * crouch + 0.5 * slide;
+        let head_yaw = sf_common::math::wrap_yaw(self.yaw_deg - self.body_yaw_deg).to_radians();
+        let head_pitch = self.pitch_deg.to_radians() * 0.3 + 0.7 * crouch;
+
+        match joint {
+            RigJoint::Body => Mat4::from_rotation_x(lean),
+            RigJoint::Head => Mat4::from_rotation_y(head_yaw) * Mat4::from_rotation_x(head_pitch),
+            RigJoint::RightArm => {
+                Mat4::from_rotation_x(-swing - 0.4 * crouch - 0.9 * slide + breathe)
+            }
+            RigJoint::LeftArm => {
+                Mat4::from_rotation_x(swing - 0.4 * crouch - 0.9 * slide - breathe)
+            }
+            RigJoint::RightLeg => Mat4::from_rotation_x(swing + 1.2 * slide),
+            RigJoint::LeftLeg => Mat4::from_rotation_x(-swing + 1.05 * slide),
+        }
+    }
+
     /// Matriz local de cada parte en píxeles de modelo (antes de escala/raíz).
     fn part_matrix(&self, part: Part, time: f32) -> Mat4 {
         let slide = self.slide.clamp(0.0, 1.0);

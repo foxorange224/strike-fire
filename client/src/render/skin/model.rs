@@ -8,6 +8,7 @@ use serde::Deserialize;
 
 /// Modelo completo cargado desde un archivo `*.mimodel`.
 #[derive(Debug, Clone, Deserialize)]
+#[allow(dead_code)]
 pub struct Mimodel {
     /// Nombre del modelo.
     pub name: String,
@@ -21,6 +22,7 @@ pub struct Mimodel {
 
 /// Parte del modelo (jerárquica, puede contener formas y subpartes).
 #[derive(Debug, Clone, Deserialize)]
+#[allow(dead_code)]
 pub struct Part {
     pub name: String,
     /// Posición en unidades del modelo.
@@ -32,6 +34,12 @@ pub struct Part {
     /// Escala por eje.
     #[serde(default = "default_scale")]
     pub scale: [f32; 3],
+    /// Textura propia de la parte (si no, se hereda del padre).
+    #[serde(default)]
+    pub texture: Option<String>,
+    /// Tamaño de la textura propia de la parte.
+    #[serde(default)]
+    pub texture_size: Option<[i32; 2]>,
     /// Doble de la parte (opcional).
     #[serde(default)]
     pub bend: Option<Bend>,
@@ -45,6 +53,7 @@ pub struct Part {
 
 /// Doble de una parte (opcional).
 #[derive(Debug, Clone, Deserialize)]
+#[allow(dead_code)]
 pub struct Bend {
     /// Desplazamiento del eje de doblez.
     pub offset: f32,
@@ -58,6 +67,7 @@ pub struct Bend {
 /// Eje de doblez.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(untagged)]
+#[allow(dead_code)]
 pub enum Axis {
     /// Un solo eje.
     Single(String),
@@ -73,6 +83,7 @@ impl Default for Axis {
 
 /// Forma de una parte (bloque o plano).
 #[derive(Debug, Clone, Deserialize)]
+#[allow(dead_code)]
 pub struct Shape {
     /// Tipo: "block" o "plane".
     pub r#type: String,

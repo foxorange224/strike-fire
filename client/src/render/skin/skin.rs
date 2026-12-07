@@ -3,8 +3,8 @@
 //! de caras listas para usar en OpenGL.
 
 use crate::render::skin::atlas::{self, Atlas};
-use crate::render::texture::Texture;
 use crate::render::skin::model::Mimodel;
+use crate::render::texture::Texture;
 use std::collections::HashMap;
 
 /// Skin completa cargada de un mod.
@@ -95,11 +95,6 @@ fn load_png(path: &std::path::Path) -> Result<RgbaImageData, String> {
     let (width, height) = img.dimensions();
     let rgba = img.into_raw();
     Ok(RgbaImageData {
-        name: path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("desconocida")
-            .to_string(),
         width,
         height,
         rgba,
@@ -109,7 +104,6 @@ fn load_png(path: &std::path::Path) -> Result<RgbaImageData, String> {
 /// Datos de una imagen RGBA cargada.
 #[derive(Debug, Clone)]
 struct RgbaImageData {
-    name: String,
     width: u32,
     height: u32,
     rgba: Vec<u8>,

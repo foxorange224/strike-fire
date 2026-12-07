@@ -4,12 +4,13 @@
 //! loader se queda con el primer mod válido y lo carga. Si no hay ninguno,
 //! se usa la piel procedimental actual.
 
-use crate::render::skin::model::Mimodel;
 use crate::render::skin::Skin;
+use crate::render::skin::model::Mimodel;
 use serde::Deserialize;
 
 /// Manifiesto de un mod de piel (`skin.json`).
 #[derive(Debug, Clone, Deserialize)]
+#[allow(dead_code)]
 pub struct SkinManifest {
     pub id: String,
     pub name: String,
@@ -43,10 +44,7 @@ fn find_mods_dir() -> Option<std::path::PathBuf> {
         .ok()
         .and_then(|p| p.parent().map(|p| p.join("mods")));
     let cwd_mods = std::env::current_dir().ok().map(|p| p.join("mods"));
-    exe_mods
-        .into_iter()
-        .chain(cwd_mods)
-        .find(|p| p.is_dir())
+    exe_mods.into_iter().chain(cwd_mods).find(|p| p.is_dir())
 }
 
 /// Escanea `mods/` y devuelve el primer skin válido, o `None` si no hay
@@ -163,7 +161,10 @@ mod tests {
         assert_eq!(manifest.texture, "texture128.png");
         assert_eq!(manifest.texture_size, [128, 128]);
         assert_eq!(manifest.face_textures.len(), 2);
-        assert_eq!(manifest.face_textures.get("ojos.png"), Some(&"ojos".to_string()));
+        assert_eq!(
+            manifest.face_textures.get("ojos.png"),
+            Some(&"ojos".to_string())
+        );
         assert_eq!(manifest.author, Some("test".to_string()));
         assert_eq!(manifest.license, Some("MIT".to_string()));
     }

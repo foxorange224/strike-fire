@@ -1,9 +1,18 @@
 //! Creación del atlas combinado y generación de geometría a partir de las
 //! formas del modelo `.mimodel`.
 //!
-//! El atlas combina la textura del cuerpo (128×128) con las texturas de caras
-//! (24×24 cada una). Cada forma del modelo se convierte en vértices con UVs
-//! mapeados al atlas combinado.
+//! El atlas combina la textura del cuerpo con las texturas de caras (ojos,
+//! boca, nariz, cejas). Cada forma del modelo se convierte en vértices con UVs
+//! mapeadas al atlas combinado.
+//!
+//! La geometría sigue las convenciones de Modelbench:
+//! - Las coordenadas del `.mimodel` tienen Y hacia arriba y Z hacia delante.
+//! - Las UVs son texeles con origen en la esquina superior izquierda.
+//! - Un bloque usa el layout de caja de Modelbench (las seis caras ocupan un
+//!   rectángulo del atlas).
+//! - Un plano es un rectángulo vertical en XY a Z constante.
+//! - `position`, `rotation` y `scale` de una forma se aplican a **todos** los
+//!   vértices, no solo a las esquinas `from`/`to`.
 
 use crate::render::skin::model::{Mimodel, Part, Shape};
 use bytemuck::{Pod, Zeroable};
@@ -20,6 +29,7 @@ pub struct CustomVertex {
 
 /// Una textura dentro del atlas combinado, con su rectángulo y su ID OpenGL.
 #[derive(Debug, Clone)]
+#[allow(dead_code)]
 pub struct AtlasTexture {
     pub name: String,
     pub x: u32,
@@ -43,8 +53,67 @@ const SHADE_BOTTOM: f32 = 0.48;
 const SHADE_X: f32 = 0.80;
 const SHADE_Z: f32 = 0.90;
 
-/// Crea un atlas combinado: coloca la textura principal en (0,0) y cada
-// Crea un atlas combinado: coloca la textura principal en (0,0) y cada
+/// Articulación del rig del jugador a la que se puede anclar una parte del
+/// modelo custom.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RigJoint {
+    Body,
+    Head,
+    RightArm,
+    LeftArm,
+    RightLeg,
+    LeftLeg,
+}
+
+impl RigJoint {
+    pub fn index(self) -> usize {
+        match self {
+            RigJoint::Body => 0,
+            RigJoint::Head => 1,
+            RigJoint::RightArm => 2,
+            RigJoint::LeftArm => 3,
+            RigJoint::RightLeg => 4,
+            RigJoint::LeftLeg => 5,
+        }
+    }
+}
+
+/// Rango de vértices de una parte del modelo, con su matriz jerárquica y la
+/// cadena de articulaciones que la animan.
+pub struct CustomRange {
+    pub first: usize,
+    pub count: usize,
+    /// Matriz que lleva de espacio local de la parte a espacio del modelo
+    /// (incluye la rotación raíz de 180°).
+    pub hierarchy: Mat4,
+    /// Articulaciones desde la raíz hasta la más cercana a esta parte.
+    pub rig: Vec<RigJoint>,
+}
+
+/// Información del brazo derecho para el viewmodel en primera persona.
+pub struct HandModel {
+    pub first: usize,
+    pub count: usize,
+    pub hierarchy: Mat4,
+    /// Centro de la base de la pata, en espacio normalizado del modelo.
+    pub paw: Vec3,
+    /// Eje del brazo de hombro a pata, en espacio normalizado del modelo.
+    pub axis: Vec3,
+}
+
+/// Resultado de `generate_geometry`.
+pub struct GeometryResult {
+    pub vertices: Vec<CustomVertex>,
+    pub ranges: Vec<CustomRange>,
+    /// Matriz que normaliza el modelo: escala para altura=32 píxeles y
+    /// traslación para que los pies queden en y=0.
+    pub normalize: Mat4,
+    /// Pivotes de las articulaciones, en espacio normalizado.
+    pub pivots: [Vec3; 6],
+    /// Brazo derecho listo para el viewmodel (si existe).
+    pub hand: Option<HandModel>,
+}
+
 /// Crea un atlas combinado: coloca la textura principal en (0,0) y cada
 /// textura de cara después, empaquetadas en una fila.
 pub fn create_atlas(
@@ -57,17 +126,17 @@ pub fn create_atlas(
 ) -> Result<Atlas, String> {
     use glow::HasContext;
 
-    // Calcular tamaño del atlas: ancho = max(main_w, suma de caras), alto = main_h
+    // Calcular tamaño del atlas: ancho = textura principal + caras.
     let mut face_x = main_w as i32;
     let mut max_h = main_h as i32;
     for (_, fw, fh, _) in faces {
         max_h = max_h.max(*fh as i32);
-        face_x += *fw as i32 + 2; // margen de 1 px entre texturas
+        face_x += *fw as i32 + 2; // margen de 2 px entre texturas
     }
     let width = face_x.max(main_w as i32) as u32;
     let height = max_h as u32;
 
-    // Potencia de dos para OpenGL 2.1 (NPOT funciona, pero POT es más seguro)
+    // Potencia de dos para OpenGL 2.1 (NPOT funciona, pero POT es más seguro).
     let mut pot_w = 1u32;
     while pot_w < width {
         pot_w *= 2;
@@ -79,7 +148,8 @@ pub fn create_atlas(
 
     let mut pixels = vec![0u8; (pot_w * pot_h * 4) as usize];
 
-    // Colocar textura principal en (0, 0)
+    // Colocar textura principal en (0, 0), conservando la orientación de la
+    // imagen: la fila 0 de los datos es la fila superior del PNG.
     for y in 0..main_h {
         for x in 0..main_w {
             let src = ((y * main_w + x) * 4) as usize;
@@ -88,25 +158,48 @@ pub fn create_atlas(
         }
     }
 
-    // Recopilar metadatos de las texturas (sin ID de GL todavía).
+    // Copiar cada textura de cara.
     let mut texture_meta: Vec<(String, u32, u32, u32, u32)> = Vec::new();
     texture_meta.push((main_name.to_string(), 0, 0, main_w, main_h));
 
-    let mut cx = main_w as i32;
-    for (name, fw, fh, _rgba) in faces {
-        texture_meta.push((name.clone(), cx as u32, 0, *fw, *fh));
-        cx += *fw as i32 + 2;
+    let mut cx = main_w;
+    for (name, fw, fh, rgba) in faces {
+        for y in 0..*fh {
+            for x in 0..*fw {
+                let src = ((y * *fw + x) * 4) as usize;
+                let dst = (((y) * pot_w + cx + x) * 4) as usize;
+                pixels[dst..dst + 4].copy_from_slice(&rgba[src..src + 4]);
+            }
+        }
+        texture_meta.push((name.clone(), cx, 0, *fw, *fh));
+        cx += *fw + 2;
     }
 
-    // Subir a OpenGL
+    // Subir a OpenGL.
     let id = unsafe {
         let id = gl.create_texture()?;
         gl.bind_texture(glow::TEXTURE_2D, Some(id));
         gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
-        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
-        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
-        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::NEAREST as i32);
-        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::NEAREST as i32);
+        gl.tex_parameter_i32(
+            glow::TEXTURE_2D,
+            glow::TEXTURE_WRAP_S,
+            glow::CLAMP_TO_EDGE as i32,
+        );
+        gl.tex_parameter_i32(
+            glow::TEXTURE_2D,
+            glow::TEXTURE_WRAP_T,
+            glow::CLAMP_TO_EDGE as i32,
+        );
+        gl.tex_parameter_i32(
+            glow::TEXTURE_2D,
+            glow::TEXTURE_MIN_FILTER,
+            glow::NEAREST as i32,
+        );
+        gl.tex_parameter_i32(
+            glow::TEXTURE_2D,
+            glow::TEXTURE_MAG_FILTER,
+            glow::NEAREST as i32,
+        );
         gl.tex_image_2d(
             glow::TEXTURE_2D,
             0,
@@ -122,10 +215,16 @@ pub fn create_atlas(
         id
     };
 
-    // Construir las entradas del atlas con el ID de textura de OpenGL.
     let textures = texture_meta
         .into_iter()
-        .map(|(name, x, y, w, h)| AtlasTexture { name, x, y, w, h, id })
+        .map(|(name, x, y, w, h)| AtlasTexture {
+            name,
+            x,
+            y,
+            w,
+            h,
+            id,
+        })
         .collect();
 
     Ok(Atlas {
@@ -141,123 +240,162 @@ fn find_texture<'a>(atlas: &'a Atlas, name: &str) -> Option<&'a AtlasTexture> {
     atlas.textures.iter().find(|t| t.name == name)
 }
 
-/// Convierte coordenadas UV de texeles (0..texture_size) a UV normalizadas
-/// del atlas, volteando Y (OpenGL tiene v=0 abajo).
-fn uv_to_atlas(
-    uv_x: i32,
-    uv_y: i32,
-    w: i32,
-    h: i32,
-    tex: &AtlasTexture,
-    atlas_w: u32,
-    atlas_h: u32,
-) -> ([f32; 2], [f32; 2]) {
-    let u0 = (tex.x as f32 + uv_x as f32) / atlas_w as f32;
-    let u1 = (tex.x as f32 + (uv_x + w) as f32) / atlas_w as f32;
-    // Volver Y: OpenGL v=0 abajo, el atlas se pinta de arriba abajo
-    let v0 = (tex.y as f32 + (tex.h as i32 - uv_y - h) as f32) / atlas_h as f32;
-    let v1 = (tex.y as f32 + (tex.h as i32 - uv_y) as f32) / atlas_h as f32;
-    ([u0, v0], [u1, v1])
+/// Calcula el eje principal de un conjunto de puntos (iteración de potencia)
+/// y el centro del extremo más cercano a la base de la pata. Devuelve el eje
+/// orientado de hombro a pata y el centro de la pata.
+fn hand_axis_and_paw(points: &[Vec3], paw_hint: Vec3) -> (Vec3, Vec3) {
+    let center = points.iter().copied().sum::<Vec3>() / points.len() as f32;
+    let mut axis = Vec3::new(1.0, 0.3, 0.2).normalize();
+    for _ in 0..32 {
+        let mut next = Vec3::ZERO;
+        for p in points {
+            let d = *p - center;
+            next += d * d.dot(axis);
+        }
+        let len = next.length();
+        if len < 1e-6 {
+            break;
+        }
+        axis = next / len;
+    }
+
+    let mut lo = f32::INFINITY;
+    let mut hi = f32::NEG_INFINITY;
+    for p in points {
+        let t = p.dot(axis);
+        lo = lo.min(t);
+        hi = hi.max(t);
+    }
+    let margin = ((hi - lo) * 0.15).max(1e-4);
+    let mut lo_sum = Vec3::ZERO;
+    let mut hi_sum = Vec3::ZERO;
+    let mut lo_count = 0usize;
+    let mut hi_count = 0usize;
+    for p in points {
+        let t = p.dot(axis);
+        if t <= lo + margin {
+            lo_sum += *p;
+            lo_count += 1;
+        }
+        if t >= hi - margin {
+            hi_sum += *p;
+            hi_count += 1;
+        }
+    }
+    let lo_center = lo_sum / lo_count.max(1) as f32;
+    let hi_center = hi_sum / hi_count.max(1) as f32;
+    if lo_center.distance_squared(paw_hint) <= hi_center.distance_squared(paw_hint) {
+        (-axis, lo_center)
+    } else {
+        (axis, hi_center)
+    }
 }
 
-/// Resultado de `generate_geometry`: vértices, rangos y matriz de normalización.
-pub struct GeometryResult {
-    pub vertices: Vec<CustomVertex>,
-    pub ranges: Vec<(String, usize, usize, Mat4, Option<usize>)>,
-    /// Matriz que normaliza el modelo: escala para altura=32 píxeles y
-    /// traslación para que los pies queden en y=0. Se aplica después de
-    /// `root_matrix(view)` y antes de `hierarchy_matrix` en el dibujo.
-    pub normalize: Mat4,
-}
-
-/// Genera todos los vértices del modelo a partir de las formas del .mimodel.
-///
-/// Los vértices se generan en espacio local (sin matriz de modelo aplicada).
-/// Devuelve un `GeometryResult` con vértices, rangos y matriz de normalización.
-/// Cada rango es (nombre, primero, conteo, matriz_jerárquica, índice_del_rig).
-/// La matriz_jerárquica incluye la raíz (180° alrededor de Y) y la acumulación
-/// de las partes padre. El índice_del_rig es `Some(0..5)` si la parte se anima
-/// con el rig del jugador (cabeza, cuerpo, brazos, piernas), o `None` si se
-/// dibuja estática (orejas, cola, etc.).
-pub fn generate_geometry(
-    model: &Mimodel,
-    atlas: &Atlas,
-) -> Result<GeometryResult, String> {
+/// Genera todos los vértices del modelo a partir de las formas del `.mimodel`.
+pub fn generate_geometry(model: &Mimodel, atlas: &Atlas) -> Result<GeometryResult, String> {
     let mut vertices: Vec<CustomVertex> = Vec::new();
-    let mut ranges: Vec<(String, usize, usize, Mat4, Option<usize>)> = Vec::new();
+    let mut ranges: Vec<CustomRange> = Vec::new();
+    let mut pivots = [Vec3::ZERO; 6];
+    let mut hand: Option<HandModel> = None;
 
-    // Matriz raíz: 180° alrededor de Y (el modelo mira +Z, el juego -Z)
+    // El modelo de Modelbench mira hacia +Z; el juego hacia -Z.
     let root = Mat4::from_rotation_y(std::f32::consts::PI);
 
-    /// Determina el índice del rig (0-5) para una parte, o None si no se
-    /// anima con el rig del jugador.
-    ///
-    /// Usa principalmente el nombre de la parte (más fiable que la posición X)
-    /// para adivinar a qué parte del rig pertenece.
-    fn rig_index_for(part_name: &str) -> Option<usize> {
-        let name = part_name.to_lowercase();
+    struct PartInfo {
+        hierarchy: Mat4,
+        rig: Vec<RigJoint>,
+        introduces: Option<RigJoint>,
+    }
 
-        // Cabeza y elementos de la cara (ojos, orejas, cejas, nariz, boca)
-        if name == "head"
-            || name.contains("face")
-            || name.contains("ear")
-            || name.contains("eye")
-            || name.contains("eyebrow")
-            || name.contains("nose")
-            || name.contains("mouth")
-        {
-            return Some(0); // Head
+    fn part_matrix(part: &Part) -> Mat4 {
+        let rot = Mat4::from_rotation_x(part.rotation[0].to_radians())
+            * Mat4::from_rotation_y(part.rotation[1].to_radians())
+            * Mat4::from_rotation_z(part.rotation[2].to_radians());
+        Mat4::from_translation(Vec3::from_array(part.position))
+            * rot
+            * Mat4::from_scale(Vec3::from_array(part.scale))
+    }
+
+    /// Decide qué articulación introduce esta parte, si alguna.
+    fn classify_joint(
+        part: &Part,
+        limb_root: Option<&str>,
+        origin_x: f32,
+        rig: &[RigJoint],
+    ) -> Option<RigJoint> {
+        let name = part.name.to_ascii_lowercase();
+        if name == "body" {
+            return Some(RigJoint::Body);
         }
-
-        // Cuerpo y elementos adjuntos (colo, glúteos)
-        if name == "body" || name.contains("torso") || name.contains("butt") || name.contains("tail")
-        {
-            return Some(1); // Body
+        if name == "head" {
+            return Some(RigJoint::Head);
         }
-
-        // Brazos: partes que contienen "arm" o "arm" en el nombre
-        if name.contains("arm") {
-            if name.contains("left") {
-                return Some(3); // LeftArm
+        if let Some(root_name) = limb_root {
+            // Solo las extremidades introducen articulación. Otras hijas de
+            // Arms/Legs (por ejemplo "Butt") siguen a la raíz sin hueso.
+            let non_limb = [
+                "butt", "tail", "torso", "body", "head", "chest", "skirt", "hip", "pelvis",
+            ]
+            .iter()
+            .any(|word| name.contains(word));
+            let is_limb = !non_limb;
+            if is_limb
+                && !rig
+                    .iter()
+                    .any(|j| matches!(j, RigJoint::RightArm | RigJoint::LeftArm))
+                && !rig
+                    .iter()
+                    .any(|j| matches!(j, RigJoint::RightLeg | RigJoint::LeftLeg))
+            {
+                // Con el modelo mirando a +Z, su derecha es -X. La raíz de
+                // 180° invierte X, así que -X local acaba en +X de cámara.
+                let left = origin_x >= 0.0;
+                return Some(match (root_name.eq_ignore_ascii_case("arms"), left) {
+                    (true, true) => RigJoint::LeftArm,
+                    (true, false) => RigJoint::RightArm,
+                    (false, true) => RigJoint::LeftLeg,
+                    (false, false) => RigJoint::RightLeg,
+                });
             }
-            if name.contains("right") {
-                return Some(2); // RightArm
-            }
-            return None; // Raíz de brazos (ej. "Arms"): sin animación de rig
         }
-
-        // Piernas: partes bajo "Legs" (se llaman "Left"/"Right") o que contienen "leg"
-        if name == "legs" {
-            return None; // Raíz de piernas: sin animación de rig
-        }
-        if name.contains("leg") || name == "left" || name == "right" {
-            if name.contains("left") {
-                return Some(5); // LeftLeg
-            }
-            if name.contains("right") {
-                return Some(4); // RightLeg
-            }
-        }
-
         None
     }
 
-    // Estructura para pasar datos entre pase 1 (bounding box) y pase 2 (generar vértices).
-    struct PartInfo {
-        hierarchy_matrix: Mat4,
-        rig_idx: Option<usize>,
-        shape_count: usize,
+    /// Textura efectiva de una forma: la de la forma, si no la de la parte,
+    /// si no la del modelo. Si la textura no está en el atlas se usa la
+    /// principal para que un mod incompleto no rompa la carga.
+    fn resolve_texture<'a>(
+        shape: &Shape,
+        part_texture: &str,
+        model: &Mimodel,
+        atlas: &'a Atlas,
+    ) -> &'a AtlasTexture {
+        if let Some(name) = &shape.texture {
+            if let Some(tex) = find_texture(atlas, name) {
+                return tex;
+            }
+        }
+        if let Some(tex) = find_texture(atlas, part_texture) {
+            return tex;
+        }
+        find_texture(atlas, &model.texture).unwrap_or_else(|| {
+            // `create_atlas` siempre registra la textura principal.
+            &atlas.textures[0]
+        })
     }
 
-    // Pase 1: recorrer jerarquía, calcular matrices jerárquicas, transformar
-    // vértices de formas para obtener el bounding box del modelo completo.
+    // Pase 1: recorrer la jerarquía, calcular matrices y el bounding box.
     let mut min = Vec3::splat(f32::INFINITY);
     let mut max = Vec3::splat(f32::NEG_INFINITY);
     let mut part_infos: Vec<PartInfo> = Vec::new();
 
-    fn walk_part_bbox(
+    #[allow(clippy::too_many_arguments)]
+    fn walk_bbox(
         part: &Part,
         parent_matrix: Mat4,
+        parent_limb: Option<String>,
+        parent_texture: &str,
+        parent_rig: &[RigJoint],
         root: Mat4,
         model: &Mimodel,
         atlas: &Atlas,
@@ -265,130 +403,203 @@ pub fn generate_geometry(
         max: &mut Vec3,
         part_infos: &mut Vec<PartInfo>,
     ) -> Result<(), String> {
-        let pos = Vec3::from_array(part.position);
-        let rot = Mat4::from_rotation_x(part.rotation[0].to_radians())
-            * Mat4::from_rotation_y(part.rotation[1].to_radians())
-            * Mat4::from_rotation_z(part.rotation[2].to_radians());
-        let sca = Vec3::from_array(part.scale);
-        let part_matrix = parent_matrix
-            * Mat4::from_translation(pos)
-            * rot
-            * Mat4::from_scale(sca);
-
-        let hierarchy_matrix = root * part_matrix;
-        let rig_idx = rig_index_for(&part.name);
-
-        // Calcular bbox de las formas de esta parte transformadas por hierarchy_matrix.
-        let mut part_first = None;
-        let mut part_vertex_count = 0;
-        for shape in &part.shapes {
-            // Generar vértices temporales en espacio local para calcular bbox.
-            let mut temp_verts: Vec<CustomVertex> = Vec::new();
-            push_shape_vertices(shape, model, atlas, &mut temp_verts)?;
-
-            for v in &temp_verts {
-                let pos = hierarchy_matrix.transform_point3(Vec3::from_array(v.pos));
-                *min = min.min(pos);
-                *max = max.max(pos);
-            }
-
-            if part_first.is_none() {
-                part_first = Some(temp_verts.len());
-            }
-            part_vertex_count += temp_verts.len();
+        let matrix = part_matrix(part);
+        let origin = (parent_matrix * Mat4::from_translation(Vec3::from_array(part.position)))
+            .transform_point3(Vec3::ZERO);
+        let rig = parent_rig.to_vec();
+        let introduces = classify_joint(part, parent_limb.as_deref(), origin.x, &rig);
+        let mut rig = rig;
+        if let Some(joint) = introduces {
+            rig.push(joint);
         }
+
+        let part_texture = part.texture.as_deref().unwrap_or(parent_texture);
+        let hierarchy = root * parent_matrix * matrix;
+        let mut temp = Vec::new();
+        for shape in &part.shapes {
+            let tex = resolve_texture(shape, part_texture, model, atlas);
+            push_shape_vertices(shape, tex, atlas, &mut temp)?;
+            for v in &temp {
+                let p = hierarchy.transform_point3(Vec3::from_array(v.pos));
+                *min = min.min(p);
+                *max = max.max(p);
+            }
+            temp.clear();
+        }
+
+        // Las partes hijas heredan la pertenencia a Arms/Legs.
+        let limb =
+            if part.name.eq_ignore_ascii_case("arms") || part.name.eq_ignore_ascii_case("legs") {
+                Some(part.name.clone())
+            } else {
+                parent_limb
+            };
 
         part_infos.push(PartInfo {
-            hierarchy_matrix,
-            rig_idx,
-            shape_count: part_vertex_count,
+            hierarchy,
+            rig: rig.clone(),
+            introduces,
         });
 
-        // Recorrer subpartes.
         for child in &part.parts {
-            walk_part_bbox(child, part_matrix, root, model, atlas, min, max, part_infos)?;
+            walk_bbox(
+                child,
+                parent_matrix * matrix,
+                limb.clone(),
+                part_texture,
+                &rig,
+                root,
+                model,
+                atlas,
+                min,
+                max,
+                part_infos,
+            )?;
         }
-
         Ok(())
     }
 
     for part in &model.parts {
-        walk_part_bbox(part, Mat4::IDENTITY, root, model, atlas, &mut min, &mut max, &mut part_infos)?;
+        walk_bbox(
+            part,
+            Mat4::IDENTITY,
+            None,
+            &model.texture,
+            &[],
+            root,
+            model,
+            atlas,
+            &mut min,
+            &mut max,
+            &mut part_infos,
+        )?;
     }
 
-    // Si no hay vértices, no hay nada que normalizar.
     if min.x == f32::INFINITY {
         return Ok(GeometryResult {
             vertices,
             ranges,
             normalize: Mat4::IDENTITY,
+            pivots,
+            hand: None,
         });
     }
 
-    // Calcular matriz de normalización: altura=32 píxeles, pies en y=0.
+    // Normalizar: altura = 32 px y pies en y = 0.
     let height = max.y - min.y;
     let scale = if height > 0.0 { 32.0 / height } else { 1.0 };
-    // Trasladar para que min.y quede en 0, luego escalar.
-    let normalize = Mat4::from_translation(Vec3::new(0.0, -min.y, 0.0)) * Mat4::from_scale(Vec3::splat(scale));
+    let normalize =
+        Mat4::from_scale(Vec3::splat(scale)) * Mat4::from_translation(Vec3::new(0.0, -min.y, 0.0));
 
-    // Pase 2: generar vértices con normalización aplicada.
-    // Los vértices se transforman por normalize * hierarchy_matrix en el dibujo.
-    let mut info_idx = 0;
-    fn walk_part_gen(
+    // Pase 2: generar vértices y rangos.
+
+    #[allow(clippy::too_many_arguments)]
+    fn walk_gen(
         part: &Part,
         parent_matrix: Mat4,
-        root: Mat4,
+        parent_limb: Option<String>,
+        parent_texture: &str,
         model: &Mimodel,
         atlas: &Atlas,
         normalize: Mat4,
         vertices: &mut Vec<CustomVertex>,
-        ranges: &mut Vec<(String, usize, usize, Mat4, Option<usize>)>,
+        ranges: &mut Vec<CustomRange>,
+        pivots: &mut [Vec3; 6],
+        hand: &mut Option<HandModel>,
         part_infos: &[PartInfo],
         info_idx: &mut usize,
     ) -> Result<(), String> {
-        let pos = Vec3::from_array(part.position);
-        let rot = Mat4::from_rotation_x(part.rotation[0].to_radians())
-            * Mat4::from_rotation_y(part.rotation[1].to_radians())
-            * Mat4::from_rotation_z(part.rotation[2].to_radians());
-        let sca = Vec3::from_array(part.scale);
-        let part_matrix = parent_matrix
-            * Mat4::from_translation(pos)
-            * rot
-            * Mat4::from_scale(sca);
-
-        let hierarchy_matrix = root * part_matrix;
+        let matrix = part_matrix(part);
         let info = &part_infos[*info_idx];
         *info_idx += 1;
 
-        // Generar vértices de las formas de esta parte (en espacio local).
+        if let Some(joint) = info.introduces {
+            let pivot = normalize.transform_point3(info.hierarchy.transform_point3(Vec3::ZERO));
+            pivots[joint.index()] = pivot;
+        }
+
+        let part_texture = part.texture.as_deref().unwrap_or(parent_texture);
         let first = vertices.len();
         for shape in &part.shapes {
-            push_shape_vertices(shape, model, atlas, vertices)?;
+            let tex = resolve_texture(shape, part_texture, model, atlas);
+            push_shape_vertices(shape, tex, atlas, vertices)?;
         }
         let count = vertices.len() - first;
+
         if count > 0 {
-            ranges.push((
-                part.name.clone(),
+            ranges.push(CustomRange {
                 first,
                 count,
-                hierarchy_matrix,
-                info.rig_idx,
-            ));
+                hierarchy: info.hierarchy,
+                rig: info.rig.clone(),
+            });
+
+            if info.introduces == Some(RigJoint::RightArm) {
+                let mut mn = Vec3::splat(f32::INFINITY);
+                let mut mx = Vec3::splat(f32::NEG_INFINITY);
+                let m = normalize * info.hierarchy;
+                let mut points = Vec::with_capacity(count);
+                for v in &vertices[first..first + count] {
+                    let p = m.transform_point3(Vec3::from_array(v.pos));
+                    mn = mn.min(p);
+                    mx = mx.max(p);
+                    points.push(p);
+                }
+                let paw_hint = Vec3::new((mn.x + mx.x) * 0.5, mn.y, (mn.z + mx.z) * 0.5);
+                let (axis, paw) = hand_axis_and_paw(&points, paw_hint);
+                *hand = Some(HandModel {
+                    first,
+                    count,
+                    hierarchy: info.hierarchy,
+                    paw,
+                    axis,
+                });
+            }
         }
 
-        // Recorrer subpartes.
+        let limb =
+            if part.name.eq_ignore_ascii_case("arms") || part.name.eq_ignore_ascii_case("legs") {
+                Some(part.name.clone())
+            } else {
+                parent_limb
+            };
+
         for child in &part.parts {
-            walk_part_gen(child, part_matrix, root, model, atlas, normalize, vertices, ranges, part_infos, info_idx)?;
+            walk_gen(
+                child,
+                parent_matrix * matrix,
+                limb.clone(),
+                part_texture,
+                model,
+                atlas,
+                normalize,
+                vertices,
+                ranges,
+                pivots,
+                hand,
+                part_infos,
+                info_idx,
+            )?;
         }
-
         Ok(())
     }
 
     let mut info_idx = 0;
     for part in &model.parts {
-        walk_part_gen(
-            part, Mat4::IDENTITY, root, model, atlas, normalize,
-            &mut vertices, &mut ranges, &part_infos, &mut info_idx,
+        walk_gen(
+            part,
+            Mat4::IDENTITY,
+            None,
+            &model.texture,
+            model,
+            atlas,
+            normalize,
+            &mut vertices,
+            &mut ranges,
+            &mut pivots,
+            &mut hand,
+            &part_infos,
+            &mut info_idx,
         )?;
     }
 
@@ -396,294 +607,235 @@ pub fn generate_geometry(
         vertices,
         ranges,
         normalize,
+        pivots,
+        hand,
     })
 }
 
-/// Aplica la transformación de una forma (posición, rotación, escala) a dos
-/// puntos (from y to) y devuelve los puntos transformados.
-fn transform_shape_points(
-    from: [f32; 3],
-    to: [f32; 3],
-    shape: &Shape,
-) -> ([f32; 3], [f32; 3]) {
-    let pos = Vec3::from_array(shape.position);
+/// Transformación local de una forma: `T(pos) * R(rot) * S(scale)`.
+fn shape_matrix(shape: &Shape) -> Mat4 {
     let rot = Mat4::from_rotation_x(shape.rotation[0].to_radians())
         * Mat4::from_rotation_y(shape.rotation[1].to_radians())
         * Mat4::from_rotation_z(shape.rotation[2].to_radians());
-    let sca = Vec3::from_array(shape.scale);
-    let shape_matrix = Mat4::from_translation(pos) * rot * Mat4::from_scale(sca);
-
-    let from_t = shape_matrix.transform_point3(Vec3::from_array(from));
-    let to_t = shape_matrix.transform_point3(Vec3::from_array(to));
-
-    (from_t.to_array(), to_t.to_array())
+    Mat4::from_translation(Vec3::from_array(shape.position))
+        * rot
+        * Mat4::from_scale(Vec3::from_array(shape.scale))
 }
 
-/// Genera los vértices de una forma (block o plane) y los añade al vector.
-/// Los vértices se generan en espacio local de la forma (incluyendo su
-/// posición, rotación y escala); la matriz jerárquica de la parte se aplica
-/// en el dibujo.
+/// Genera los vértices de una forma (block o plane).
 fn push_shape_vertices(
     shape: &Shape,
-    model: &Mimodel,
+    tex: &AtlasTexture,
     atlas: &Atlas,
     vertices: &mut Vec<CustomVertex>,
 ) -> Result<(), String> {
-    // Determinar textura de esta forma.
-    let tex_name = shape.texture.as_deref().unwrap_or(&model.texture);
-    let tex = find_texture(atlas, tex_name).ok_or_else(|| {
-        format!(
-            "textura '{}' no encontrada en el atlas para la forma {:?}",
-            tex_name, shape.uv
-        )
-    })?;
-
-    // UV base en texeles de la textura original.
-    let uv_x = shape.uv[0] as f32;
-    let uv_y = shape.uv[1] as f32;
-
-    // Aplicar transformación de la forma (posición, rotación, escala) a from/to.
-    let (from_t, to_t) = transform_shape_points(shape.from, shape.to, shape);
-
-    // Tamaño de la forma transformada en unidades del modelo.
-    let size_x = (to_t[0] - from_t[0]).abs();
-    let size_y = (to_t[1] - from_t[1]).abs();
-    let size_z = (to_t[2] - from_t[2]).abs();
+    // Las UVs se calculan con el tamaño sin transformar, igual que Modelbench
+    // (`to_noscale - from_noscale`).
+    let u = shape.uv[0] as f32;
+    let v = shape.uv[1] as f32;
 
     match shape.r#type.as_str() {
         "block" => {
-            push_block_vertices(
-                from_t, to_t, uv_x, uv_y, size_x, size_y, size_z,
-                tex, atlas, vertices,
-            )?;
+            push_block_vertices(shape, u, v, tex, atlas, vertices);
+            Ok(())
         }
         "plane" => {
-            push_plane_vertices(
-                from_t, to_t, uv_x, uv_y, size_x, size_z,
-                vertices,
-                shape.hide_front.unwrap_or(false),
-                shape.hide_back.unwrap_or(false),
-                shape.texture_mirror,
-            )?;
+            push_plane_vertices(shape, u, v, tex, atlas, vertices);
+            Ok(())
         }
-        other => {
-            return Err(format!("tipo de forma desconocido: {other}"));
-        }
+        other => Err(format!("tipo de forma desconocido: {other}")),
     }
-
-    Ok(())
 }
 
-/// Genera los vértices de un bloque (6 caras).
-/// Los vértices se generan en espacio local de la forma; la matriz de modelo
-/// se aplica en el dibujo.
+/// Esquinas, UVs y sombra de una cara de bloque.
+type BlockFace = ([usize; 4], [(f32, f32); 4], f32);
+
+/// Genera las seis caras de un bloque con el layout UV de Modelbench.
 fn push_block_vertices(
-    from: [f32; 3],
-    to: [f32; 3],
-    uv_x: f32,
-    uv_y: f32,
-    size_x: f32,
-    size_y: f32,
-    size_z: f32,
+    shape: &Shape,
+    u: f32,
+    v: f32,
     tex: &AtlasTexture,
     atlas: &Atlas,
     vertices: &mut Vec<CustomVertex>,
-) -> Result<(), String> {
-    let x1 = from[0];
-    let y1 = from[1];
-    let z1 = from[2];
-    let x2 = to[0];
-    let y2 = to[1];
-    let z2 = to[2];
+) {
+    let from = shape.from;
+    let to = shape.to;
+    let dx = (to[0] - from[0]).abs();
+    let dy = (to[1] - from[1]).abs();
+    let dz = (to[2] - from[2]).abs();
 
-    // UVs de cada cara en texeles de la textura original.
-    // Las UVs de Modelbench: uv es la esquina inferior izquierda,
-    // y cada cara usa un rectángulo del tamaño de la cara.
-    let face_uvs = [
-        // +X (east): uv + (size_y, 0), size_y × size_z
-        (uv_x + size_y, uv_y, size_y, size_z),
-        // -X (west): uv, size_y × size_z
-        (uv_x, uv_y, size_y, size_z),
-        // +Y (up): uv - (0, size_y), size_x × size_z
-        (uv_x, uv_y - size_y, size_x, size_z),
-        // -Y (down): uv + (size_x + size_y, size_y), size_x × size_z (flipped)
-        (uv_x + size_x + size_y, uv_y + size_y, size_x, size_z),
-        // +Z (south): uv, size_x × size_y
-        (uv_x, uv_y, size_x, size_y),
-        // -Z (north): uv + (size_x, 0), size_x × size_y
-        (uv_x + size_x, uv_y, size_x, size_y),
+    let local = [
+        Vec3::new(from[0], from[1], from[2]), // 0: -X -Y -Z
+        Vec3::new(to[0], from[1], from[2]),   // 1: +X -Y -Z
+        Vec3::new(to[0], from[1], to[2]),     // 2: +X -Y +Z
+        Vec3::new(from[0], from[1], to[2]),   // 3: -X -Y +Z
+        Vec3::new(from[0], to[1], from[2]),   // 4: -X +Y -Z
+        Vec3::new(to[0], to[1], from[2]),     // 5: +X +Y -Z
+        Vec3::new(to[0], to[1], to[2]),       // 6: +X +Y +Z
+        Vec3::new(from[0], to[1], to[2]),     // 7: -X +Y +Z
     ];
 
-    // +X cara
-    push_quad(
-        vertices,
-        [
-            Vec3::new(x2, y1, z2),
-            Vec3::new(x2, y1, z1),
-            Vec3::new(x2, y2, z1),
-            Vec3::new(x2, y2, z2),
-        ],
-        face_uvs[0],
-        tex, atlas, SHADE_X,
-    )?;
-    // -X cara
-    push_quad(
-        vertices,
-        [
-            Vec3::new(x1, y1, z1),
-            Vec3::new(x1, y1, z2),
-            Vec3::new(x1, y2, z2),
-            Vec3::new(x1, y2, z1),
-        ],
-        face_uvs[1],
-        tex, atlas, SHADE_X,
-    )?;
-    // +Y cara
-    push_quad(
-        vertices,
-        [
-            Vec3::new(x1, y2, z2),
-            Vec3::new(x2, y2, z2),
-            Vec3::new(x2, y2, z1),
-            Vec3::new(x1, y2, z1),
-        ],
-        face_uvs[2],
-        tex, atlas, SHADE_TOP,
-    )?;
-    // -Y cara
-    push_quad(
-        vertices,
-        [
-            Vec3::new(x1, y1, z1),
-            Vec3::new(x2, y1, z1),
-            Vec3::new(x2, y1, z2),
-            Vec3::new(x1, y1, z2),
-        ],
-        face_uvs[3],
-        tex, atlas, SHADE_BOTTOM,
-    )?;
-    // +Z cara
-    push_quad(
-        vertices,
-        [
-            Vec3::new(x1, y1, z2),
-            Vec3::new(x2, y1, z2),
-            Vec3::new(x2, y2, z2),
-            Vec3::new(x1, y2, z2),
-        ],
-        face_uvs[4],
-        tex, atlas, SHADE_Z,
-    )?;
-    // -Z cara
-    push_quad(
-        vertices,
-        [
-            Vec3::new(x2, y1, z1),
-            Vec3::new(x1, y1, z1),
-            Vec3::new(x1, y2, z1),
-            Vec3::new(x2, y2, z1),
-        ],
-        face_uvs[5],
-        tex, atlas, SHADE_Z,
-    )?;
+    let m = shape_matrix(shape);
+    let p: Vec<Vec3> = local.iter().map(|&p| m.transform_point3(p)).collect();
 
-    Ok(())
+    // Cada cara: esquinas en orden antihorario vistas desde fuera y UVs en
+    // texeles de la textura original (origen superior izquierdo).
+    let faces: [BlockFace; 6] = [
+        // +X (east): ancho = profundidad, alto = altura.
+        (
+            [2, 1, 5, 6],
+            [
+                (u + dx, v + dy),
+                (u + dx + dz, v + dy),
+                (u + dx + dz, v),
+                (u + dx, v),
+            ],
+            SHADE_X,
+        ),
+        // -X (west).
+        (
+            [0, 3, 7, 4],
+            [(u - dz, v + dy), (u, v + dy), (u, v), (u - dz, v)],
+            SHADE_X,
+        ),
+        // +Y (arriba): la arista -Z queda arriba en la textura.
+        (
+            [7, 6, 5, 4],
+            [(u, v), (u + dx, v), (u + dx, v - dz), (u, v - dz)],
+            SHADE_TOP,
+        ),
+        // -Y (abajo), volteada verticalmente en el atlas.
+        (
+            [0, 1, 2, 3],
+            [
+                (u + dx, v - dz),
+                (u + 2.0 * dx, v - dz),
+                (u + 2.0 * dx, v),
+                (u + dx, v),
+            ],
+            SHADE_BOTTOM,
+        ),
+        // +Z (delante).
+        (
+            [3, 2, 6, 7],
+            [(u, v + dy), (u + dx, v + dy), (u + dx, v), (u, v)],
+            SHADE_Z,
+        ),
+        // -Z (detrás).
+        (
+            [1, 0, 4, 5],
+            [
+                (u + dx + dz, v + dy),
+                (u + 2.0 * dx + dz, v + dy),
+                (u + 2.0 * dx + dz, v),
+                (u + dx + dz, v),
+            ],
+            SHADE_Z,
+        ),
+    ];
+
+    let mut face_uvs: Vec<[(f32, f32); 4]> = faces.iter().map(|f| f.1).collect();
+
+    if shape.texture_mirror {
+        // Modelbench refleja cada cara en X y luego intercambia este/oeste.
+        for uvs in &mut face_uvs {
+            let umin = uvs.iter().map(|p| p.0).fold(f32::INFINITY, f32::min);
+            let umax = uvs.iter().map(|p| p.0).fold(f32::NEG_INFINITY, f32::max);
+            for uv in uvs.iter_mut() {
+                uv.0 = umin + umax - uv.0;
+            }
+        }
+        face_uvs.swap(0, 1);
+    }
+
+    for (face, uvs) in faces.iter().zip(face_uvs.iter()) {
+        let (corners, _, shade) = face;
+        let mut atlas_uvs = [[0.0f32; 2]; 4];
+        for (i, uv) in uvs.iter().enumerate() {
+            atlas_uvs[i] = [
+                (tex.x as f32 + uv.0) / atlas.width as f32,
+                (tex.y as f32 + uv.1) / atlas.height as f32,
+            ];
+        }
+        push_quad_uvs(
+            vertices,
+            [p[corners[0]], p[corners[1]], p[corners[2]], p[corners[3]]],
+            &atlas_uvs,
+            *shade,
+        );
+    }
 }
 
-/// Genera los vértices de un plano (2 caras).
-/// Los vértices se generan en espacio local de la forma; la matriz de modelo
-/// se aplica en el dibujo.
+/// Genera las dos caras de un plano vertical (XY a Z constante).
 fn push_plane_vertices(
-    from: [f32; 3],
-    to: [f32; 3],
-    uv_x: f32,
-    uv_y: f32,
-    size_x: f32,
-    size_z: f32,
-    vertices: &mut Vec<CustomVertex>,
-    hide_front: bool,
-    hide_back: bool,
-    mirror: bool,
-) -> Result<(), String> {
-    let x1 = from[0];
-    let y1 = from[1];
-    let z1 = from[2];
-    let x2 = to[0];
-    let y2 = to[1];
-    let z1b = to[2];
-
-    // Para un plano, from y to definen el rectángulo en XZ (Y constante).
-    // UVs: tex1 = uv, tex2 = uv + (size_x, 0), tex3 = uv + (size_x, size_z), tex4 = uv + (0, size_z)
-    let tex1 = [uv_x, uv_y];
-    let tex2 = [uv_x + size_x, uv_y];
-    let tex3 = [uv_x + size_x, uv_y + size_z];
-    let tex4 = [uv_x, uv_y + size_z];
-
-    let uvs = [tex1, tex2, tex3, tex4];
-    let uvs_mirrored = [tex2, tex1, tex4, tex3];
-
-    let uvs_to_use = if mirror { &uvs_mirrored } else { &uvs };
-
-    // Cara delantera (+Y normal)
-    if !hide_front {
-        push_quad_uvs(
-            vertices,
-            [
-                Vec3::new(x1, y1, z1),
-                Vec3::new(x2, y1, z1),
-                Vec3::new(x2, y2, z1b),
-                Vec3::new(x1, y2, z1b),
-            ],
-            uvs_to_use,
-            1.0,
-        );
-    }
-
-    // Cara trasera (-Y normal)
-    if !hide_back {
-        push_quad_uvs(
-            vertices,
-            [
-                Vec3::new(x2, y1, z1b),
-                Vec3::new(x1, y1, z1b),
-                Vec3::new(x1, y2, z1b),
-                Vec3::new(x2, y2, z1b),
-            ],
-            uvs_to_use,
-            1.0,
-        );
-    }
-
-    Ok(())
-}
-
-/// Añade un quad con UVs de una cara del bloque (conversión de UVs de texeles
-/// a UVs del atlas).
-fn push_quad(
-    vertices: &mut Vec<CustomVertex>,
-    corners: [Vec3; 4],
-    uv_rect: (f32, f32, f32, f32),
+    shape: &Shape,
+    u: f32,
+    v: f32,
     tex: &AtlasTexture,
     atlas: &Atlas,
-    shade: f32,
-) -> Result<(), String> {
-    let (uv0, uv1) = uv_to_atlas(
-        uv_rect.0 as i32,
-        uv_rect.1 as i32,
-        uv_rect.2 as i32,
-        uv_rect.3 as i32,
-        tex,
-        atlas.width,
-        atlas.height,
-    );
-    let uvs = [uv0, [uv1[0], uv0[1]], uv1, [uv0[0], uv1[1]]];
-    push_quad_uvs(vertices, corners, &uvs, shade);
-    Ok(())
+    vertices: &mut Vec<CustomVertex>,
+) {
+    let from = shape.from;
+    let to = shape.to;
+    let dx = to[0] - from[0];
+    let dy = to[1] - from[1];
+    let z = from[2];
+
+    // Esquinas del rectángulo y UVs. `from` es la esquina inferior en el
+    // sentido de extrusión de Modelbench; si `to` queda por debajo o a la
+    // izquierda, la UV se invierte igual que en el editor.
+    let mut corners = [
+        Vec3::new(from[0], from[1], z),
+        Vec3::new(to[0], from[1], z),
+        Vec3::new(to[0], to[1], z),
+        Vec3::new(from[0], to[1], z),
+    ];
+    let mut uvs = [(u, v + dy), (u + dx, v + dy), (u + dx, v), (u, v)];
+
+    // Mantener el bobinado antihorario visto desde +Z.
+    if dx * dy < 0.0 {
+        corners.reverse();
+        uvs.reverse();
+    }
+
+    if shape.texture_mirror {
+        let umin = uvs.iter().map(|p| p.0).fold(f32::INFINITY, f32::min);
+        let umax = uvs.iter().map(|p| p.0).fold(f32::NEG_INFINITY, f32::max);
+        for uv in uvs.iter_mut() {
+            uv.0 = umin + umax - uv.0;
+        }
+    }
+
+    let m = shape_matrix(shape);
+    let world: Vec<Vec3> = corners.iter().map(|&p| m.transform_point3(p)).collect();
+    let mut atlas_uvs = [[0.0f32; 2]; 4];
+    for (i, uv) in uvs.iter().enumerate() {
+        atlas_uvs[i] = [
+            (tex.x as f32 + uv.0) / atlas.width as f32,
+            (tex.y as f32 + uv.1) / atlas.height as f32,
+        ];
+    }
+
+    if !shape.hide_front.unwrap_or(false) {
+        push_quad_uvs(
+            vertices,
+            [world[0], world[1], world[2], world[3]],
+            &atlas_uvs,
+            1.0,
+        );
+    }
+    if !shape.hide_back.unwrap_or(false) {
+        push_quad_uvs(
+            vertices,
+            [world[2], world[1], world[0], world[3]],
+            &[atlas_uvs[2], atlas_uvs[1], atlas_uvs[0], atlas_uvs[3]],
+            1.0,
+        );
+    }
 }
 
 /// Añade un quad con UVs ya normalizadas del atlas.
-/// Los vértices se guardan en espacio local (sin aplicar matriz de modelo);
-/// la transformación se aplica en el dibujo.
 fn push_quad_uvs(
     vertices: &mut Vec<CustomVertex>,
     corners: [Vec3; 4],
@@ -691,8 +843,6 @@ fn push_quad_uvs(
     shade: f32,
 ) {
     let color = [shade, shade, shade];
-    // Seis vértices por quad: dos triángulos (0,1,2) y (0,2,3),
-    // bobinado antihorario visto desde fuera.
     for &i in &[0usize, 1, 2, 0, 2, 3] {
         vertices.push(CustomVertex {
             pos: corners[i].to_array(),
@@ -703,30 +853,25 @@ fn push_quad_uvs(
 }
 
 /// Modelo de jugador cargado desde un skin mod (.mimodel).
-/// Contiene la geometría generada, los rangos de dibujo y la matriz de
-/// normalización.
 pub struct CustomModel {
     pub vbo: glow::Buffer,
-    pub ranges: Vec<(String, usize, usize, Mat4, Option<usize>)>,
+    pub ranges: Vec<CustomRange>,
     /// Matriz de normalización (altura=32, pies en y=0).
     pub normalize: Mat4,
-    /// Total de vértices en el VBO.
-    pub vertex_count: i32,
+    /// Pivotes de las articulaciones, en espacio normalizado.
+    pub pivots: [Vec3; 6],
+    /// Brazo derecho para el viewmodel en primera persona.
+    pub hand: Option<HandModel>,
 }
 
 impl CustomModel {
     /// Crea el modelo custom a partir de un .mimodel y un atlas.
-    pub fn new(
-        gl: &glow::Context,
-        model: &Mimodel,
-        atlas: &Atlas,
-    ) -> Result<Self, String> {
+    pub fn new(gl: &glow::Context, model: &Mimodel, atlas: &Atlas) -> Result<Self, String> {
         use glow::HasContext;
 
         let geom = generate_geometry(model, atlas)?;
 
         let vbo = unsafe { gl.create_buffer()? };
-        let vertex_count = geom.vertices.len() as i32;
         unsafe {
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
             gl.buffer_data_u8_slice(
@@ -741,7 +886,209 @@ impl CustomModel {
             vbo,
             ranges: geom.ranges,
             normalize: geom.normalize,
-            vertex_count,
+            pivots: geom.pivots,
+            hand: geom.hand,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Construye un `Atlas` sin contexto OpenGL, con el mismo empaquetado que
+    /// `create_atlas`, para probar la generación de geometría.
+    fn fake_atlas(main_w: u32, main_h: u32, faces: &[(&str, u32, u32)]) -> Atlas {
+        let mut textures = vec![AtlasTexture {
+            name: "main.png".to_string(),
+            x: 0,
+            y: 0,
+            w: main_w,
+            h: main_h,
+            id: glow::NativeTexture(std::num::NonZeroU32::new(1).unwrap()),
+        }];
+        let mut cx = main_w;
+        for (name, w, h) in faces {
+            textures.push(AtlasTexture {
+                name: (*name).to_string(),
+                x: cx,
+                y: 0,
+                w: *w,
+                h: *h,
+                id: glow::NativeTexture(std::num::NonZeroU32::new(1).unwrap()),
+            });
+            cx += *w + 2;
+        }
+        let mut pot_w = 1;
+        while pot_w < cx {
+            pot_w *= 2;
+        }
+        Atlas {
+            id: glow::NativeTexture(std::num::NonZeroU32::new(1).unwrap()),
+            width: pot_w,
+            height: main_h.next_power_of_two(),
+            textures,
+        }
+    }
+
+    /// Carga el mod de ejemplo incluido en el repositorio y construye un atlas
+    /// falso con el mismo empaquetado que `create_atlas`.
+    fn boykisser_fixture() -> (Mimodel, Atlas) {
+        let mods = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../mods/boykisser");
+        let model_json = std::fs::read_to_string(mods.join("boykisser.mimodel")).unwrap();
+        let model: Mimodel = serde_json::from_str(&model_json).unwrap();
+        let atlas = fake_atlas(
+            128,
+            128,
+            &[
+                ("ojos.png", 24, 24),
+                ("boca.png", 24, 24),
+                ("nariz.png", 24, 24),
+                ("cejas.png", 24, 24),
+            ],
+        );
+        (model, atlas)
+    }
+
+    #[test]
+    fn boykisser_geometry_matches_reference() {
+        let (model, atlas) = boykisser_fixture();
+        let geom = generate_geometry(&model, &atlas).unwrap();
+
+        // Total validado contra el renderer de referencia de Modelbench.
+        assert_eq!(geom.vertices.len(), 1368);
+        assert_eq!(geom.ranges.len(), 21);
+
+        let hand = geom.hand.expect("el brazo derecho debe existir");
+        assert_eq!((hand.first, hand.count), (1176, 48));
+        // Eje de hombro a pata, calculado por PCA sobre el brazo.
+        assert!(hand.axis.y < -0.9, "eje={:?}", hand.axis);
+        assert!((hand.paw - Vec3::new(5.98, 10.82, -0.10)).length() < 0.1);
+
+        // La normalización lleva la altura total a 32 px y los pies a y=0.
+        let mut min_y = f32::INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for range in &geom.ranges {
+            let m = geom.normalize * range.hierarchy;
+            for v in &geom.vertices[range.first..range.first + range.count] {
+                let y = m.transform_point3(Vec3::from_array(v.pos)).y;
+                min_y = min_y.min(y);
+                max_y = max_y.max(y);
+            }
+        }
+        assert!(min_y.abs() < 0.01, "pies en y={min_y}");
+        assert!((max_y - 32.0).abs() < 0.01, "altura={max_y}");
+    }
+
+    #[test]
+    fn boykisser_pivots_are_on_the_limbs() {
+        let (model, atlas) = boykisser_fixture();
+        let geom = generate_geometry(&model, &atlas).unwrap();
+        let p = geom.pivots;
+
+        // Cuerpo y cuello.
+        assert!((p[RigJoint::Body.index()].y - 10.77).abs() < 0.1);
+        assert!((p[RigJoint::Head.index()].y - 20.20).abs() < 0.1);
+
+        // Brazos y piernas a cada lado del cuerpo.
+        assert!(p[RigJoint::RightArm.index()].x > 2.9);
+        assert!(p[RigJoint::LeftArm.index()].x < -2.9);
+        assert!(p[RigJoint::RightLeg.index()].x > 1.5);
+        assert!(p[RigJoint::LeftLeg.index()].x < -1.5);
+
+        // "Butt" cuelga de Legs pero no debe robar el pivote de una pierna.
+        assert!((p[RigJoint::RightLeg.index()].x - p[RigJoint::LeftLeg.index()].x).abs() > 3.0);
+    }
+
+    #[test]
+    fn boykisser_face_textures_are_used() {
+        let (model, atlas) = boykisser_fixture();
+        let geom = generate_geometry(&model, &atlas).unwrap();
+
+        // Clasifica cada triángulo por la textura del atlas que muestrea su
+        // centro (los planos de cara caen enteros dentro de su rectángulo).
+        let mut counts = std::collections::HashMap::<&str, usize>::new();
+        for tri in geom.vertices.chunks_exact(3) {
+            let cu = tri.iter().map(|v| v.uv[0]).sum::<f32>() / 3.0 * atlas.width as f32;
+            let cv = tri.iter().map(|v| v.uv[1]).sum::<f32>() / 3.0 * atlas.height as f32;
+            for tex in &atlas.textures {
+                let (x0, y0) = (tex.x as f32, tex.y as f32);
+                let (x1, y1) = (x0 + tex.w as f32, y0 + tex.h as f32);
+                if cu >= x0 && cu < x1 && cv >= y0 && cv < y1 {
+                    *counts.entry(tex.name.as_str()).or_default() += 1;
+                    break;
+                }
+            }
+        }
+
+        assert_eq!(counts.get("ojos.png"), Some(&8));
+        assert_eq!(counts.get("boca.png"), Some(&4));
+        assert_eq!(counts.get("nariz.png"), Some(&4));
+        assert_eq!(counts.get("cejas.png"), Some(&8));
+    }
+
+    #[test]
+    #[ignore]
+    fn dump_boykisser_geometry() {
+        use std::io::Write;
+
+        let (model, atlas) = boykisser_fixture();
+        let geom = generate_geometry(&model, &atlas).unwrap();
+        // Volcar triángulos en espacio JSON (sin la raíz de 180°) con UVs en
+        // texeles del atlas, para compararlos con el renderer de referencia.
+        let unroot = Mat4::from_rotation_y(std::f32::consts::PI).inverse();
+        let mut out = std::fs::File::create("/tmp/opencode/rust_tris.txt").unwrap();
+        for range in &geom.ranges {
+            let m = unroot * range.hierarchy;
+            let verts = &geom.vertices[range.first..range.first + range.count];
+            for tri in verts.chunks_exact(3) {
+                let mut parts = Vec::new();
+                for v in tri {
+                    let p = m.transform_point3(Vec3::from_array(v.pos));
+                    parts.push(format!(
+                        "{:.4},{:.4},{:.4},{:.3},{:.3}",
+                        p.x,
+                        p.y,
+                        p.z,
+                        v.uv[0] * atlas.width as f32,
+                        v.uv[1] * atlas.height as f32
+                    ));
+                }
+                parts.sort();
+                writeln!(out, "{} | {:.2}", parts.join(";"), tri[0].color[0]).unwrap();
+            }
+        }
+        eprintln!(
+            "vértices: {} rangos: {} normalize: {:?} pivotes: {:?} mano: {:?}",
+            geom.vertices.len(),
+            geom.ranges.len(),
+            geom.normalize,
+            geom.pivots.map(|p| p.to_array()),
+            geom.hand
+                .as_ref()
+                .map(|h| (h.first, h.count, h.paw.to_array(), h.axis.to_array()))
+        );
+
+        if let Some(hand) = &geom.hand {
+            let m = geom.normalize * hand.hierarchy;
+            let mut out = std::fs::File::create("/tmp/opencode/hand_verts.txt").unwrap();
+            let verts = &geom.vertices[hand.first..hand.first + hand.count];
+            for tri in verts.chunks_exact(3) {
+                for v in tri {
+                    let p = m.transform_point3(Vec3::from_array(v.pos));
+                    writeln!(
+                        out,
+                        "{:.5} {:.5} {:.5} {:.5} {:.5} {:.4}",
+                        p.x,
+                        p.y,
+                        p.z,
+                        v.uv[0] * atlas.width as f32,
+                        v.uv[1] * atlas.height as f32,
+                        v.color[0]
+                    )
+                    .unwrap();
+                }
+            }
+        }
     }
 }
