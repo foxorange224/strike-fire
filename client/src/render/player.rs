@@ -86,6 +86,10 @@ varying vec2 v_uv;
 varying vec3 v_color;
 void main() {
     vec4 texel = texture2D(u_tex, v_uv);
+    // Corte alfa: descarta píxeles transparentes (orejas, ojos, etc.)
+    if (texel.a < 0.5) {
+        discard;
+    }
     gl_FragColor = vec4(texel.rgb * v_color, 1.0);
 }
 "#;
@@ -358,16 +362,19 @@ impl PlayerModel {
 
         for (_name, first, count, hierarchy_matrix, rig_idx) in &custom.ranges {
             // Matriz de animación del rig para esta parte (si aplica).
-            // hierarchy_matrix ya incluye la raíz (180° alrededor de Y).
             let rig_matrix = rig_idx.map(|idx| view.part_matrix(PARTS[idx], time));
 
-            // Modelo final: root_model * jerarquía * animación_del_rig.
-            // root_model lleva el modelo a los pies, lo escala y lo gira según
-            // el cuerpo. hierarchy_matrix lo rota 180° (mira -Z) y aplica la
-            // jerarquía de partes del .mimodel.
+            // Modelo final: root_model * normalize * jerarquía * animación_del_rig.
+            // root_model lleva el modelo a los pies del jugador, lo escala por
+            // MODEL_SCALE y lo gira según body_yaw.
+            // normalize ajusta el modelo .mimodel para que tenga 32 píxeles de
+            // altura y los pies en y=0.
+            // hierarchy_matrix rota 180° (mira -Z) y aplica la jerarquía de
+            // partes del .mimodel.
+            // rig_matrix añade animación de rig (cabeza, cuerpo, etc.).
             let model = match rig_matrix {
-                Some(rm) => root * hierarchy_matrix * rm,
-                None => root * hierarchy_matrix,
+                Some(rm) => root * custom.normalize * hierarchy_matrix * rm,
+                None => root * custom.normalize * hierarchy_matrix,
             };
 
             unsafe {

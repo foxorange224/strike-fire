@@ -160,25 +160,29 @@ fn uv_to_atlas(
     ([u0, v0], [u1, v1])
 }
 
+/// Resultado de `generate_geometry`: vértices, rangos y matriz de normalización.
+pub struct GeometryResult {
+    pub vertices: Vec<CustomVertex>,
+    pub ranges: Vec<(String, usize, usize, Mat4, Option<usize>)>,
+    /// Matriz que normaliza el modelo: escala para altura=32 píxeles y
+    /// traslación para que los pies queden en y=0. Se aplica después de
+    /// `root_matrix(view)` y antes de `hierarchy_matrix` en el dibujo.
+    pub normalize: Mat4,
+}
+
 /// Genera todos los vértices del modelo a partir de las formas del .mimodel.
 ///
 /// Los vértices se generan en espacio local (sin matriz de modelo aplicada).
-/// Devuelve (vértices, rangos) donde cada rango es (nombre, primero, conteo,
-/// matriz_jerárquica, índice_del_rig). La matriz_jerárquica incluye la raíz
-/// (180° alrededor de Y) y la acumulación de las partes padre. El
-/// índice_del_rig es `Some(0..5)` si la parte se anima con el rig del
-/// jugador (cabeza, cuerpo, brazos, piernas), o `None` si se dibuja estática
-/// (orejas, cola, etc.).
+/// Devuelve un `GeometryResult` con vértices, rangos y matriz de normalización.
+/// Cada rango es (nombre, primero, conteo, matriz_jerárquica, índice_del_rig).
+/// La matriz_jerárquica incluye la raíz (180° alrededor de Y) y la acumulación
+/// de las partes padre. El índice_del_rig es `Some(0..5)` si la parte se anima
+/// con el rig del jugador (cabeza, cuerpo, brazos, piernas), o `None` si se
+/// dibuja estática (orejas, cola, etc.).
 pub fn generate_geometry(
     model: &Mimodel,
     atlas: &Atlas,
-) -> Result<
-    (
-        Vec<CustomVertex>,
-        Vec<(String, usize, usize, Mat4, Option<usize>)>,
-    ),
-    String,
-> {
+) -> Result<GeometryResult, String> {
     let mut vertices: Vec<CustomVertex> = Vec::new();
     let mut ranges: Vec<(String, usize, usize, Mat4, Option<usize>)> = Vec::new();
 
@@ -188,13 +192,10 @@ pub fn generate_geometry(
     /// Determina el índice del rig (0-5) para una parte, o None si no se
     /// anima con el rig del jugador.
     ///
-    /// Usa el nombre de la parte y su posición X para adivinar a qué parte
-    /// del rig pertenece. Es un heurístico: para modelos arbitrarios puede
-    /// no acertar, en cuyo caso la parte se dibuja con su matriz jerárquica
-    /// pero sin animación de rig.
-    fn rig_index_for(part_name: &str, position: [f32; 3]) -> Option<usize> {
+    /// Usa principalmente el nombre de la parte (más fiable que la posición X)
+    /// para adivinar a qué parte del rig pertenece.
+    fn rig_index_for(part_name: &str) -> Option<usize> {
         let name = part_name.to_lowercase();
-        let x = position[0];
 
         // Cabeza y elementos de la cara (ojos, orejas, cejas, nariz, boca)
         if name == "head"
@@ -214,32 +215,56 @@ pub fn generate_geometry(
             return Some(1); // Body
         }
 
-        // Brazos: partes que contienen "arm"
+        // Brazos: partes que contienen "arm" o "arm" en el nombre
         if name.contains("arm") {
-            return if x > 0.0 { Some(2) } else { Some(3) }; // RightArm / LeftArm
+            if name.contains("left") {
+                return Some(3); // LeftArm
+            }
+            if name.contains("right") {
+                return Some(2); // RightArm
+            }
+            return None; // Raíz de brazos (ej. "Arms"): sin animación de rig
         }
 
         // Piernas: partes bajo "Legs" (se llaman "Left"/"Right") o que contienen "leg"
-        if name == "legs" || name.contains("leg") || name == "left" || name == "right" {
-            return if x > 0.0 { Some(4) } else { Some(5) }; // RightLeg / LeftLeg
+        if name == "legs" {
+            return None; // Raíz de piernas: sin animación de rig
+        }
+        if name.contains("leg") || name == "left" || name == "right" {
+            if name.contains("left") {
+                return Some(5); // LeftLeg
+            }
+            if name.contains("right") {
+                return Some(4); // RightLeg
+            }
         }
 
         None
     }
 
-    // Recorrer la jerarquía y generar vértices para cada forma.
-    // Cada forma se genera en espacio local; la matriz jerárquica se guarda
-    // por rango para aplicarse en el dibujo.
-    fn walk_part(
+    // Estructura para pasar datos entre pase 1 (bounding box) y pase 2 (generar vértices).
+    struct PartInfo {
+        hierarchy_matrix: Mat4,
+        rig_idx: Option<usize>,
+        shape_count: usize,
+    }
+
+    // Pase 1: recorrer jerarquía, calcular matrices jerárquicas, transformar
+    // vértices de formas para obtener el bounding box del modelo completo.
+    let mut min = Vec3::splat(f32::INFINITY);
+    let mut max = Vec3::splat(f32::NEG_INFINITY);
+    let mut part_infos: Vec<PartInfo> = Vec::new();
+
+    fn walk_part_bbox(
         part: &Part,
         parent_matrix: Mat4,
+        root: Mat4,
         model: &Mimodel,
         atlas: &Atlas,
-        root: Mat4,
-        vertices: &mut Vec<CustomVertex>,
-        ranges: &mut Vec<(String, usize, usize, Mat4, Option<usize>)>,
+        min: &mut Vec3,
+        max: &mut Vec3,
+        part_infos: &mut Vec<PartInfo>,
     ) -> Result<(), String> {
-        // Matriz de esta parte: translate(pos) * rotate(rot) * scale(sca) * parent
         let pos = Vec3::from_array(part.position);
         let rot = Mat4::from_rotation_x(part.rotation[0].to_radians())
             * Mat4::from_rotation_y(part.rotation[1].to_radians())
@@ -250,11 +275,90 @@ pub fn generate_geometry(
             * rot
             * Mat4::from_scale(sca);
 
-        // Matriz jerárquica completa (incluye raíz 180° Y)
         let hierarchy_matrix = root * part_matrix;
+        let rig_idx = rig_index_for(&part.name);
 
-        // Índice del rig para esta parte (según nombre y posición)
-        let rig_idx = rig_index_for(&part.name, part.position);
+        // Calcular bbox de las formas de esta parte transformadas por hierarchy_matrix.
+        let mut part_first = None;
+        let mut part_vertex_count = 0;
+        for shape in &part.shapes {
+            // Generar vértices temporales en espacio local para calcular bbox.
+            let mut temp_verts: Vec<CustomVertex> = Vec::new();
+            push_shape_vertices(shape, model, atlas, &mut temp_verts)?;
+
+            for v in &temp_verts {
+                let pos = hierarchy_matrix.transform_point3(Vec3::from_array(v.pos));
+                *min = min.min(pos);
+                *max = max.max(pos);
+            }
+
+            if part_first.is_none() {
+                part_first = Some(temp_verts.len());
+            }
+            part_vertex_count += temp_verts.len();
+        }
+
+        part_infos.push(PartInfo {
+            hierarchy_matrix,
+            rig_idx,
+            shape_count: part_vertex_count,
+        });
+
+        // Recorrer subpartes.
+        for child in &part.parts {
+            walk_part_bbox(child, part_matrix, root, model, atlas, min, max, part_infos)?;
+        }
+
+        Ok(())
+    }
+
+    for part in &model.parts {
+        walk_part_bbox(part, Mat4::IDENTITY, root, model, atlas, &mut min, &mut max, &mut part_infos)?;
+    }
+
+    // Si no hay vértices, no hay nada que normalizar.
+    if min.x == f32::INFINITY {
+        return Ok(GeometryResult {
+            vertices,
+            ranges,
+            normalize: Mat4::IDENTITY,
+        });
+    }
+
+    // Calcular matriz de normalización: altura=32 píxeles, pies en y=0.
+    let height = max.y - min.y;
+    let scale = if height > 0.0 { 32.0 / height } else { 1.0 };
+    // Trasladar para que min.y quede en 0, luego escalar.
+    let normalize = Mat4::from_translation(Vec3::new(0.0, -min.y, 0.0)) * Mat4::from_scale(Vec3::splat(scale));
+
+    // Pase 2: generar vértices con normalización aplicada.
+    // Los vértices se transforman por normalize * hierarchy_matrix en el dibujo.
+    let mut info_idx = 0;
+    fn walk_part_gen(
+        part: &Part,
+        parent_matrix: Mat4,
+        root: Mat4,
+        model: &Mimodel,
+        atlas: &Atlas,
+        normalize: Mat4,
+        vertices: &mut Vec<CustomVertex>,
+        ranges: &mut Vec<(String, usize, usize, Mat4, Option<usize>)>,
+        part_infos: &[PartInfo],
+        info_idx: &mut usize,
+    ) -> Result<(), String> {
+        let pos = Vec3::from_array(part.position);
+        let rot = Mat4::from_rotation_x(part.rotation[0].to_radians())
+            * Mat4::from_rotation_y(part.rotation[1].to_radians())
+            * Mat4::from_rotation_z(part.rotation[2].to_radians());
+        let sca = Vec3::from_array(part.scale);
+        let part_matrix = parent_matrix
+            * Mat4::from_translation(pos)
+            * rot
+            * Mat4::from_scale(sca);
+
+        let hierarchy_matrix = root * part_matrix;
+        let info = &part_infos[*info_idx];
+        *info_idx += 1;
 
         // Generar vértices de las formas de esta parte (en espacio local).
         let first = vertices.len();
@@ -268,23 +372,31 @@ pub fn generate_geometry(
                 first,
                 count,
                 hierarchy_matrix,
-                rig_idx,
+                info.rig_idx,
             ));
         }
 
         // Recorrer subpartes.
         for child in &part.parts {
-            walk_part(child, part_matrix, model, atlas, root, vertices, ranges)?;
+            walk_part_gen(child, part_matrix, root, model, atlas, normalize, vertices, ranges, part_infos, info_idx)?;
         }
 
         Ok(())
     }
 
+    let mut info_idx = 0;
     for part in &model.parts {
-        walk_part(part, Mat4::IDENTITY, model, atlas, root, &mut vertices, &mut ranges)?;
+        walk_part_gen(
+            part, Mat4::IDENTITY, root, model, atlas, normalize,
+            &mut vertices, &mut ranges, &part_infos, &mut info_idx,
+        )?;
     }
 
-    Ok((vertices, ranges))
+    Ok(GeometryResult {
+        vertices,
+        ranges,
+        normalize,
+    })
 }
 
 /// Genera los vértices de una forma (block o plane) y los añade al vector.
@@ -567,11 +679,13 @@ fn push_quad_uvs(
 }
 
 /// Modelo de jugador cargado desde un skin mod (.mimodel).
-/// Contiene la geometría generada y los rangos de dibujo, cada uno con su
-/// matriz jerárquica e índice del rig.
+/// Contiene la geometría generada, los rangos de dibujo y la matriz de
+/// normalización.
 pub struct CustomModel {
     pub vbo: glow::Buffer,
     pub ranges: Vec<(String, usize, usize, Mat4, Option<usize>)>,
+    /// Matriz de normalización (altura=32, pies en y=0).
+    pub normalize: Mat4,
     /// Total de vértices en el VBO.
     pub vertex_count: i32,
 }
@@ -585,15 +699,15 @@ impl CustomModel {
     ) -> Result<Self, String> {
         use glow::HasContext;
 
-        let (vertices, ranges) = generate_geometry(model, atlas)?;
+        let geom = generate_geometry(model, atlas)?;
 
         let vbo = unsafe { gl.create_buffer()? };
-        let vertex_count = vertices.len() as i32;
+        let vertex_count = geom.vertices.len() as i32;
         unsafe {
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
             gl.buffer_data_u8_slice(
                 glow::ARRAY_BUFFER,
-                bytemuck::cast_slice(&vertices),
+                bytemuck::cast_slice(&geom.vertices),
                 glow::STATIC_DRAW,
             );
             gl.bind_buffer(glow::ARRAY_BUFFER, None);
@@ -601,7 +715,8 @@ impl CustomModel {
 
         Ok(Self {
             vbo,
-            ranges,
+            ranges: geom.ranges,
+            normalize: geom.normalize,
             vertex_count,
         })
     }
