@@ -9,6 +9,7 @@ pub mod gl;
 pub mod hud;
 pub mod player;
 pub mod post;
+pub mod skin;
 pub mod sky;
 pub mod text_field;
 pub mod texture;
@@ -97,7 +98,12 @@ impl Renderer {
         let hud = hud::Hud::new(gl)?;
         let sky = sky::Sky::new(gl, SKY_TOP, SKY_HORIZON)?;
         let world_renderer = world::WorldRenderer::new(gl, world)?;
-        let player = player::PlayerModel::new(gl)?;
+        let skin = skin::loader::discover(gl)?;
+        let player_skin = match skin {
+            skin::loader::SkinSource::Mod(s) => Some(s),
+            skin::loader::SkinSource::Default => None,
+        };
+        let player = player::PlayerModel::new(gl, player_skin)?;
         let post = post::PostProcess::new(gl)?;
         let grenade_shader = gl::Shader::new(
             gl,

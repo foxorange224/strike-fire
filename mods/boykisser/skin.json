@@ -1,0 +1,17 @@
+{
+  "id": "boykisser",
+  "name": "Boykisser",
+  "description": "Piel de gato (boykisser) como modelo del jugador",
+  "version": "1.0.0",
+  "model": "boykisser.mimodel",
+  "texture": "texture128.png",
+  "texture_size": [128, 128],
+  "face_textures": {
+    "ojos.png": "ojos",
+    "boca.png": "boca",
+    "nariz.png": "nariz",
+    "cejas.png": "cejas"
+  },
+  "author": "foxorange224",
+  "license": "MIT"
+}

@@ -12,6 +12,9 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 postcard = { workspace = true }
 log = { workspace = true }
+
+# Decodificación de PNG en runtime para las texturas de los mods de piel.
+image = { version = "0.25", default-features = false, features = ["png"] }
 env_logger = { workspace = true }
 winit = { workspace = true }
 glutin = { workspace = true }

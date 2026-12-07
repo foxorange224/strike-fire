@@ -2233,6 +2233,7 @@ dependencies = [
  "glow",
  "glutin",
  "glutin-winit",
+ "image",
  "log",
  "postcard",
  "rfd",

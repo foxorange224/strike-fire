@@ -331,6 +331,80 @@ Dentro de `common/src`:
 - `chat.rs`, `script.rs`, `voice.rs`, `lua.rs` — chat compartido, puente de
   logs Lua, constantes de voz y runtime Lua.
 
+## Pieles personalizadas (mods)
+
+El cliente puede cargar pieles de jugador como mods desde la carpeta `mods/`.
+Cada mod es un subdirectorio de `mods/` que contiene un archivo `skin.json`
+que nombra el modelo (`.mimodel` de Modelbench) y sus texturas.
+
+### Formato de un mod de piel
+
+```
+mods/<nombre-del-mod>/
+  skin.json          # manifiesto del mod
+  modelo.mimodel     # geometría del modelo (Modelbench)
+  textura.png        # atlas de texturas del cuerpo
+  ojos.png           # textura de ojos (opcional)
+  boca.png           # textura de boca (opcional)
+  nariz.png          # textura de nariz (opcional)
+  cejas.png          # textura de cejas (opcional)
+```
+
+#### `skin.json`
+
+```json
+{
+  "id": "boykisser",
+  "name": "Boykisser",
+  "description": "Piel de gato (boykisser) como modelo del jugador",
+  "version": "1.0.0",
+  "model": "boykisser.mimodel",
+  "texture": "texture128.png",
+  "texture_size": [128, 128],
+  "face_textures": {
+    "ojos.png": "ojos",
+    "boca.png": "boca",
+    "nariz.png": "nariz",
+    "cejas.png": "cejas"
+  },
+  "author": "tu-nombre",
+  "license": "MIT"
+}
+```
+
+- `model`: archivo `.mimodel` relativo a la carpeta del mod.
+- `texture`: atlas principal (textura del cuerpo), relativo a la carpeta del mod.
+- `texture_size`: `[ancho, alto]` del atlas principal en texeles.
+- `face_textures`: mapeo de archivo PNG → etiqueta. Las formas del modelo que
+  referencean una textura por nombre (ej. `"texture": "cejas.png"`) usarán la
+  textura asociada a esa etiqueta.
+
+### Cómo funciona
+
+1. Al arrancar, el cliente escanea `mods/` y carga el **primer mod válido**
+   (el que tenga `skin.json` y el modelo referido existan y sean válidos).
+2. Si no hay ningún mod válido, se usa la piel procedimental por defecto
+   (piel gris 64×64 generada en código).
+3. El modelo `.mimodel` se parsea y sus formas (bloques y planos) se hornean
+   en geometría de vértices con UVs mapeados a un atlas combinado.
+4. El modelo se anima con el mismo rig de seis partes (cabeza, torso, brazos,
+   piernas) que la piel por defecto: marcha, agachado, deslizamiento y muerte
+   funcionan igual.
+5. Las áreas transparentes (orejas, ojos, etc.) se descartan con `alpha test`
+   (`discard` si alpha < 0.5).
+
+### Piel incluida: `boykisser`
+
+El repositorio incluye el mod `mods/boykisser/` con el modelo de gato
+(boykisser) de Modelbench. Para usarlo, coloca la carpeta `mods/` junto al
+ejecutable o en el directorio de trabajo al lanzar el cliente.
+
+### Empaquetado para distribución
+
+Para distribuir un mod de piel, copia la carpeta `mods/<nombre-del-mod>/`
+junto al ejecutable del cliente. No hace falta recompilar: el cliente
+descubre mods en tiempo de ejecución.
+
 ## Notas de diseño
 
 - **Tick fijo a 60 Hz** (`common/src/consts.rs`). Todo el movimiento está en

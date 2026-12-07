@@ -22,6 +22,7 @@ use glow::HasContext;
 use sf_common::consts::PLAYER_HEIGHT;
 
 use super::gl::Shader;
+use super::skin::{self, Skin};
 use super::texture::{self, SKIN_SIZE, Texture};
 
 /// Escala de un píxel de modelo a bloques: 32 píxeles = 1,8 bloques.
@@ -206,6 +207,10 @@ pub struct PlayerModel {
     parts: [PartRange; 6],
     /// Brazo alargado exclusivo del viewmodel en primera persona.
     hand: PartRange,
+    /// Modelo custom cargado desde un skin mod (None si se usa la piel por
+    /// defecto). Cuando está presente, `texture` es el atlas del skin y el
+    /// VBO contiene la geometría del .mimodel.
+    custom: Option<skin::atlas::CustomModel>,
     // Estado de inercia de la mano al mover el raton.
     hand_sway: Vec3,
     hand_prev_yaw: f32,
@@ -215,34 +220,23 @@ pub struct PlayerModel {
 }
 
 impl PlayerModel {
-    pub fn new(gl: &glow::Context) -> Result<Self, String> {
-        let texture = Texture::new_nearest(
-            gl,
-            SKIN_SIZE as u32,
-            SKIN_SIZE as u32,
-            &texture::skin_texture(),
-        )?;
-
-        let mut vertices = Vec::with_capacity(6 * 6 * 6);
-        let mut parts = [PartRange { first: 0, count: 0 }; 6];
-        for part in PARTS {
-            let first = vertices.len() as i32;
-            let (min, max, rects) = part_spec(part);
-            push_box(&mut vertices, min, max, rects);
-            parts[part.index()] = PartRange {
-                first,
-                count: vertices.len() as i32 - first,
-            };
-        }
-
-        // El viewmodel necesita un brazo más largo que el del cuerpo para que
-        // la tapa inferior no entre en el encuadre durante el golpe.
-        let first = vertices.len() as i32;
-        let (min, max, rects) = viewmodel_arm_spec();
-        push_box(&mut vertices, min, max, rects);
-        let hand = PartRange {
-            first,
-            count: vertices.len() as i32 - first,
+    pub fn new(gl: &glow::Context, skin: Option<Skin>) -> Result<Self, String> {
+        let (texture, custom) = match skin {
+            Some(skin) => {
+                let atlas_texture = Texture { id: skin.atlas_id() };
+                let custom = skin::atlas::CustomModel::new(gl, &skin.model, &skin.atlas)
+                    .map_err(|e| format!("no se pudo crear el modelo custom: {e}"))?;
+                (atlas_texture, Some(custom))
+            }
+            None => {
+                let texture = Texture::new_nearest(
+                    gl,
+                    SKIN_SIZE as u32,
+                    SKIN_SIZE as u32,
+                    &texture::skin_texture(),
+                )?;
+                (texture, None)
+            }
         };
 
         let shader = Shader::new(
@@ -255,18 +249,52 @@ impl PlayerModel {
         let u_model = shader.uniform(gl, "u_model")?;
         let u_tex = shader.uniform(gl, "u_tex")?;
 
-        let vbo = unsafe { gl.create_buffer()? };
-        unsafe {
-            shader.bind(gl);
-            gl.uniform_1_i32(Some(&u_tex), 0);
-            gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
-            gl.buffer_data_u8_slice(
-                glow::ARRAY_BUFFER,
-                bytemuck::cast_slice(&vertices),
-                glow::STATIC_DRAW,
-            );
-            gl.bind_buffer(glow::ARRAY_BUFFER, None);
-        }
+        // VBO y partes solo para el modo predeterminado (sin skin mod).
+        let (vbo, parts, hand) = match &custom {
+            Some(_) => {
+                // El VBO del modelo custom ya se creó en CustomModel::new.
+                // Usamos un VBO vacío como placeholder.
+                let vbo = unsafe { gl.create_buffer()? };
+                (vbo, [PartRange { first: 0, count: 0 }; 6], PartRange { first: 0, count: 0 })
+            }
+            None => {
+                let mut vertices = Vec::with_capacity(6 * 6 * 6);
+                let mut parts = [PartRange { first: 0, count: 0 }; 6];
+                for part in PARTS {
+                    let first = vertices.len() as i32;
+                    let (min, max, rects) = part_spec(part);
+                    push_box(&mut vertices, min, max, rects);
+                    parts[part.index()] = PartRange {
+                        first,
+                        count: vertices.len() as i32 - first,
+                    };
+                }
+
+                // El viewmodel necesita un brazo más largo que el del cuerpo para que
+                // la tapa inferior no entre en el encuadre durante el golpe.
+                let first = vertices.len() as i32;
+                let (min, max, rects) = viewmodel_arm_spec();
+                push_box(&mut vertices, min, max, rects);
+                let hand = PartRange {
+                    first,
+                    count: vertices.len() as i32 - first,
+                };
+
+                let vbo = unsafe { gl.create_buffer()? };
+                unsafe {
+                    shader.bind(gl);
+                    gl.uniform_1_i32(Some(&u_tex), 0);
+                    gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
+                    gl.buffer_data_u8_slice(
+                        glow::ARRAY_BUFFER,
+                        bytemuck::cast_slice(&vertices),
+                        glow::STATIC_DRAW,
+                    );
+                    gl.bind_buffer(glow::ARRAY_BUFFER, None);
+                }
+                (vbo, parts, hand)
+            }
+        };
 
         Ok(Self {
             shader,
@@ -276,6 +304,7 @@ impl PlayerModel {
             texture,
             parts,
             hand,
+            custom,
             hand_sway: Vec3::ZERO,
             hand_prev_yaw: 0.0,
             hand_prev_pitch: 0.0,
@@ -287,7 +316,9 @@ impl PlayerModel {
     pub fn draw(&self, gl: &glow::Context, view_projection: &Mat4, view: &PlayerView, time: f32) {
         unsafe {
             self.begin(gl, view_projection);
-            if let Some(ragdoll) = view.ragdoll {
+            if let Some(custom) = &self.custom {
+                self.draw_custom(gl, view_projection, view, time, custom);
+            } else if let Some(ragdoll) = view.ragdoll {
                 for part in PARTS {
                     self.draw_part(gl, part, &ragdoll.parts[part.index()]);
                 }
@@ -299,6 +330,57 @@ impl PlayerModel {
                 }
             }
             self.end(gl);
+        }
+    }
+
+    /// Dibuja el modelo custom (.mimodel) aplicando la jerarquía de partes y
+    /// la animación del rig (cabeza, cuerpo, brazos, piernas).
+    fn draw_custom(
+        &self,
+        gl: &glow::Context,
+        _view_projection: &Mat4,
+        view: &PlayerView,
+        time: f32,
+        custom: &skin::atlas::CustomModel,
+    ) {
+        unsafe {
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(custom.vbo));
+            let stride = size_of::<skin::atlas::CustomVertex>() as i32;
+            gl.enable_vertex_attrib_array(0);
+            gl.vertex_attrib_pointer_f32(0, 3, glow::FLOAT, false, stride, 0);
+            gl.enable_vertex_attrib_array(1);
+            gl.vertex_attrib_pointer_f32(1, 2, glow::FLOAT, false, stride, 12);
+            gl.enable_vertex_attrib_array(2);
+            gl.vertex_attrib_pointer_f32(2, 3, glow::FLOAT, false, stride, 20);
+        }
+
+        let root = self.root_matrix(view);
+
+        for (_name, first, count, hierarchy_matrix, rig_idx) in &custom.ranges {
+            // Matriz de animación del rig para esta parte (si aplica).
+            // hierarchy_matrix ya incluye la raíz (180° alrededor de Y).
+            let rig_matrix = rig_idx.map(|idx| view.part_matrix(PARTS[idx], time));
+
+            // Modelo final: root_model * jerarquía * animación_del_rig.
+            // root_model lleva el modelo a los pies, lo escala y lo gira según
+            // el cuerpo. hierarchy_matrix lo rota 180° (mira -Z) y aplica la
+            // jerarquía de partes del .mimodel.
+            let model = match rig_matrix {
+                Some(rm) => root * hierarchy_matrix * rm,
+                None => root * hierarchy_matrix,
+            };
+
+            unsafe {
+                gl.uniform_matrix_4_f32_slice(Some(&self.u_model), false, &model.to_cols_array());
+                gl.draw_arrays(glow::TRIANGLES, *first as i32, *count as i32);
+            }
+        }
+
+        unsafe {
+            gl.disable_vertex_attrib_array(0);
+            gl.disable_vertex_attrib_array(1);
+            gl.disable_vertex_attrib_array(2);
+            gl.bind_buffer(glow::ARRAY_BUFFER, None);
         }
     }
 
