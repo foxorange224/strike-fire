@@ -890,6 +890,12 @@ impl CustomModel {
             hand: geom.hand,
         })
     }
+
+    /// Libera el VBO del modelo custom al cambiar de piel.
+    pub fn delete(&self, gl: &glow::Context) {
+        use glow::HasContext;
+        unsafe { gl.delete_buffer(self.vbo) };
+    }
 }
 
 #[cfg(test)]

@@ -335,7 +335,8 @@ Dentro de `common/src`:
 
 El cliente puede cargar pieles de jugador como mods desde la carpeta `mods/`.
 Cada mod es un subdirectorio de `mods/` que contiene un archivo `skin.json`
-que nombra el modelo (`.mimodel` de Modelbench) y sus texturas.
+que nombra el modelo (`.mimodel` de Modelbench) y sus texturas. La piel activa
+se elige desde la pantalla **MODS** del menú principal.
 
 ### Formato de un mod de piel
 
@@ -381,23 +382,39 @@ mods/<nombre-del-mod>/
 
 ### Cómo funciona
 
-1. Al arrancar, el cliente escanea `mods/` y carga el **primer mod válido**
-   (el que tenga `skin.json` y el modelo referido existan y sean válidos).
-2. Si no hay ningún mod válido, se usa la piel procedimental por defecto
+1. Al arrancar, el cliente escanea `mods/` y carga la piel guardada en
+   `settings.json` (`skin_mod`). Si el campo no existe (ajustes antiguos), se
+   mantiene el comportamiento anterior: se carga el primer mod válido.
+2. La pantalla **MODS** del menú principal permite elegir la piel:
+   - Lista todos los mods encontrados, incluidos los inválidos, con el motivo
+     del fallo. Solo los válidos se pueden aplicar.
+   - La piel activa se marca `ACTIVA`; la fila seleccionada se confirma con
+     **APLICAR** o `Enter` (un clic solo selecciona).
+   - **RECARGAR LISTA** (o `R`) vuelve a escanear `mods/` sin reiniciar.
+   - La piel se cambia en caliente: no hace falta reiniciar. Si la carga
+     falla, se conserva la piel anterior y se muestra el error. Volver a
+     aplicar la piel activa relee sus archivos del disco.
+   - Si el mod activo desaparece del disco, la piel ya cargada se mantiene en
+     memoria y la pantalla avisa; no se cambia sola. La primera fila,
+     **PIEL PREDETERMINADA**, siempre está disponible.
+3. Los mods con el mismo `id` se marcan inválidos a partir del primero en
+   orden de carpeta, para que la selección guardada no sea ambigua.
+4. Si no hay ningún mod válido, se usa la piel procedimental por defecto
    (piel gris 64×64 generada en código).
-3. El modelo `.mimodel` se parsea y sus formas (bloques y planos) se hornean
+5. El modelo `.mimodel` se parsea y sus formas (bloques y planos) se hornean
    en geometría de vértices con UVs mapeados a un atlas combinado.
-4. El modelo se anima con el mismo rig de seis partes (cabeza, torso, brazos,
+6. El modelo se anima con el mismo rig de seis partes (cabeza, torso, brazos,
    piernas) que la piel por defecto: marcha, agachado, deslizamiento y muerte
    funcionan igual.
-5. Las áreas transparentes (orejas, ojos, etc.) se descartan con `alpha test`
+7. Las áreas transparentes (orejas, ojos, etc.) se descartan con `alpha test`
    (`discard` si alpha < 0.5).
 
 ### Piel incluida: `boykisser`
 
 El repositorio incluye el mod `mods/boykisser/` con el modelo de gato
 (boykisser) de Modelbench. Para usarlo, coloca la carpeta `mods/` junto al
-ejecutable o en el directorio de trabajo al lanzar el cliente.
+ejecutable o en el directorio de trabajo al lanzar el cliente: aparecerá en
+la pantalla **MODS**; selecciónalo y pulsa **APLICAR** (o `Enter`).
 
 ### Empaquetado para distribución
 

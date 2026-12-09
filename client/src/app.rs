@@ -36,7 +36,8 @@ use crate::input::InputState;
 use crate::platform::{GlWindow, dialog, graphics};
 use crate::ragdoll::Ragdoll;
 use crate::render::player::PlayerView;
-use crate::render::{MapAction, MinimapEditorAction, Renderer, ScoreboardData};
+use crate::render::skin::loader::{self, ModCatalog};
+use crate::render::{MapAction, MinimapEditorAction, ModsAction, Renderer, ScoreboardData};
 use crate::view::Camera;
 use glow::HasContext;
 use sf_common::combat::{HitZone, closest_zone};
@@ -130,6 +131,7 @@ pub enum MenuAction {
     None,
     Play,
     OpenPlay,
+    OpenMods,
     OpenSettings,
     OpenMinimapEditor,
     Back,
@@ -145,6 +147,7 @@ pub enum MenuAction {
 pub enum MenuScreen {
     Main,
     Play,
+    Mods,
     Settings,
     MinimapEditor,
     CreateServer,
@@ -270,6 +273,20 @@ pub struct App {
     settings_ui: SettingsUiState,
     /// Borrador y arrastre del editor visual del minimapa.
     minimap_editor: MinimapEditorState,
+    /// Catálogo de pieles descubiertas en `mods/`. Se refresca al abrir la
+    /// pantalla MODS y con su botón de recarga.
+    mod_catalog: ModCatalog,
+    /// Fila seleccionada en MODS: 0 = piel predeterminada, 1.. = mods.
+    mods_selected: usize,
+    /// Desplazamiento vertical de la lista de mods, en píxeles.
+    mods_scroll: f32,
+    /// `id` de la piel de mod realmente cargada. `None` = procedimental.
+    active_skin: Option<String>,
+    /// Aviso persistente (por ejemplo, el mod guardado ya no existe).
+    mods_notice: Option<String>,
+    /// Mensaje temporal tras aplicar o recargar, con su tiempo restante y si
+    /// la acción salió bien (para colorear el aviso).
+    mods_toast: Option<(String, f32, bool)>,
     /// Campos de texto editables (apodo, chat, IP, crear servidor). Comparten
     /// foco para que el cursor y el portapapeles se comporten igual en todos.
     text_fields: TextFields,
@@ -442,6 +459,12 @@ impl App {
             settings,
             settings_ui: SettingsUiState::default(),
             minimap_editor: MinimapEditorState::default(),
+            mod_catalog: loader::scan_mods(),
+            mods_selected: 0,
+            mods_scroll: 0.0,
+            active_skin: None,
+            mods_notice: None,
+            mods_toast: None,
             text_fields,
             chat: ChatState::new(),
             voice_devices: VoiceDevices::default(),
@@ -778,6 +801,137 @@ impl App {
         let _ = self.settings.save();
         self.settings_ui.saved_timer = 2.0;
         None
+    }
+
+    fn open_mods(&mut self) {
+        self.rebinding = None;
+        self.text_fields.blur();
+        self.refresh_mods();
+        self.menu_screen = MenuScreen::Mods;
+        self.menu_clicked = false;
+        self.menu_cooldown = 0.0;
+        self.mods_scroll = 0.0;
+    }
+
+    /// Vuelve a escanear `mods/`. Conserva la fila seleccionada por `id` si
+    /// sigue existiendo; si no, intenta seleccionar la piel activa.
+    fn refresh_mods(&mut self) {
+        let selected_id = if self.mods_selected == 0 {
+            None
+        } else {
+            self.mod_catalog
+                .mods
+                .get(self.mods_selected - 1)
+                .and_then(|entry| entry.id())
+                .map(str::to_string)
+        };
+
+        self.mod_catalog = loader::scan_mods();
+        self.mods_selected = selected_id
+            .as_deref()
+            .and_then(|id| self.mod_catalog.index_of(id))
+            .map(|index| index + 1)
+            .or_else(|| {
+                self.active_skin
+                    .as_deref()
+                    .and_then(|id| self.mod_catalog.index_of(id))
+                    .map(|index| index + 1)
+            })
+            .unwrap_or(0);
+
+        self.mods_notice = match self.settings.skin_mod.as_deref() {
+            Some(id) if !id.is_empty() => {
+                if self.mod_catalog.find(id).is_some() {
+                    if self.active_skin.as_deref() == Some(id) {
+                        None
+                    } else {
+                        // El mod existe pero la última carga falló: se
+                        // conserva el aviso del arranque.
+                        self.mods_notice.take()
+                    }
+                } else if let Some(entry) = self.mod_catalog.find_any(id) {
+                    Some(format!(
+                        "El mod guardado '{}' no es válido: {}",
+                        entry.name(),
+                        entry.error.as_deref().unwrap_or("mod no válido")
+                    ))
+                } else {
+                    Some(format!("El mod guardado '{id}' ya no está en mods/."))
+                }
+            }
+            _ => self.mods_notice.take(),
+        };
+    }
+
+    /// Carga y aplica la fila seleccionada en MODS. Si algo falla, la piel
+    /// actual y la selección guardada no cambian.
+    fn apply_selected_mod(&mut self) {
+        let selected = self.mods_selected;
+        if selected > self.mod_catalog.mods.len() {
+            return;
+        }
+        let selected_entry = if selected == 0 {
+            None
+        } else {
+            self.mod_catalog.mods.get(selected - 1)
+        };
+
+        if let Some(entry) = selected_entry
+            && let Some(error) = &entry.error
+        {
+            self.mods_toast = Some((
+                format!("No se puede aplicar '{}': {error}", entry.name()),
+                5.0,
+                false,
+            ));
+            return;
+        }
+
+        let selected_name = selected_entry
+            .map(|entry| entry.name().to_string())
+            .unwrap_or_else(|| "Piel predeterminada".to_string());
+
+        let Some(gl_window) = self.gl_window.as_ref() else {
+            self.mods_toast = Some(("El renderer todavía no está listo.".to_string(), 4.0, false));
+            return;
+        };
+        let Some(renderer) = self.renderer.as_mut() else {
+            self.mods_toast = Some(("El renderer todavía no está listo.".to_string(), 4.0, false));
+            return;
+        };
+        let gl = &gl_window.gl;
+
+        let outcome: Result<Option<String>, String> = if let Some(entry) = selected_entry {
+            loader::load_skin(gl, entry).and_then(|skin| {
+                renderer.replace_skin(gl, Some(skin))?;
+                Ok(entry.id().map(str::to_string))
+            })
+        } else {
+            renderer.replace_skin(gl, None).map(|_| None)
+        };
+
+        match outcome {
+            Ok(active) => {
+                self.active_skin = active;
+                self.settings.skin_mod = Some(self.active_skin.clone().unwrap_or_default());
+                let save_error = self.settings.save().err();
+                let ok = save_error.is_none();
+                self.mods_notice = None;
+                let mut message = format!("Piel aplicada: {selected_name}");
+                if let Some(error) = save_error {
+                    message.push_str(&format!(" (no se pudo guardar: {error})"));
+                }
+                self.mods_toast = Some((message, 4.0, ok));
+                log::info!("piel aplicada: {selected_name}");
+            }
+            Err(error) => {
+                self.mods_toast = Some((
+                    format!("No se pudo aplicar '{selected_name}': {error}"),
+                    5.0,
+                    false,
+                ));
+            }
+        }
     }
 
     fn open_minimap_editor(&mut self) {
@@ -1171,7 +1325,7 @@ impl App {
                     None
                 }
             }
-            MenuScreen::Play | MenuScreen::MinimapEditor => None,
+            MenuScreen::Play | MenuScreen::Mods | MenuScreen::MinimapEditor => None,
         }
     }
 
@@ -1266,6 +1420,31 @@ impl App {
             MenuScreen::MinimapEditor => match code {
                 KeyCode::Escape | KeyCode::Backspace => {
                     self.close_minimap_editor();
+                    true
+                }
+                _ => false,
+            },
+            MenuScreen::Mods => match code {
+                KeyCode::ArrowUp => {
+                    self.mods_selected = self.mods_selected.saturating_sub(1);
+                    true
+                }
+                KeyCode::ArrowDown => {
+                    if self.mods_selected < self.mod_catalog.mods.len() {
+                        self.mods_selected += 1;
+                    }
+                    true
+                }
+                KeyCode::KeyR => {
+                    self.refresh_mods();
+                    true
+                }
+                KeyCode::Enter | KeyCode::Space => {
+                    self.apply_selected_mod();
+                    true
+                }
+                KeyCode::Backspace => {
+                    self.menu_screen = MenuScreen::Main;
                     true
                 }
                 _ => false,
@@ -1516,7 +1695,7 @@ impl App {
         // mostrando la escena del juego.
         if matches!(
             self.menu_screen,
-            MenuScreen::Settings | MenuScreen::MinimapEditor
+            MenuScreen::Settings | MenuScreen::Mods | MenuScreen::MinimapEditor
         ) {
             renderer.draw_dark_background(&gl_window.gl, width, height);
         } else {
@@ -1524,6 +1703,7 @@ impl App {
         }
 
         let mut editor_action = MinimapEditorAction::None;
+        let mut mods_action = ModsAction::None;
         let action = if self.menu_screen == MenuScreen::CreateServer {
             renderer.draw_create_server(
                 &gl_window.gl,
@@ -1561,6 +1741,27 @@ impl App {
                 &mut self.minimap_editor,
             );
             MenuAction::None
+        } else if self.menu_screen == MenuScreen::Mods {
+            let active_skin = self.active_skin.as_deref();
+            let notice = self.mods_notice.as_deref();
+            let toast = self
+                .mods_toast
+                .as_ref()
+                .map(|(message, _, ok)| (message.as_str(), *ok));
+            mods_action = renderer.draw_mods(
+                &gl_window.gl,
+                width,
+                height,
+                self.mouse_pos,
+                self.menu_clicked,
+                &self.mod_catalog,
+                &mut self.mods_selected,
+                &mut self.mods_scroll,
+                active_skin,
+                notice,
+                toast,
+            );
+            MenuAction::None
         } else {
             renderer.draw_menu(
                 &gl_window.gl,
@@ -1596,6 +1797,21 @@ impl App {
             MinimapEditorAction::Exit => self.close_minimap_editor(),
         }
 
+        if mods_action != ModsAction::None {
+            self.menu_cooldown = 0.5;
+        }
+        match mods_action {
+            ModsAction::None => {}
+            ModsAction::Apply => self.apply_selected_mod(),
+            ModsAction::Refresh => {
+                self.refresh_mods();
+                self.mods_scroll = 0.0;
+            }
+            ModsAction::Back => {
+                self.menu_screen = MenuScreen::Main;
+            }
+        }
+
         match action {
             MenuAction::None => {}
             MenuAction::Play => {
@@ -1608,6 +1824,9 @@ impl App {
             MenuAction::OpenPlay => {
                 self.text_fields.blur();
                 self.menu_screen = MenuScreen::Play;
+            }
+            MenuAction::OpenMods => {
+                self.open_mods();
             }
             MenuAction::OpenSettings => {
                 self.rebinding = None;
@@ -2455,6 +2674,12 @@ impl App {
         self.text_fields.tick(frame_dt);
         self.settings_ui.tick(frame_dt);
         self.minimap_editor.tick(frame_dt);
+        if let Some((_, timer, _)) = &mut self.mods_toast {
+            *timer -= frame_dt;
+            if *timer <= 0.0 {
+                self.mods_toast = None;
+            }
+        }
         self.music.apply(&self.settings);
         self.apply_fullscreen_setting();
         self.net_health_grace = (self.net_health_grace - frame_dt).max(0.0);
@@ -3160,7 +3385,15 @@ impl ApplicationHandler for App {
             log::info!("renderizador software detectado");
         }
 
-        let renderer = match Renderer::new(&gl_window.gl, &self.world) {
+        let loaded_skin = loader::load_selected(
+            &gl_window.gl,
+            &self.mod_catalog,
+            self.settings.skin_mod.as_deref(),
+        );
+        self.active_skin = loaded_skin.active_id;
+        self.mods_notice = loaded_skin.warning;
+
+        let renderer = match Renderer::new(&gl_window.gl, &self.world, loaded_skin.skin) {
             Ok(renderer) => renderer,
             Err(err) => {
                 self.graphics_failure(
@@ -3259,6 +3492,8 @@ impl ApplicationHandler for App {
                 {
                     self.settings_ui.scroll =
                         (self.settings_ui.scroll - lines as f32 * 34.0).max(0.0);
+                } else if self.app_state == AppState::Menu && self.menu_screen == MenuScreen::Mods {
+                    self.mods_scroll = (self.mods_scroll - lines as f32 * 42.0).max(0.0);
                 }
             }
             WindowEvent::MouseInput {

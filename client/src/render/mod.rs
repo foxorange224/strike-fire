@@ -55,6 +55,15 @@ pub enum MinimapEditorAction {
     Exit,
 }
 
+/// Acción pedida desde la pantalla de mods.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModsAction {
+    None,
+    Apply,
+    Refresh,
+    Back,
+}
+
 /// Datos de la tabla de TAB. La lista incluye al jugador local (el servidor
 /// manda a todos); `my_id` solo sirve para resaltar su fila.
 pub struct ScoreboardData<'a> {
@@ -94,15 +103,14 @@ pub struct Renderer {
 }
 
 impl Renderer {
-    pub fn new(gl: &glow::Context, world: &World) -> Result<Self, String> {
+    pub fn new(
+        gl: &glow::Context,
+        world: &World,
+        player_skin: Option<skin::Skin>,
+    ) -> Result<Self, String> {
         let hud = hud::Hud::new(gl)?;
         let sky = sky::Sky::new(gl, SKY_TOP, SKY_HORIZON)?;
         let world_renderer = world::WorldRenderer::new(gl, world)?;
-        let skin = skin::loader::discover(gl)?;
-        let player_skin = match skin {
-            skin::loader::SkinSource::Mod(s) => Some(s),
-            skin::loader::SkinSource::Default => None,
-        };
         let player = player::PlayerModel::new(gl, player_skin)?;
         let post = post::PostProcess::new(gl)?;
         let grenade_shader = gl::Shader::new(
@@ -147,6 +155,16 @@ void main() {
     /// botón sigue pulsado.
     pub fn reset_map_drag(&mut self) {
         self.map_drag_last = None;
+    }
+
+    /// Cambia la piel del jugador sin reiniciar. La app ya cargó la `Skin`
+    /// (con su contexto GL) o pasa `None` para la piel procedimental.
+    pub fn replace_skin(
+        &mut self,
+        gl: &glow::Context,
+        skin: Option<skin::Skin>,
+    ) -> Result<(), String> {
+        self.player.replace(gl, skin)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -678,7 +696,13 @@ void main() {
         } else {
             260.0 * px
         };
-        let btn_h = 40.0 * px;
+        let btn_h = if screen == MenuScreen::Main {
+            // Con cinco botones, en ventanas bajas hay que reducir algo la
+            // altura para que no choquen con la versión del pie.
+            (h * 0.075).clamp(30.0 * px, 40.0 * px)
+        } else {
+            40.0 * px
+        };
         let gap = 16.0 * px;
 
         if screen == MenuScreen::Main {
@@ -1234,8 +1258,9 @@ void main() {
                 MenuScreen::Main => {
                     buttons.push(("JUGAR (offline)", MenuAction::Play, 0.0));
                     buttons.push(("MULTIJUGADOR", MenuAction::OpenPlay, 1.0));
-                    buttons.push(("AJUSTES", MenuAction::OpenSettings, 2.0));
-                    buttons.push(("SALIR", MenuAction::Quit, 3.0));
+                    buttons.push(("MODS", MenuAction::OpenMods, 2.0));
+                    buttons.push(("AJUSTES", MenuAction::OpenSettings, 3.0));
+                    buttons.push(("SALIR", MenuAction::Quit, 4.0));
                 }
                 MenuScreen::Play => {
                     buttons.push(("CREAR SERVIDOR", MenuAction::CreateServer, 0.0));
@@ -1245,7 +1270,11 @@ void main() {
                 _ => {}
             }
             let start_y = if screen == MenuScreen::Main {
-                (h * 0.305).round()
+                let stack_h =
+                    buttons.len() as f32 * btn_h + buttons.len().saturating_sub(1) as f32 * gap;
+                (h * 0.305)
+                    .round()
+                    .min((h - stack_h - 46.0 * px).max(h * 0.22))
             } else {
                 (h * 0.38).round()
             };
@@ -1729,6 +1758,494 @@ void main() {
             }
         }
         let _ = self.hud.draw(gl);
+        unsafe {
+            gl.disable(glow::BLEND);
+        }
+        action
+    }
+
+    /// Pantalla de mods de piel. La lista y los metadatos viven en la app;
+    /// aquí solo se dibujan y se devuelve la acción pedida.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_mods(
+        &mut self,
+        gl: &glow::Context,
+        width: u32,
+        height: u32,
+        mouse: (f32, f32),
+        clicked: bool,
+        catalog: &skin::loader::ModCatalog,
+        selected: &mut usize,
+        scroll: &mut f32,
+        active_id: Option<&str>,
+        notice: Option<&str>,
+        toast: Option<(&str, bool)>,
+    ) -> ModsAction {
+        let (w, h) = (width as f32, height as f32);
+        if w <= 0.0 || h <= 0.0 {
+            return ModsAction::None;
+        }
+
+        let hud = &mut self.hud;
+        hud.begin(w, h);
+        unsafe {
+            gl.enable(glow::BLEND);
+            gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
+        }
+        let px = hud.scale();
+        let mpx = px.max(2.0);
+        let cx = (w * 0.5).round();
+
+        hud.rect(0.0, 0.0, w, h, [0.02, 0.03, 0.055, 0.98]);
+        hud.rect(0.0, 0.0, w, 2.0 * px, [0.28, 0.42, 0.68, 0.7]);
+
+        let title_px = mpx * 2.0;
+        let title_y = (h * 0.055).round();
+        centered_shadow(hud, cx, title_y, title_px, [0.9, 0.95, 1.0, 1.0], "MODS");
+        let subtitle = "PIELES DEL JUGADOR";
+        let subtitle_y = (title_y + title_px * 8.5).round();
+        centered_shadow(hud, cx, subtitle_y, mpx, [0.62, 0.70, 0.82, 1.0], subtitle);
+
+        // Un solo mensaje: el aviso persistente deja paso al resultado de la
+        // última acción, y vuelve cuando el toast caduca.
+        let (message, message_color) = if let Some((text, ok)) = toast {
+            let color = if ok {
+                [0.45, 0.90, 0.55, 1.0]
+            } else {
+                [1.0, 0.45, 0.40, 1.0]
+            };
+            (Some(text), color)
+        } else if let Some(text) = notice {
+            (Some(text), [1.0, 0.45, 0.40, 1.0])
+        } else {
+            (None, [0.7, 0.7, 0.7, 1.0])
+        };
+        let message_y = (subtitle_y + mpx * 8.5 + 6.0 * px).round();
+        let message_max_w = (w - 32.0 * px).max(1.0);
+        let message_lines = if let Some(text) = message {
+            let max_chars = (message_max_w / (font::ADVANCE as f32 * mpx))
+                .floor()
+                .max(1.0) as usize;
+            let lines = wrap_words(text, max_chars);
+            if lines.len() <= 2 {
+                for (index, line) in lines.iter().enumerate() {
+                    centered_shadow(
+                        hud,
+                        cx,
+                        (message_y + index as f32 * mpx * 8.5).round(),
+                        mpx,
+                        message_color,
+                        line,
+                    );
+                }
+                lines.len()
+            } else {
+                // Un mensaje larguísimo se reduce a una línea para no empujar
+                // el contenido varios renglones hacia abajo.
+                let message_px = hud.text_pixel_to_fit(message_max_w, text).min(mpx);
+                centered_shadow(hud, cx, message_y, message_px, message_color, text);
+                1
+            }
+        } else {
+            0
+        };
+        // Sin mensaje se reserva igualmente una línea, como antes, para que
+        // la lista no salte al aplicar una piel.
+        let header_y = (message_y + message_lines.max(1) as f32 * mpx * 8.5 + 8.0 * px).round();
+
+        let margin = (w * 0.05).max(24.0 * px);
+        let content_w = (w - margin * 2.0).min(1120.0 * px);
+        let content_x = ((w - content_w) * 0.5).round();
+        let col_gap = 20.0 * px;
+        let list_w = (content_w * 0.46)
+            .min(content_w - 220.0 * px)
+            .max(240.0 * px);
+        let detail_x = content_x + list_w + col_gap;
+        let detail_w = (content_w - list_w - col_gap).max(180.0 * px);
+
+        hud.text_shadow(
+            content_x.round(),
+            header_y,
+            mpx,
+            [0.62, 0.72, 0.88, 1.0],
+            "PIELES",
+        );
+        hud.text_shadow(
+            detail_x.round(),
+            header_y,
+            mpx,
+            [0.62, 0.72, 0.88, 1.0],
+            "DETALLE",
+        );
+
+        let button_h = (38.0 * px).max(28.0);
+        let back_y = (h - 14.0 * px - button_h).round();
+        let back_w = 140.0 * px;
+        let back_x = (content_x + content_w - back_w).round();
+        let refresh_w = 190.0 * px;
+        let refresh_x = (back_x - 12.0 * px - refresh_w).round();
+        let apply_w = 140.0 * px;
+        let apply_x = (refresh_x - 12.0 * px - apply_w).round();
+        let panel_top = (header_y + 10.0 * mpx).round();
+        let panel_bottom = (back_y - 14.0 * px).max(panel_top + 1.0);
+
+        hud.rect(
+            content_x,
+            panel_top,
+            list_w,
+            panel_bottom - panel_top,
+            [0.05, 0.07, 0.11, 0.92],
+        );
+        hud.rect(
+            detail_x,
+            panel_top,
+            detail_w,
+            panel_bottom - panel_top,
+            [0.06, 0.08, 0.12, 0.96],
+        );
+        hud.rect(
+            detail_x,
+            panel_top,
+            detail_w,
+            2.0 * px,
+            [0.32, 0.48, 0.74, 0.8],
+        );
+
+        let total_rows = 1 + catalog.mods.len();
+        *selected = (*selected).min(total_rows.saturating_sub(1));
+        let row_h = (54.0 * px).max(40.0);
+        let row_gap = 8.0 * px;
+        let list_top = panel_top + 8.0 * px;
+        let list_bottom = panel_bottom - 8.0 * px;
+        let row_x = content_x + 8.0 * px;
+        let row_w = (list_w - 16.0 * px).max(40.0);
+        let content_h = total_rows as f32 * (row_h + row_gap) - row_gap;
+        let view_h = (list_bottom - list_top).max(1.0);
+        let max_scroll = (content_h - view_h).max(0.0);
+        *scroll = scroll.clamp(0.0, max_scroll);
+        let selected_top = list_top + *selected as f32 * (row_h + row_gap);
+        if selected_top - *scroll < list_top {
+            *scroll = selected_top - list_top;
+        } else if selected_top - *scroll + row_h > list_bottom {
+            *scroll = selected_top + row_h - list_bottom;
+        }
+        *scroll = scroll.clamp(0.0, max_scroll);
+
+        if catalog.mods.is_empty() && catalog.error.is_none() {
+            hud.text_shadow(
+                (content_x + 12.0 * px).round(),
+                (list_bottom - 18.0 * px).round(),
+                px,
+                [0.55, 0.6, 0.7, 1.0],
+                "NO HAY MODS EN MODS/",
+            );
+        }
+        if let Some(error) = &catalog.error {
+            hud.text_shadow(
+                (content_x + 12.0 * px).round(),
+                (list_bottom - 18.0 * px).round(),
+                px,
+                [1.0, 0.45, 0.4, 1.0],
+                error,
+            );
+        }
+
+        let scroll_offset = *scroll;
+        for index in 0..total_rows {
+            let ry = (list_top + index as f32 * (row_h + row_gap) - scroll_offset).round();
+            if ry < list_top - 1.0 || ry + row_h > list_bottom + 1.0 {
+                continue;
+            }
+            let entry = if index == 0 {
+                None
+            } else {
+                catalog.mods.get(index - 1)
+            };
+            let valid = entry.is_none_or(|entry| entry.is_valid());
+            let is_active = match entry {
+                None => active_id.is_none(),
+                Some(entry) => entry
+                    .id()
+                    .is_some_and(|id| active_id.is_some_and(|active| active == id)),
+            };
+            let hover = mouse.0 >= row_x
+                && mouse.0 <= row_x + row_w
+                && mouse.1 >= ry
+                && mouse.1 <= ry + row_h;
+            if clicked && hover {
+                *selected = index;
+            }
+            let selected_row = *selected == index;
+            let background = if selected_row {
+                [0.22, 0.36, 0.58, 0.94]
+            } else if !valid {
+                [0.15, 0.09, 0.10, 0.90]
+            } else if hover {
+                [0.13, 0.19, 0.29, 0.90]
+            } else {
+                [0.08, 0.11, 0.16, 0.90]
+            };
+            hud.rect(row_x, ry, row_w, row_h, background);
+            if is_active {
+                hud.rect(row_x, ry, 3.0 * px, row_h, [0.85, 0.72, 0.35, 0.95]);
+            }
+
+            let name = entry
+                .map(|entry| entry.name())
+                .unwrap_or("PIEL PREDETERMINADA");
+            let status = if is_active {
+                Some(("ACTIVA", [0.95, 0.82, 0.45, 1.0]))
+            } else if !valid {
+                Some(("ERROR", [1.0, 0.45, 0.40, 1.0]))
+            } else {
+                None
+            };
+            let status_w = status
+                .map(|(text, _)| hud.text_width(mpx, text) + 12.0 * px)
+                .unwrap_or(0.0);
+            let name_px = hud
+                .text_pixel_to_fit((row_w - status_w - 18.0 * px).max(20.0), name)
+                .min(mpx);
+            hud.text_shadow(
+                (row_x + 10.0 * px).round(),
+                (ry + 7.0 * px).round(),
+                name_px,
+                [0.92, 0.96, 1.0, 1.0],
+                name,
+            );
+            let meta = match entry {
+                None => "MODELO PROCEDURAL DEL JUEGO".to_string(),
+                Some(entry) => {
+                    if let Some(error) = &entry.error {
+                        error.clone()
+                    } else if let Some(manifest) = &entry.manifest {
+                        format!(
+                            "v{} · {}",
+                            manifest.version,
+                            manifest.author.as_deref().unwrap_or("sin autor")
+                        )
+                    } else {
+                        "mod no válido".to_string()
+                    }
+                }
+            };
+            let meta_color = if valid {
+                [0.62, 0.72, 0.85, 1.0]
+            } else {
+                [1.0, 0.48, 0.42, 1.0]
+            };
+            let meta_px = hud
+                .text_pixel_to_fit((row_w - 20.0 * px).max(20.0), &meta)
+                .min(mpx);
+            hud.text_shadow(
+                (row_x + 10.0 * px).round(),
+                (ry + row_h - 14.0 * px - 7.0 * meta_px * 0.5).round(),
+                meta_px,
+                meta_color,
+                &meta,
+            );
+            if let Some((text, color)) = status {
+                let text_px = mpx.min(hud.text_pixel_to_fit(100.0 * px, text));
+                let text_x = row_x + row_w - 8.0 * px - hud.text_width(text_px, text);
+                hud.text_shadow(
+                    text_x.round(),
+                    (ry + 7.0 * px).round(),
+                    text_px,
+                    color,
+                    text,
+                );
+            }
+        }
+
+        // Panel de detalle de la fila seleccionada.
+        let detail_entry = if *selected == 0 {
+            None
+        } else {
+            catalog.mods.get(*selected - 1)
+        };
+        let detail_pad = 14.0 * px;
+        let detail_x = (detail_x + detail_pad).round();
+        let detail_w = (detail_w - detail_pad * 2.0).max(30.0);
+        let detail_chars = (detail_w / (font::ADVANCE as f32 * mpx)).floor().max(1.0) as usize;
+        let mut cursor_y = (panel_top + detail_pad).round();
+
+        let detail_name = detail_entry
+            .map(|entry| entry.name())
+            .unwrap_or("PIEL PREDETERMINADA");
+        let detail_title_px = (mpx * 2.0)
+            .min(hud.text_pixel_to_fit(detail_w, detail_name))
+            .max(mpx);
+        hud.text_shadow(
+            detail_x,
+            cursor_y,
+            detail_title_px,
+            [0.95, 0.97, 1.0, 1.0],
+            detail_name,
+        );
+        cursor_y += detail_title_px * 9.0 + 6.0 * px;
+
+        let mut lines: Vec<(String, [f32; 4])> = Vec::new();
+        match detail_entry {
+            None => {
+                lines.push((
+                    if active_id.is_none() {
+                        "ESTADO: ACTIVA".to_string()
+                    } else {
+                        "ESTADO: DISPONIBLE".to_string()
+                    },
+                    if active_id.is_none() {
+                        [0.95, 0.82, 0.45, 1.0]
+                    } else {
+                        [0.62, 0.72, 0.85, 1.0]
+                    },
+                ));
+                lines.push((
+                    "MODELO PROCEDURAL DEL JUEGO".to_string(),
+                    [0.82, 0.88, 0.96, 1.0],
+                ));
+                lines.push((
+                    "No requiere archivos externos.".to_string(),
+                    [0.68, 0.74, 0.84, 1.0],
+                ));
+                lines.push((
+                    "Se aplica a todos los jugadores que renderiza este cliente.".to_string(),
+                    [0.58, 0.64, 0.74, 1.0],
+                ));
+            }
+            Some(entry) => {
+                if let Some(error) = &entry.error {
+                    lines.push(("ESTADO: ERROR".to_string(), [1.0, 0.45, 0.4, 1.0]));
+                    lines.push((
+                        format!("CARPETA: {}", entry.folder),
+                        [0.68, 0.74, 0.84, 1.0],
+                    ));
+                    for line in wrap_words(error, detail_chars).into_iter().take(5) {
+                        lines.push((line, [1.0, 0.55, 0.5, 1.0]));
+                    }
+                } else if let Some(manifest) = &entry.manifest {
+                    let is_active = active_id == Some(manifest.id.as_str());
+                    lines.push((
+                        if is_active {
+                            "ESTADO: ACTIVA".to_string()
+                        } else {
+                            "ESTADO: LISTA PARA APLICAR".to_string()
+                        },
+                        if is_active {
+                            [0.95, 0.82, 0.45, 1.0]
+                        } else {
+                            [0.62, 0.82, 0.68, 1.0]
+                        },
+                    ));
+                    lines.push((format!("ID: {}", manifest.id), [0.68, 0.74, 0.84, 1.0]));
+                    lines.push((
+                        format!("VERSION: {}", manifest.version),
+                        [0.68, 0.74, 0.84, 1.0],
+                    ));
+                    lines.push((
+                        format!(
+                            "AUTOR: {}",
+                            manifest.author.as_deref().unwrap_or("sin autor")
+                        ),
+                        [0.68, 0.74, 0.84, 1.0],
+                    ));
+                    lines.push((
+                        format!(
+                            "LICENCIA: {}",
+                            manifest.license.as_deref().unwrap_or("sin licencia")
+                        ),
+                        [0.68, 0.74, 0.84, 1.0],
+                    ));
+                    if !manifest.description.trim().is_empty() {
+                        cursor_y += 4.0 * px;
+                        for line in wrap_words(&manifest.description, detail_chars)
+                            .into_iter()
+                            .take(6)
+                        {
+                            lines.push((line, [0.82, 0.88, 0.96, 1.0]));
+                        }
+                    }
+                }
+            }
+        }
+
+        let line_h = (mpx * 8.5).max(10.0 * px);
+        for (line, color) in lines {
+            if cursor_y + line_h > panel_bottom - detail_pad {
+                break;
+            }
+            let line_px = hud.text_pixel_to_fit(detail_w, &line).min(mpx);
+            hud.text_shadow(detail_x, cursor_y, line_px, color, &line);
+            cursor_y += line_h;
+        }
+
+        // Aplicar la fila activa vuelve a leer sus archivos: útil mientras se
+        // edita un mod. Los mods inválidos nunca se pueden aplicar.
+        let can_apply = detail_entry.is_none_or(|entry| entry.is_valid());
+        let apply_hover = can_apply
+            && mouse.0 >= apply_x
+            && mouse.0 <= apply_x + apply_w
+            && mouse.1 >= back_y
+            && mouse.1 <= back_y + button_h;
+        draw_menu_button(
+            hud,
+            apply_x,
+            back_y,
+            apply_w,
+            button_h,
+            "APLICAR",
+            can_apply,
+            apply_hover,
+            px,
+            mpx,
+        );
+        let refresh_hover = mouse.0 >= refresh_x
+            && mouse.0 <= refresh_x + refresh_w
+            && mouse.1 >= back_y
+            && mouse.1 <= back_y + button_h;
+        draw_menu_button(
+            hud,
+            refresh_x,
+            back_y,
+            refresh_w,
+            button_h,
+            "RECARGAR LISTA",
+            true,
+            refresh_hover,
+            px,
+            mpx,
+        );
+        let back_hover = mouse.0 >= back_x
+            && mouse.0 <= back_x + back_w
+            && mouse.1 >= back_y
+            && mouse.1 <= back_y + button_h;
+        draw_menu_button(
+            hud, back_x, back_y, back_w, button_h, "VOLVER", true, back_hover, px, mpx,
+        );
+
+        // La ayuda de teclas solo se dibuja si cabe entre el borde izquierdo y
+        // los botones; en ventanas estrechas se omite para no invadirlos.
+        let hint = "FLECHAS: ELEGIR · ENTER: APLICAR · R: RECARGAR · ESC: VOLVER";
+        let hint_room = (apply_x - content_x - 8.0 * px).max(0.0);
+        if hud.text_width(px, hint) <= hint_room {
+            hud.text_shadow(
+                content_x.round(),
+                (back_y + (button_h - 7.0 * px) * 0.5).round(),
+                px,
+                [0.52, 0.58, 0.68, 1.0],
+                hint,
+            );
+        }
+
+        let mut action = ModsAction::None;
+        if clicked && apply_hover {
+            action = ModsAction::Apply;
+        } else if clicked && refresh_hover {
+            action = ModsAction::Refresh;
+        } else if clicked && back_hover {
+            action = ModsAction::Back;
+        }
+
+        let _ = hud.draw(gl);
         unsafe {
             gl.disable(glow::BLEND);
         }
@@ -3361,6 +3878,80 @@ fn setting_value(settings: &Settings, id: SettingId, devices: &VoiceDevices) -> 
 /// Dibuja texto centrado horizontalmente en `cx`, con sombra y alineado a
 /// píxel entero. Usa `chars().count()` a través de `Hud::text_width`, no la
 /// longitud en bytes.
+#[allow(clippy::too_many_arguments)]
+fn draw_menu_button(
+    hud: &mut hud::Hud,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    label: &str,
+    enabled: bool,
+    hover: bool,
+    px: f32,
+    mpx: f32,
+) {
+    let background = if !enabled {
+        [0.10, 0.12, 0.16, 0.72]
+    } else if hover {
+        [0.30, 0.50, 0.80, 0.90]
+    } else {
+        [0.15, 0.20, 0.30, 0.85]
+    };
+    hud.rect(x, y, w, h, background);
+    let label_px = hud.text_pixel_to_fit(w - 16.0 * px, label).min(mpx);
+    let color = if enabled {
+        [1.0, 1.0, 1.0, 1.0]
+    } else {
+        [0.52, 0.56, 0.64, 1.0]
+    };
+    centered_shadow(
+        hud,
+        (x + w * 0.5).round(),
+        (y + h * 0.5 - 3.5 * label_px).round(),
+        label_px,
+        color,
+        label,
+    );
+}
+
+/// Parte el texto en líneas por palabras sin partir palabras largas. La fuente
+/// del HUD es monoespaciada, así que basta con contar caracteres.
+fn wrap_words(text: &str, max_chars: usize) -> Vec<String> {
+    let max_chars = max_chars.max(1);
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    for word in text.split_whitespace() {
+        let word_len = word.chars().count();
+        if current.is_empty() {
+            if word_len <= max_chars {
+                current.push_str(word);
+            } else {
+                for chunk in word.chars().collect::<Vec<_>>().chunks(max_chars) {
+                    lines.push(chunk.iter().collect());
+                }
+            }
+        } else if current.chars().count() + 1 + word_len <= max_chars {
+            current.push(' ');
+            current.push_str(word);
+        } else {
+            lines.push(current);
+            current = String::new();
+            if word_len <= max_chars {
+                current.push_str(word);
+            } else {
+                for chunk in word.chars().collect::<Vec<_>>().chunks(max_chars) {
+                    lines.push(chunk.iter().collect());
+                }
+            }
+        }
+    }
+    if !current.is_empty() {
+        lines.push(current);
+    }
+    lines
+}
+
 fn centered_shadow(hud: &mut hud::Hud, cx: f32, y: f32, pixel: f32, color: [f32; 4], text: &str) {
     let width = hud.text_width(pixel, text);
     hud.text_shadow((cx - width * 0.5).round(), y.round(), pixel, color, text);

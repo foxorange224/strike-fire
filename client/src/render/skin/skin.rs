@@ -1,11 +1,9 @@
 //! Piel de jugador cargada desde un mod.
-//! Contiene el modelo `.mimodel` parseado, el atlas combinado y las texturas
-//! de caras listas para usar en OpenGL.
+//! Contiene el modelo `.mimodel` parseado y el atlas combinado listo para
+//! OpenGL.
 
 use crate::render::skin::atlas::{self, Atlas};
 use crate::render::skin::model::Mimodel;
-use crate::render::texture::Texture;
-use std::collections::HashMap;
 
 /// Skin completa cargada de un mod.
 pub struct Skin {
@@ -13,8 +11,6 @@ pub struct Skin {
     pub model: Mimodel,
     /// Atlas combinado (textura OpenGL + metadatos de UV).
     pub atlas: Atlas,
-    /// Texturas de caras individuales (ojos, boca, nariz, cejas), por nombre.
-    pub face_textures: HashMap<String, Texture>,
 }
 
 impl Skin {
@@ -37,14 +33,9 @@ impl Skin {
 
         // 3. Cargar texturas de caras (PNG crudos para empaquetar en el atlas)
         let mut face_pngs: Vec<(String, u32, u32, Vec<u8>)> = Vec::new();
-        let mut face_textures = HashMap::new();
-        for (file, label) in &manifest.face_textures {
+        for file in manifest.face_textures.keys() {
             let path = mod_dir.join(file);
             let tex = load_png(&path)?;
-            // Subir también como textura individual (para referencia directa)
-            let gl_tex = Texture::new_nearest(gl, tex.width, tex.height, &tex.rgba)
-                .map_err(|e| format!("no se pudo subir textura de cara {label}: {e}"))?;
-            face_textures.insert(file.clone(), gl_tex);
             face_pngs.push((file.clone(), tex.width, tex.height, tex.rgba));
         }
 
@@ -59,31 +50,7 @@ impl Skin {
         )
         .map_err(|e| format!("no se pudo crear el atlas de texturas: {e}"))?;
 
-        Ok(Self {
-            model,
-            atlas,
-            face_textures,
-        })
-    }
-
-    /// Devuelve el ID de textura OpenGL del atlas combinado.
-    pub fn atlas_id(&self) -> glow::Texture {
-        self.atlas.id
-    }
-
-    /// Devuelve una referencia al atlas combinado (para metadatos de UV).
-    #[allow(dead_code)]
-    pub fn atlas(&self) -> &Atlas {
-        &self.atlas
-    }
-
-    /// Devuelve el ID de textura de una cara por nombre, o el atlas si no existe.
-    #[allow(dead_code)]
-    pub fn face_id(&self, name: &str) -> glow::Texture {
-        self.face_textures
-            .get(name)
-            .map(|t| t.id)
-            .unwrap_or_else(|| self.atlas.id)
+        Ok(Self { model, atlas })
     }
 }
 

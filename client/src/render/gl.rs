@@ -52,6 +52,12 @@ impl Shader {
         unsafe { gl.use_program(Some(self.program)) };
     }
 
+    /// Libera el programa al reemplazar el modelo del jugador. El shader no
+    /// implementa `Drop` porque necesita un contexto OpenGL vivo.
+    pub fn delete(&self, gl: &glow::Context) {
+        unsafe { gl.delete_program(self.program) };
+    }
+
     /// Localización de un uniform. Se resuelve una vez al crear el programa
     /// (no por frame) y falla ruidosamente si el nombre no existe.
     pub fn uniform(&self, gl: &glow::Context, name: &str) -> Result<glow::UniformLocation, String> {

@@ -412,6 +412,13 @@ pub struct Settings {
     /// Si es true, la voz se atenúa/panea según la posición del hablante.
     pub voice_positional: bool,
     pub recent_server: String,
+    /// Mod de piel activo, por el `id` de su `skin.json`.
+    ///
+    /// - `None`: campo ausente en un `settings.json` antiguo. Se conserva el
+    ///   comportamiento histórico de cargar el primer mod válido.
+    /// - `Some("")`: piel procedimental, sin mods.
+    /// - `Some(id)`: ese mod.
+    pub skin_mod: Option<String>,
     /// Pantalla completa sin bordes. Se aplica al cambiar el ajuste y al
     /// arrancar; F11 sigue funcionando como atajo.
     pub fullscreen: bool,
@@ -438,6 +445,7 @@ impl Default for Settings {
             voice_threshold: 0.5,
             voice_positional: true,
             recent_server: String::new(),
+            skin_mod: None,
             fullscreen: false,
             keys: KeyBindings::default(),
         }
@@ -756,6 +764,33 @@ mod tests {
         assert_eq!(back.keys.sneak, KeyCode::KeyC);
         assert_eq!(back.keys.push_to_talk, KeyCode::KeyB);
         assert_eq!(back.keys.forward, KeyCode::KeyW);
+    }
+
+    #[test]
+    fn la_piel_elegida_sobrevive_al_json_y_el_campo_antiguo_es_none() {
+        let mut s = Settings::default();
+        assert_eq!(s.skin_mod, None);
+        s.skin_mod = Some("boykisser".to_string());
+        let json = serde_json::to_string(&s).expect("serializa");
+        let back: Settings = serde_json::from_str(&json).expect("deserializa");
+        assert_eq!(back.skin_mod.as_deref(), Some("boykisser"));
+
+        // Un settings.json sin el campo debe conservar el modo histórico:
+        // auto-seleccionar el primer mod válido.
+        let antiguo = r#"{"player_name":"Viejo"}"#;
+        let back: Settings = serde_json::from_str(antiguo).expect("deserializa antiguo");
+        assert_eq!(back.skin_mod, None);
+    }
+
+    #[test]
+    fn la_piel_predeterminada_se_guarda_como_cadena_vacia() {
+        let s = Settings {
+            skin_mod: Some(String::new()),
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&s).expect("serializa");
+        let back: Settings = serde_json::from_str(&json).expect("deserializa");
+        assert_eq!(back.skin_mod.as_deref(), Some(""));
     }
 
     #[test]

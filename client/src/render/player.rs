@@ -227,11 +227,15 @@ impl PlayerModel {
     pub fn new(gl: &glow::Context, skin: Option<Skin>) -> Result<Self, String> {
         let (texture, custom) = match skin {
             Some(skin) => {
-                let atlas_texture = Texture {
-                    id: skin.atlas_id(),
+                let Skin { model, atlas } = skin;
+                let atlas_texture = Texture { id: atlas.id };
+                let custom = match skin::atlas::CustomModel::new(gl, &model, &atlas) {
+                    Ok(custom) => custom,
+                    Err(e) => {
+                        atlas_texture.delete(gl);
+                        return Err(format!("no se pudo crear el modelo custom: {e}"));
+                    }
                 };
-                let custom = skin::atlas::CustomModel::new(gl, &skin.model, &skin.atlas)
-                    .map_err(|e| format!("no se pudo crear el modelo custom: {e}"))?;
                 (atlas_texture, Some(custom))
             }
             None => {
@@ -320,6 +324,27 @@ impl PlayerModel {
             hand_prev_pitch: 0.0,
             hand_crouch_smooth: 0.0,
         })
+    }
+
+    /// Reemplaza la piel en caliente. Primero construye el modelo nuevo; si
+    /// falla, el actual queda intacto. Solo entonces libera los recursos GL
+    /// antiguos, para no dejar shaders, VBOs ni texturas huérfanos.
+    pub fn replace(&mut self, gl: &glow::Context, skin: Option<Skin>) -> Result<(), String> {
+        let replacement = Self::new(gl, skin)?;
+        self.release(gl);
+        *self = replacement;
+        Ok(())
+    }
+
+    /// Libera todos los recursos OpenGL propios del modelo. No se puede usar
+    /// `Drop` porque hace falta un contexto GL vivo.
+    fn release(&self, gl: &glow::Context) {
+        self.texture.delete(gl);
+        if let Some(custom) = &self.custom {
+            custom.delete(gl);
+        }
+        unsafe { gl.delete_buffer(self.vbo) };
+        self.shader.delete(gl);
     }
 
     /// Dibuja el cuerpo entero (tercera persona).

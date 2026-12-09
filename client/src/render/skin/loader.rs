@@ -1,12 +1,15 @@
-//! Descarga y carga de mods de piel desde la carpeta `mods/`.
+//! Descubrimiento y carga de mods de piel desde la carpeta `mods/`.
 //!
 //! Cada mod es una subcarpeta de `mods/` que contiene un `skin.json`. El
-//! loader se queda con el primer mod válido y lo carga. Si no hay ninguno,
-//! se usa la piel procedimental actual.
+//! catálogo separa el escaneo (sin OpenGL) de la carga real de texturas, para
+//! que el gestor del menú pueda listar también los mods inválidos y explicar
+//! por qué no se pueden usar.
 
 use crate::render::skin::Skin;
 use crate::render::skin::model::Mimodel;
 use serde::Deserialize;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 
 /// Manifiesto de un mod de piel (`skin.json`).
 #[derive(Debug, Clone, Deserialize)]
@@ -28,18 +31,89 @@ pub struct SkinManifest {
     pub license: Option<String>,
 }
 
-/// Resultado de la detección de mods: el skin cargado o `None` si no hay
-/// ningún mod válido (se usará la piel procedimental).
-pub enum SkinSource {
-    /// Skin cargada de un mod.
-    Mod(Skin),
-    /// Sin mods válidos: usar la piel procedimental por defecto.
-    Default,
+/// Un mod encontrado en `mods/`, válido o no.
+#[derive(Debug, Clone)]
+pub struct ModEntry {
+    /// Nombre de la carpeta dentro de `mods/`.
+    pub folder: String,
+    /// Ruta absoluta a la carpeta del mod.
+    pub dir: PathBuf,
+    /// Manifiesto leído, si el `skin.json` se pudo parsear.
+    pub manifest: Option<SkinManifest>,
+    /// Motivo por el que el mod no se puede usar; `None` si es válido.
+    pub error: Option<String>,
+}
+
+impl ModEntry {
+    pub fn is_valid(&self) -> bool {
+        self.error.is_none()
+    }
+
+    pub fn id(&self) -> Option<&str> {
+        self.manifest.as_ref().map(|manifest| manifest.id.as_str())
+    }
+
+    pub fn name(&self) -> &str {
+        self.manifest
+            .as_ref()
+            .map(|manifest| manifest.name.as_str())
+            .unwrap_or(self.folder.as_str())
+    }
+}
+
+/// Resultado de escanear `mods/`. Un error de lectura de la carpeta se guarda
+/// en `error`; los mods concretos que fallan se marcan en su `ModEntry`.
+#[derive(Debug, Clone, Default)]
+pub struct ModCatalog {
+    pub mods: Vec<ModEntry>,
+    pub error: Option<String>,
+}
+
+impl ModCatalog {
+    /// Busca un mod válido por el `id` de su manifiesto.
+    pub fn find(&self, id: &str) -> Option<&ModEntry> {
+        self.mods
+            .iter()
+            .find(|entry| entry.is_valid() && entry.id() == Some(id))
+    }
+
+    /// Busca cualquier mod por `id`, aunque sea inválido. Sirve para explicar
+    /// por qué una selección guardada ya no se puede cargar.
+    pub fn find_any(&self, id: &str) -> Option<&ModEntry> {
+        self.mods
+            .iter()
+            .find(|entry| entry.manifest.as_ref().is_some_and(|m| m.id == id))
+    }
+
+    /// Índice dentro de `mods`, solo para entradas válidas.
+    pub fn index_of(&self, id: &str) -> Option<usize> {
+        self.mods
+            .iter()
+            .position(|entry| entry.is_valid() && entry.id() == Some(id))
+    }
+}
+
+/// Piel resuelta al arrancar. Si la selección guardada ya no existe o falla,
+/// se usa la piel predeterminada y se devuelve un aviso para la UI.
+pub struct LoadedSkin {
+    pub skin: Option<Skin>,
+    pub active_id: Option<String>,
+    pub warning: Option<String>,
+}
+
+impl LoadedSkin {
+    fn default_skin(warning: Option<String>) -> Self {
+        Self {
+            skin: None,
+            active_id: None,
+            warning,
+        }
+    }
 }
 
 /// Busca la carpeta `mods/` relativa al ejecutable actual o al directorio de
 /// trabajo. Devuelve la primera ruta que exista.
-fn find_mods_dir() -> Option<std::path::PathBuf> {
+fn find_mods_dir() -> Option<PathBuf> {
     let exe_mods = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|p| p.join("mods")));
@@ -47,94 +121,262 @@ fn find_mods_dir() -> Option<std::path::PathBuf> {
     exe_mods.into_iter().chain(cwd_mods).find(|p| p.is_dir())
 }
 
-/// Escanea `mods/` y devuelve el primer skin válido, o `None` si no hay
-/// mods válidos o no existe la carpeta.
-pub fn discover(gl: &glow::Context) -> Result<SkinSource, String> {
-    let Some(mods_dir) = find_mods_dir() else {
-        return Ok(SkinSource::Default);
+/// Escanea la carpeta `mods/` del juego.
+pub fn scan_mods() -> ModCatalog {
+    match find_mods_dir() {
+        Some(dir) => scan_mods_in(&dir),
+        None => ModCatalog::default(),
+    }
+}
+
+/// Escanea una carpeta concreta. Se usa también en los tests.
+fn scan_mods_in(mods_dir: &Path) -> ModCatalog {
+    let read_dir = match std::fs::read_dir(mods_dir) {
+        Ok(read_dir) => read_dir,
+        Err(e) => {
+            return ModCatalog {
+                mods: Vec::new(),
+                error: Some(format!("no se pudo leer {}: {e}", mods_dir.display())),
+            };
+        }
     };
 
-    let mut entries: Vec<_> = std::fs::read_dir(&mods_dir)
-        .map_err(|e| format!("no se pudo leer mods/: {e}"))?
-        .filter_map(|e| e.ok())
-        .filter(|e| e.path().is_dir())
+    let mut dirs: Vec<PathBuf> = read_dir
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .filter(|path| path.is_dir())
         .collect();
-    entries.sort_by_key(|e| e.file_name());
+    dirs.sort_by(|a, b| {
+        let key = |path: &PathBuf| {
+            path.file_name()
+                .map(|name| name.to_string_lossy().to_lowercase())
+                .unwrap_or_default()
+        };
+        key(a).cmp(&key(b)).then_with(|| a.cmp(b))
+    });
 
-    for entry in entries {
-        let mod_dir = entry.path();
-        let manifest_path = mod_dir.join("skin.json");
+    let mut mods = Vec::with_capacity(dirs.len());
+    for dir in dirs {
+        let folder = dir
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "mod".to_string());
+        let manifest_path = dir.join("skin.json");
         if !manifest_path.is_file() {
-            log::warn!("mod {mod_dir:?} no tiene skin.json, se salta");
+            mods.push(ModEntry {
+                folder,
+                dir,
+                manifest: None,
+                error: Some("falta skin.json".to_string()),
+            });
             continue;
         }
 
         let manifest_data = match std::fs::read_to_string(&manifest_path) {
-            Ok(d) => d,
+            Ok(data) => data,
             Err(e) => {
-                log::warn!("no se pudo leer {manifest_path:?}: {e}");
+                mods.push(ModEntry {
+                    folder,
+                    dir,
+                    manifest: None,
+                    error: Some(format!("no se pudo leer skin.json: {e}")),
+                });
                 continue;
             }
         };
 
         let manifest: SkinManifest = match serde_json::from_str(&manifest_data) {
-            Ok(m) => m,
+            Ok(manifest) => manifest,
             Err(e) => {
-                log::warn!("skin.json inválido en {mod_dir:?}: {e}");
+                mods.push(ModEntry {
+                    folder,
+                    dir,
+                    manifest: None,
+                    error: Some(format!("skin.json inválido: {e}")),
+                });
                 continue;
             }
         };
 
-        // Validar que el archivo del modelo existe.
-        let model_path = mod_dir.join(&manifest.model);
-        if !model_path.is_file() {
-            log::warn!("modelo {model_path:?} no encontrado, se salta mod {mod_dir:?}");
+        let error = validate_manifest(&dir, &manifest).err();
+        mods.push(ModEntry {
+            folder,
+            dir,
+            manifest: Some(manifest),
+            error,
+        });
+    }
+
+    // Dos mods con el mismo id harían ambigua la selección guardada. El
+    // primero (por nombre de carpeta) conserva el id; los siguientes se
+    // marcan como inválidos para que la UI lo explique.
+    let mut seen_ids = HashSet::new();
+    for entry in &mut mods {
+        if entry.error.is_some() {
             continue;
         }
-
-        // Validar que la textura del atlas existe.
-        let texture_path = mod_dir.join(&manifest.texture);
-        if !texture_path.is_file() {
-            log::warn!("textura {texture_path:?} no encontrada, se salta mod {mod_dir:?}");
+        let Some(id) = entry.manifest.as_ref().map(|manifest| manifest.id.clone()) else {
             continue;
-        }
-
-        // Intentar cargar el modelo (parsear JSON) antes de subir texturas.
-        let model_data = match std::fs::read_to_string(&model_path) {
-            Ok(d) => d,
-            Err(e) => {
-                log::warn!("no se pudo leer {model_path:?}: {e}");
-                continue;
-            }
         };
-        let _model: Mimodel = match serde_json::from_str(&model_data) {
-            Ok(m) => m,
-            Err(e) => {
-                log::warn!("modelo {model_path:?} inválido: {e}, se salta mod {mod_dir:?}");
-                continue;
-            }
-        };
-
-        log::info!("cargando mod de piel '{}' desde {mod_dir:?}", manifest.name);
-
-        match Skin::load(gl, &mod_dir, &manifest) {
-            Ok(skin) => {
-                log::info!("piel '{}' cargada correctamente", manifest.name);
-                return Ok(SkinSource::Mod(skin));
-            }
-            Err(e) => {
-                log::warn!("no se pudo cargar el mod '{mod_dir:?}': {e}");
-                continue;
-            }
+        if !seen_ids.insert(id.clone()) {
+            entry.error = Some(format!("id duplicado: {id}"));
         }
     }
 
-    Ok(SkinSource::Default)
+    ModCatalog { mods, error: None }
+}
+
+/// Comprueba que el manifiesto apunta a archivos reales y que el modelo se
+/// puede parsear. No sube texturas a OpenGL: eso se hace al aplicar el mod.
+fn validate_manifest(mod_dir: &Path, manifest: &SkinManifest) -> Result<(), String> {
+    if manifest.id.trim().is_empty() {
+        return Err("id vacío".to_string());
+    }
+    if manifest.name.trim().is_empty() {
+        return Err("nombre vacío".to_string());
+    }
+
+    let model_path = mod_dir.join(&manifest.model);
+    if !model_path.is_file() {
+        return Err(format!("modelo no encontrado: {}", manifest.model));
+    }
+    let model_data = std::fs::read_to_string(&model_path)
+        .map_err(|e| format!("no se pudo leer {}: {e}", manifest.model))?;
+    serde_json::from_str::<Mimodel>(&model_data)
+        .map_err(|e| format!("modelo inválido ({}): {e}", manifest.model))?;
+
+    let texture_path = mod_dir.join(&manifest.texture);
+    if !texture_path.is_file() {
+        return Err(format!("textura no encontrada: {}", manifest.texture));
+    }
+
+    for file in manifest.face_textures.keys() {
+        if !mod_dir.join(file).is_file() {
+            return Err(format!("textura de cara no encontrada: {file}"));
+        }
+    }
+
+    Ok(())
+}
+
+/// Carga una entrada concreta del catálogo.
+pub fn load_skin(gl: &glow::Context, entry: &ModEntry) -> Result<Skin, String> {
+    if let Some(error) = &entry.error {
+        return Err(error.clone());
+    }
+    let manifest = entry
+        .manifest
+        .as_ref()
+        .ok_or_else(|| "mod sin skin.json".to_string())?;
+    Skin::load(gl, &entry.dir, manifest)
+}
+
+/// Carga la piel guardada en la configuración.
+///
+/// - Campo ausente (`None`): comportamiento histórico, primer mod válido que
+///   se pueda cargar; si no hay ninguno, piel procedimental.
+/// - `Some("")`: piel procedimental.
+/// - `Some(id)`: ese mod; si ya no existe o falla, piel procedimental y aviso.
+pub fn load_selected(gl: &glow::Context, catalog: &ModCatalog, saved: Option<&str>) -> LoadedSkin {
+    match saved {
+        None => {
+            let mut errors = Vec::new();
+            for entry in catalog.mods.iter().filter(|entry| entry.is_valid()) {
+                match load_skin(gl, entry) {
+                    Ok(skin) => {
+                        return LoadedSkin {
+                            skin: Some(skin),
+                            active_id: entry.id().map(str::to_string),
+                            warning: None,
+                        };
+                    }
+                    Err(e) => errors.push(format!("{}: {e}", entry.name())),
+                }
+            }
+            let warning = if errors.is_empty() {
+                None
+            } else {
+                Some(format!("Ningún mod se pudo cargar: {}", errors.join("; ")))
+            };
+            LoadedSkin::default_skin(warning)
+        }
+        Some("") => LoadedSkin::default_skin(None),
+        Some(id) => {
+            if let Some(entry) = catalog.find(id) {
+                match load_skin(gl, entry) {
+                    Ok(skin) => LoadedSkin {
+                        skin: Some(skin),
+                        active_id: Some(id.to_string()),
+                        warning: None,
+                    },
+                    Err(e) => LoadedSkin::default_skin(Some(format!(
+                        "No se pudo cargar '{}': {e}",
+                        entry.name()
+                    ))),
+                }
+            } else if let Some(entry) = catalog.find_any(id) {
+                let reason = entry
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| "mod no válido".to_string());
+                LoadedSkin::default_skin(Some(format!(
+                    "El mod guardado '{}' no es válido: {reason}",
+                    entry.name()
+                )))
+            } else {
+                LoadedSkin::default_skin(Some(format!(
+                    "El mod guardado '{id}' ya no está en mods/."
+                )))
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("strike-fire-mods-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("crea carpeta temporal");
+        dir
+    }
+
+    fn valid_model_json() -> &'static str {
+        r#"{
+            "name": "test",
+            "texture": "texture.png",
+            "texture_size": [64, 64],
+            "parts": []
+        }"#
+    }
+
+    fn write_manifest(dir: &Path, id: &str, model: &str) {
+        let json = format!(
+            r#"{{
+                "id": "{id}",
+                "name": "{id}",
+                "description": "prueba",
+                "version": "1.0.0",
+                "model": "{model}",
+                "texture": "texture.png"
+            }}"#
+        );
+        fs::write(dir.join("skin.json"), json).expect("escribe manifiesto");
+    }
+
+    fn make_mod(root: &Path, folder: &str, id: &str, model_valid: bool) {
+        let dir = root.join(folder);
+        fs::create_dir_all(&dir).expect("crea mod");
+        write_manifest(&dir, id, "model.mimodel");
+        if model_valid {
+            fs::write(dir.join("model.mimodel"), valid_model_json()).expect("escribe modelo");
+        }
+        fs::write(dir.join("texture.png"), b"png").expect("escribe textura");
+    }
 
     #[test]
     fn test_parse_skin_manifest() {
@@ -191,5 +433,61 @@ mod tests {
         let json = "no es json";
         let result: Result<SkinManifest, _> = serde_json::from_str(json);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn escanea_mods_validos_y_marca_los_rotos() {
+        let root = temp_dir("scan");
+        make_mod(&root, "bueno", "bueno", true);
+        make_mod(&root, "roto", "roto", false);
+        fs::create_dir_all(root.join("sin_manifest")).expect("crea carpeta");
+
+        let catalog = scan_mods_in(&root);
+        assert!(catalog.error.is_none());
+        assert_eq!(catalog.mods.len(), 3);
+
+        let bueno = catalog.find("bueno").expect("mod válido");
+        assert_eq!(bueno.name(), "bueno");
+
+        let roto = catalog.find_any("roto").expect("mod listado");
+        assert!(roto.error.as_deref().unwrap_or("").contains("modelo"));
+
+        let sin_manifest = catalog
+            .mods
+            .iter()
+            .find(|entry| entry.folder == "sin_manifest")
+            .expect("mod sin manifiesto");
+        assert!(!sin_manifest.is_valid());
+        assert!(sin_manifest.manifest.is_none());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn los_ids_duplicados_no_son_ambiguos() {
+        let root = temp_dir("duplicados");
+        make_mod(&root, "a", "mismo", true);
+        make_mod(&root, "b", "mismo", true);
+
+        let catalog = scan_mods_in(&root);
+        let first = catalog.find("mismo").expect("el primero conserva el id");
+        assert_eq!(first.folder, "a");
+
+        let second = catalog
+            .mods
+            .iter()
+            .find(|entry| entry.folder == "b")
+            .expect("el segundo aparece");
+        assert!(!second.is_valid());
+        assert!(second.error.as_deref().unwrap_or("").contains("duplicado"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sin_carpeta_mods_el_catalogo_queda_vacio() {
+        let catalog = ModCatalog::default();
+        assert!(catalog.mods.is_empty());
+        assert!(catalog.find("cualquiera").is_none());
     }
 }

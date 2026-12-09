@@ -110,6 +110,11 @@ impl Texture {
             gl.bind_texture(glow::TEXTURE_2D, Some(self.id));
         }
     }
+
+    /// Libera la textura. Se usa al cambiar de piel sin reiniciar.
+    pub fn delete(&self, gl: &glow::Context) {
+        unsafe { gl.delete_texture(self.id) };
+    }
 }
 
 /// Lado de las texturas procedurales, en texeles. POT para que las mipmaps
