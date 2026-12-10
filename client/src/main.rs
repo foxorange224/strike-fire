@@ -10,10 +10,6 @@
 mod app;
 mod chat;
 mod input;
-#[cfg(not(target_vendor = "win7"))]
-mod music;
-#[cfg(target_vendor = "win7")]
-#[path = "music_win7.rs"]
 mod music;
 mod net;
 mod platform;
@@ -22,10 +18,6 @@ mod render;
 mod settings;
 mod ui;
 mod view;
-#[cfg(not(target_vendor = "win7"))]
-mod voice;
-#[cfg(target_vendor = "win7")]
-#[path = "voice_win7.rs"]
 mod voice;
 
 use std::env;

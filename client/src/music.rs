@@ -9,7 +9,7 @@
 //! añadan scripts/mods deben pasar por `play_file`, que aplica la ganancia en
 //! un único punto del bus.
 //!
-//! En el target `win7` se compila `music_win7.rs`, sin `cpal` ni decodificador.
+//! Requiere un backend de audio del sistema; Windows 8.1+ incluye WASAPI.
 
 use std::fs::File;
 use std::io::BufReader;

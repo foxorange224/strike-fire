@@ -18,12 +18,13 @@ use sf_common::consts::{
     MAX_CATCHUP_STEPS, PLAYER_EYE_HEIGHT, PLAYER_SNEAK_EYE_HEIGHT, TICK_DT, TICK_HZ,
 };
 use sf_common::grenade::Grenade;
+use sf_common::lua::{ModAction, ModPose, ModRuntime, ModState};
 use sf_common::math::{look_dir, wrap_yaw};
 use sf_common::physics::{InputCommand, PlayerState};
 use sf_common::protocol::{PlayerState as NetPlayerState, ServerMsg};
 use sf_common::tick::{FixedStepper, StepInfo};
 use sf_common::tuning::WALK_SPEED;
-use sf_common::world::World;
+use sf_common::world::{Block, Material, World};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
@@ -132,6 +133,7 @@ pub enum MenuAction {
     Play,
     OpenPlay,
     OpenMods,
+    OpenAppearance,
     OpenSettings,
     OpenMinimapEditor,
     Back,
@@ -148,6 +150,7 @@ pub enum MenuScreen {
     Main,
     Play,
     Mods,
+    Appearance,
     Settings,
     MinimapEditor,
     CreateServer,
@@ -282,6 +285,12 @@ pub struct App {
     mods_scroll: f32,
     /// `id` de la piel de mod realmente cargada. `None` = procedimental.
     active_skin: Option<String>,
+    /// Intérprete del `mod.lua` activo (addon o piel con hooks). El servidor
+    /// crea el suyo por separado: el cliente solo aplica estética y cámara.
+    mod_runtime: Option<ModRuntime>,
+    /// Pose que el mod pidió para este frame. Se aplica al modelo local, a las
+    /// vistas previas y a la cámara de render.
+    mod_pose: ModPose,
     /// Aviso persistente (por ejemplo, el mod guardado ya no existe).
     mods_notice: Option<String>,
     /// Mensaje temporal tras aplicar o recargar, con su tiempo restante y si
@@ -463,6 +472,8 @@ impl App {
             mods_selected: 0,
             mods_scroll: 0.0,
             active_skin: None,
+            mod_runtime: None,
+            mod_pose: ModPose::default(),
             mods_notice: None,
             mods_toast: None,
             text_fields,
@@ -901,28 +912,44 @@ impl App {
         };
         let gl = &gl_window.gl;
 
-        let outcome: Result<Option<String>, String> = if let Some(entry) = selected_entry {
-            loader::load_skin(gl, entry).and_then(|skin| {
-                renderer.replace_skin(gl, Some(skin))?;
-                Ok(entry.id().map(str::to_string))
-            })
-        } else {
-            renderer.replace_skin(gl, None).map(|_| None)
-        };
+        // Un mod puede aportar piel, comportamiento o ambas cosas. El runtime
+        // se reemplaza junto con la geometría para que la recarga en caliente
+        // no deje hooks del mod anterior.
+        let outcome: Result<(Option<String>, Option<ModRuntime>), String> =
+            if let Some(entry) = selected_entry {
+                loader::load_entry(gl, entry).and_then(
+                    |loader::LoadedSkin {
+                         skin,
+                         runtime,
+                         active_id,
+                         ..
+                     }| {
+                        renderer.replace_skin(gl, skin)?;
+                        Ok((active_id, runtime))
+                    },
+                )
+            } else {
+                renderer.replace_skin(gl, None).map(|_| (None, None))
+            };
 
         match outcome {
-            Ok(active) => {
+            Ok((active, runtime)) => {
                 self.active_skin = active;
+                self.mod_runtime = runtime;
+                self.mod_pose = ModPose::default();
                 self.settings.skin_mod = Some(self.active_skin.clone().unwrap_or_default());
                 let save_error = self.settings.save().err();
                 let ok = save_error.is_none();
                 self.mods_notice = None;
-                let mut message = format!("Piel aplicada: {selected_name}");
+                let kind = selected_entry
+                    .map(|entry| entry.kind().label())
+                    .unwrap_or("Piel");
+                let mut message = format!("{kind} aplicado: {selected_name}");
                 if let Some(error) = save_error {
                     message.push_str(&format!(" (no se pudo guardar: {error})"));
                 }
                 self.mods_toast = Some((message, 4.0, ok));
-                log::info!("piel aplicada: {selected_name}");
+                log::info!("mod aplicado: {selected_name}");
             }
             Err(error) => {
                 self.mods_toast = Some((
@@ -932,6 +959,16 @@ impl App {
                 ));
             }
         }
+    }
+
+    fn open_appearance(&mut self) {
+        self.rebinding = None;
+        self.text_fields.blur();
+        self.refresh_mods();
+        self.menu_screen = MenuScreen::Appearance;
+        self.menu_clicked = false;
+        self.menu_cooldown = 0.0;
+        self.mods_scroll = 0.0;
     }
 
     fn open_minimap_editor(&mut self) {
@@ -1325,7 +1362,10 @@ impl App {
                     None
                 }
             }
-            MenuScreen::Play | MenuScreen::Mods | MenuScreen::MinimapEditor => None,
+            MenuScreen::Play
+            | MenuScreen::Mods
+            | MenuScreen::Appearance
+            | MenuScreen::MinimapEditor => None,
         }
     }
 
@@ -1424,7 +1464,7 @@ impl App {
                 }
                 _ => false,
             },
-            MenuScreen::Mods => match code {
+            MenuScreen::Mods | MenuScreen::Appearance => match code {
                 KeyCode::ArrowUp => {
                     self.mods_selected = self.mods_selected.saturating_sub(1);
                     true
@@ -1687,6 +1727,7 @@ impl App {
         let Some(renderer) = self.renderer.as_mut() else {
             return;
         };
+        renderer.preview_pose = self.mod_pose;
 
         // Ajustes usa un fondo oscuro opaco, también cuando se abre desde la
         // pausa: el overlay semitransparente anterior dependía del frame que
@@ -1695,11 +1736,31 @@ impl App {
         // mostrando la escena del juego.
         if matches!(
             self.menu_screen,
-            MenuScreen::Settings | MenuScreen::Mods | MenuScreen::MinimapEditor
+            MenuScreen::Settings
+                | MenuScreen::Mods
+                | MenuScreen::Appearance
+                | MenuScreen::MinimapEditor
         ) {
             renderer.draw_dark_background(&gl_window.gl, width, height);
         } else {
             renderer.draw_menu_background(&gl_window.gl, width, height, self.menu_time);
+        }
+
+        // El panel 3D se pinta antes que el HUD del menú. La vista previa del
+        // menú principal se puede arrastrar; APARIENCIA usa un panel grande.
+        if self.menu_screen == MenuScreen::Main {
+            renderer.draw_menu_preview(
+                &gl_window.gl,
+                width,
+                height,
+                self.menu_time,
+                self.mouse_pos,
+                self.menu_clicked,
+                self.mouse_left_down,
+                &mut self.settings,
+            );
+        } else if self.menu_screen == MenuScreen::Appearance {
+            renderer.draw_appearance_preview(&gl_window.gl, width, height, self.menu_time);
         }
 
         let mut editor_action = MinimapEditorAction::None;
@@ -1741,7 +1802,7 @@ impl App {
                 &mut self.minimap_editor,
             );
             MenuAction::None
-        } else if self.menu_screen == MenuScreen::Mods {
+        } else if matches!(self.menu_screen, MenuScreen::Mods | MenuScreen::Appearance) {
             let active_skin = self.active_skin.as_deref();
             let notice = self.mods_notice.as_deref();
             let toast = self
@@ -1760,6 +1821,7 @@ impl App {
                 active_skin,
                 notice,
                 toast,
+                self.menu_screen == MenuScreen::Appearance,
             );
             MenuAction::None
         } else {
@@ -1827,6 +1889,9 @@ impl App {
             }
             MenuAction::OpenMods => {
                 self.open_mods();
+            }
+            MenuAction::OpenAppearance => {
+                self.open_appearance();
             }
             MenuAction::OpenSettings => {
                 self.rebinding = None;
@@ -2341,6 +2406,29 @@ impl App {
                         self.camera_shake = 0.5;
                     }
                 }
+                ServerMsg::BlockChanged { min, max, material } => {
+                    let Some(material) = Material::from_name(&material) else {
+                        log::warn!("bloque de mod con material desconocido: {material}");
+                        continue;
+                    };
+                    self.world.blocks.push(Block::new(min, max, material));
+                    if let (Some(gl_window), Some(renderer)) =
+                        (self.gl_window.as_ref(), self.renderer.as_mut())
+                        && let Err(err) = renderer.replace_world(&gl_window.gl, &self.world)
+                    {
+                        log::error!("no se pudo reconstruir el mundo: {err}");
+                    }
+                }
+                ServerMsg::Teleport { id, pos } => {
+                    if Some(id) == my_id && !self.dead {
+                        self.player.position = pos;
+                        self.player.velocity = Vec3::ZERO;
+                        self.camera.position = self.player.eye_position();
+                        self.net_aligned = true;
+                        self.net_needs_realign = false;
+                        log::info!("teletransporte autoritativo a {pos:?}");
+                    }
+                }
                 ServerMsg::PlayerJoined { id, name, team } => {
                     if Some(id) == my_id {
                         self.push_notice(format!("CONECTADO COMO {name}"));
@@ -2665,6 +2753,87 @@ impl App {
         }
     }
 
+    /// Ejecuta el `mod.lua` activo una vez por frame. El estado es de solo
+    /// lectura para el script; el cliente únicamente acepta estética, cámara y
+    /// chat. Las acciones de mundo/teleport quedan reservadas al servidor.
+    fn update_mod_pose(&mut self, frame_dt: f32, crouch: f32) {
+        if self.mod_runtime.is_none() {
+            self.mod_pose = ModPose::default();
+            return;
+        }
+        let player_count = if self.net.is_some() {
+            (self.net_players.len() as u32).max(1)
+        } else {
+            1
+        };
+        let state = ModState {
+            time: self.anim_time as f64,
+            dt: frame_dt,
+            id: self.net.as_ref().and_then(|net| net.id()).unwrap_or(0),
+            name: self.my_name(),
+            position: self.player.position,
+            velocity: self.player.velocity,
+            yaw: self.camera.yaw,
+            pitch: self.camera.pitch,
+            health: self.player.health,
+            on_ground: self.player.on_ground,
+            walk: self.walk_amount,
+            crouch,
+            slide: self.slide_amount,
+            player_count,
+            blocks: Vec::new(),
+        };
+        let Some(runtime) = self.mod_runtime.as_mut() else {
+            return;
+        };
+
+        let pose = match runtime.animate(&state) {
+            Ok(pose) => pose.unwrap_or_default(),
+            Err(error) => {
+                log::error!("{error}");
+                ModPose::default()
+            }
+        };
+        let blink = match runtime.blink(&state) {
+            Ok(blink) => blink.unwrap_or(0.0),
+            Err(error) => {
+                log::error!("{error}");
+                0.0
+            }
+        };
+        let logs = runtime.take_logs();
+        let actions = runtime.take_actions();
+        self.mod_pose = pose;
+        self.mod_pose.blink = self.mod_pose.blink.max(blink).clamp(0.0, 1.0);
+
+        for log in logs {
+            match log.level {
+                sf_common::script::ScriptLogLevel::Error => {
+                    log::error!("[{}] {}", runtime.meta.name, log.message);
+                }
+                sf_common::script::ScriptLogLevel::Warn => {
+                    log::warn!("[{}] {}", runtime.meta.name, log.message);
+                }
+                sf_common::script::ScriptLogLevel::Info => {
+                    log::info!("[{}] {}", runtime.meta.name, log.message);
+                }
+            }
+        }
+        for action in actions {
+            match action {
+                ModAction::Chat(text) => {
+                    if let Some(net) = &self.net {
+                        net.send_chat(&text);
+                    } else {
+                        self.chat.push(ChatLine::system(format!("[mod] {text}")));
+                    }
+                }
+                // El cliente no puede alterar el mundo ni teletransportarse.
+                ModAction::SetBlock { .. } | ModAction::TeleportPlayer { .. } => {}
+            }
+        }
+    }
+
     fn render_frame(&mut self) {
         self.poll_lan_scan();
         let (frame_dt, info) = self.pump_time();
@@ -2753,6 +2922,9 @@ impl App {
         if self.app_state == AppState::Menu {
             self.menu_cooldown = (self.menu_cooldown - frame_dt).max(0.0);
             self.menu_time += frame_dt;
+            // La vista previa también es un `PlayerView`: el mod activo debe
+            // animarla (respiración, parpadeo) aunque no se esté jugando.
+            self.update_mod_pose(frame_dt, 0.0);
             self.render_menu();
             if let Some(gl_window) = &self.gl_window {
                 let _ = gl_window.swap_buffers();
@@ -2948,6 +3120,10 @@ impl App {
             / (PLAYER_EYE_HEIGHT - PLAYER_SNEAK_EYE_HEIGHT))
             .clamp(0.0, 1.0);
 
+        // Los hooks del mod ven el estado ya suavizado (paso, agachado,
+        // deslizamiento y cámara) y devuelven la pose de este frame.
+        self.update_mod_pose(frame_dt, crouch);
+
         // El cuerpo se desvía hacia la dirección real del movimiento: andando
         // de lado gira hacia ese lado y la cabeza (que sigue a la cámara)
         // compensa. Quieto vuelve a mirar hacia donde mira la cámara.
@@ -3084,6 +3260,7 @@ impl App {
             health: self.player.health,
             death,
             ragdoll: self.local_ragdoll.as_ref().map(|ragdoll| ragdoll.pose()),
+            mod_pose: self.mod_pose,
         };
 
         let (width, height) = self.size;
@@ -3171,6 +3348,7 @@ impl App {
                         .remote_ragdolls
                         .get(&p.id)
                         .map(|ragdoll| ragdoll.pose()),
+                    mod_pose: sf_common::lua::ModPose::default(),
                 }
             })
             .collect();
@@ -3184,11 +3362,24 @@ impl App {
             my_ping: self.stats.ping_ms,
             my_health: self.player.health,
         };
+        // La cámara del mod es solo de presentación: no modifica la mirada
+        // real del jugador ni se guarda en el estado de red.
+        let mut render_camera = self.camera;
+        let mod_camera = self.mod_pose.camera;
+        render_camera.yaw = wrap_yaw(render_camera.yaw + mod_camera.yaw);
+        render_camera.pitch = sf_common::math::clamp_pitch(render_camera.pitch + mod_camera.pitch);
+        render_camera.roll += mod_camera.roll;
+        render_camera.fov_y_deg = (render_camera.fov_y_deg + mod_camera.fov).clamp(20.0, 120.0);
+        if mod_camera.dist != 0.0 {
+            render_camera.position +=
+                look_dir(render_camera.yaw, render_camera.pitch) * mod_camera.dist;
+        }
+        renderer.preview_pose = self.mod_pose;
         renderer.frame_with_combat(
             &gl_window.gl,
             width,
             height,
-            &self.camera,
+            &render_camera,
             &view,
             &remote_views,
             &self.stats,
@@ -3203,6 +3394,7 @@ impl App {
             scoreboard,
             self.cinematic_amount,
             self.map_open,
+            self.view_mode.is_reverse(),
             &self.notices,
         );
 
@@ -3227,6 +3419,7 @@ impl App {
                 self.mouse_pos,
                 self.menu_clicked,
                 self.mouse_left_down,
+                self.view_mode.is_reverse(),
             );
             self.menu_clicked = false;
             match action {
@@ -3397,15 +3590,21 @@ impl ApplicationHandler for App {
             log::info!("renderizador software detectado");
         }
 
-        let loaded_skin = loader::load_selected(
+        let loader::LoadedSkin {
+            skin,
+            runtime,
+            active_id,
+            warning,
+        } = loader::load_selected(
             &gl_window.gl,
             &self.mod_catalog,
             self.settings.skin_mod.as_deref(),
         );
-        self.active_skin = loaded_skin.active_id;
-        self.mods_notice = loaded_skin.warning;
+        self.active_skin = active_id;
+        self.mod_runtime = runtime;
+        self.mods_notice = warning;
 
-        let renderer = match Renderer::new(&gl_window.gl, &self.world, loaded_skin.skin) {
+        let renderer = match Renderer::new(&gl_window.gl, &self.world, skin) {
             Ok(renderer) => renderer,
             Err(err) => {
                 self.graphics_failure(
@@ -3504,7 +3703,9 @@ impl ApplicationHandler for App {
                 {
                     self.settings_ui.scroll =
                         (self.settings_ui.scroll - lines as f32 * 34.0).max(0.0);
-                } else if self.app_state == AppState::Menu && self.menu_screen == MenuScreen::Mods {
+                } else if self.app_state == AppState::Menu
+                    && matches!(self.menu_screen, MenuScreen::Mods | MenuScreen::Appearance)
+                {
                     self.mods_scroll = (self.mods_scroll - lines as f32 * 42.0).max(0.0);
                 }
             }

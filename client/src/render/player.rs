@@ -17,9 +17,10 @@
 use std::mem::size_of;
 
 use bytemuck::{Pod, Zeroable};
-use glam::{Mat4, Vec3};
+use glam::{Mat3, Mat4, Vec3};
 use glow::HasContext;
 use sf_common::consts::PLAYER_HEIGHT;
+use sf_common::lua::ModPose;
 
 use super::gl::Shader;
 use super::skin::{self, Skin};
@@ -131,6 +132,9 @@ pub struct PlayerView {
     /// renderer ignora la pose rígida de muerte y dibuja cada parte con su
     /// matriz.
     pub ragdoll: Option<RagdollPose>,
+    /// Pose adicional calculada por un addon Lua (`mod.lua`). Sus rotaciones
+    /// se suman al rig normal y su parpadeo comprime los ojos.
+    pub mod_pose: ModPose,
 }
 
 /// Matrices de las seis partes de un ragdoll, ya en espacio de mundo. El orden
@@ -410,7 +414,19 @@ impl PlayerModel {
             }
 
             // root_model * rig * normalize * jerarquía de la parte.
-            let model = root * rig * custom.normalize * range.hierarchy;
+            let mut model = root * rig * custom.normalize;
+            if let Some(center) = range.blink_center {
+                let blink = view.mod_pose.blink.clamp(0.0, 1.0);
+                if blink > 0.001 {
+                    // Los párpados se cierran comprimiendo el rango de ojos
+                    // contra su centro; el resto de la cabeza no se mueve.
+                    let squash = 1.0 - 0.92 * blink;
+                    model *= Mat4::from_translation(center)
+                        * Mat4::from_scale(Vec3::new(1.0, squash, 1.0))
+                        * Mat4::from_translation(-center);
+                }
+            }
+            let model = model * range.hierarchy;
 
             unsafe {
                 gl.uniform_matrix_4_f32_slice(Some(&self.u_model), false, &model.to_cols_array());
@@ -513,38 +529,60 @@ impl PlayerModel {
                 // Primera persona con modelo custom: dibujar el brazo derecho
                 // como viewmodel anclado a la cámara.
                 if let Some(hand) = &custom.hand {
-                    // La pata se ancla delante y a la derecha de la cámara, y
-                    // el brazo entra desde fuera de pantalla. El eje real del
-                    // brazo (calculado por PCA) se alinea con una diagonal
-                    // estable, así el viewmodel no depende de la postura que
-                    // tenga el brazo en el modelo de Modelbench.
+                    // La pata se ancla delante y a la derecha de la cámara, a
+                    // la misma altura que la mano procedural. El eje real del
+                    // brazo (calculado por PCA) se lleva a una diagonal estable
+                    // y el frente de la pata mira a la cámara: así se ve el lado
+                    // ancho del modelo y no un canto fino.
                     let shoulder = custom.pivots[skin::atlas::RigJoint::RightArm.index()];
                     let length = (hand.paw - shoulder).dot(hand.axis).abs().max(MODEL_SCALE);
                     let target = Vec3::new(-0.58, 0.50, -0.64).normalize();
-                    let paw_target = Vec3::new(0.64, -0.46, -1.05) + (pos - HAND_BASE_POS) * 0.8;
+                    // Se reutiliza el mismo desplazamiento que la mano
+                    // procedural (bobbing, agacharse, golpe, cine y muerte)
+                    // para que ambas se muevan igual.
+                    let paw_target = Vec3::new(0.64, -0.46, -1.05) + (pos - HAND_BASE_POS);
                     let axis = hand.axis.normalize();
-                    let align = Mat4::from_quat(glam::Quat::from_rotation_arc(axis, target));
-                    // El giro se aplica sobre el eje real del brazo, antes de
-                    // alinearlo, para que la pata ruede sobre su propio eje.
-                    let roll = Mat4::from_axis_angle(axis, 25.0_f32.to_radians());
-                    // El brazo se escala por su longitud real para que todos
-                    // los mods ocupen un tamaño parecido en pantalla. Solo se
-                    // enseña el antebrazo: el hombro queda fuera del encuadre.
-                    let scale = (0.55 / length).clamp(MODEL_SCALE * 0.65, MODEL_SCALE * 1.2);
+
+                    // Base ortonormal del brazo en el modelo: Y = eje del
+                    // brazo, Z = frente de la pata.
+                    let z_src = (Vec3::Z - axis * axis.z).normalize_or_zero();
+                    let x_src = axis.cross(z_src).normalize_or_zero();
+                    // Base destino en cámara: Y = diagonal del viewmodel,
+                    // Z = hacia la cámara (el frente de la pata se ve de lleno).
+                    let z_dst = (Vec3::Z - target * target.z).normalize_or_zero();
+                    let x_dst = target.cross(z_dst).normalize_or_zero();
+                    let align = Mat4::from_mat3(
+                        Mat3::from_cols(x_dst, target, z_dst)
+                            * Mat3::from_cols(x_src, axis, z_src).transpose(),
+                    );
+                    // Un pequeño giro sobre el eje del brazo asienta la pata
+                    // en diagonal, sin cambiar hacia dónde apunta.
+                    let orient = Mat4::from_axis_angle(target, 18.0_f32.to_radians()) * align;
+                    // La longitud se escala con el brazo real, pero el grosor
+                    // se engorda aparte: los brazos de los modelos custom
+                    // suelen ser mucho más finos que la caja procedural. Así la
+                    // pata conserva volumen (~20% menos que la default) sin
+                    // alargar el viewmodel fuera de pantalla.
+                    let length_scale =
+                        (0.46 / length).clamp(MODEL_SCALE * 0.55, MODEL_SCALE * 0.95);
+                    let thick_scale = length_scale * 3.0;
+                    let basis_src = Mat3::from_cols(x_src, axis, z_src);
+                    let section_scale = basis_src
+                        * Mat3::from_diagonal(Vec3::new(thick_scale, length_scale, thick_scale))
+                        * basis_src.transpose();
                     let anim = Mat4::from_rotation_x(
                         -0.06 * bounce
-                            + 0.55 * melee_pitch
+                            + 0.65 * melee_pitch
                             + 0.55 * death_pitch
                             + self.hand_sway.y * 0.006,
                     ) * Mat4::from_rotation_y(-self.hand_sway.x * 0.006)
                         * Mat4::from_rotation_z(
-                            0.06 * sway + 0.45 * melee_roll + 0.45 * death_roll,
+                            0.06 * sway + 0.65 * melee_roll + 0.45 * death_roll,
                         );
                     let local = Mat4::from_translation(paw_target)
                         * anim
-                        * align
-                        * roll
-                        * Mat4::from_scale(Vec3::splat(scale))
+                        * orient
+                        * Mat4::from_mat3(section_scale)
                         * Mat4::from_translation(-hand.paw);
                     let world =
                         camera.view_matrix().inverse() * local * custom.normalize * hand.hierarchy;
@@ -593,11 +631,13 @@ impl PlayerModel {
         // quedar tumbado. La cámara no depende de esto: es solo la pose.
         let death = view.death.clamp(0.0, 1.0);
         let death_lift = Vec3::Y * (0.08 * death);
-        Mat4::from_translation(view.feet - drop + step_bob + death_lift)
+        let offset = view.mod_pose.offset;
+        let scale = MODEL_SCALE * view.mod_pose.scale.clamp(0.2, 4.0);
+        Mat4::from_translation(view.feet + offset - drop + step_bob + death_lift)
             * Mat4::from_rotation_y(view.body_yaw_deg.to_radians())
             * Mat4::from_rotation_x(-1.35 * death)
             * Mat4::from_rotation_z(0.28 * death)
-            * Mat4::from_scale(Vec3::splat(MODEL_SCALE))
+            * Mat4::from_scale(Vec3::splat(scale))
     }
 
     unsafe fn begin(&self, gl: &glow::Context, view_projection: &Mat4) {
@@ -647,6 +687,18 @@ impl PlayerModel {
 }
 
 impl PlayerView {
+    /// Rotación extra de un hueso pedida por un addon. Se compone después del
+    /// rig normal, así que un valor cero deja la animación intacta.
+    fn mod_rotation(&self, joint: skin::atlas::RigJoint) -> Mat4 {
+        let rotation = self.mod_pose.bones[joint.index()] * (std::f32::consts::PI / 180.0);
+        if rotation == Vec3::ZERO {
+            return Mat4::IDENTITY;
+        }
+        Mat4::from_rotation_y(rotation.y)
+            * Mat4::from_rotation_x(rotation.x)
+            * Mat4::from_rotation_z(rotation.z)
+    }
+
     /// Rotación de una articulación para el modelo custom, sin traslaciones.
     /// Las traslaciones las aporta el pivote real de cada parte.
     pub(crate) fn rig_rotation(&self, joint: skin::atlas::RigJoint, time: f32) -> Mat4 {
@@ -669,7 +721,7 @@ impl PlayerView {
         let head_yaw = sf_common::math::wrap_yaw(self.yaw_deg - self.body_yaw_deg).to_radians();
         let head_pitch = self.pitch_deg.to_radians() * 0.3 + 0.7 * crouch;
 
-        match joint {
+        let base = match joint {
             RigJoint::Body => {
                 Mat4::from_rotation_y(-swing * 0.14 + punch * 0.12 + sway)
                     * Mat4::from_rotation_x(lean + 0.03 * bounce * walk)
@@ -701,7 +753,8 @@ impl PlayerView {
                 Mat4::from_rotation_x(-swing * 1.12 + 1.05 * slide + 0.32 * crouch + 0.22 * rising)
                     * Mat4::from_rotation_z(-0.035 * stride * walk)
             }
-        }
+        };
+        base * self.mod_rotation(joint)
     }
 
     /// Matriz local de cada parte en píxeles de modelo (antes de escala/raíz).
@@ -739,7 +792,7 @@ impl PlayerView {
         // movimiento: la diferencia se compensa girando solo el cuello.
         let head_yaw = sf_common::math::wrap_yaw(self.yaw_deg - self.body_yaw_deg).to_radians();
 
-        match part {
+        let base = match part {
             Part::Head => {
                 let pitch = self.pitch_deg.to_radians() * 0.3 + 0.7 * crouch;
                 torso
@@ -782,7 +835,16 @@ impl PlayerView {
                 Mat4::from_rotation_x(-swing * 1.12 + 1.05 * slide + 0.32 * crouch + 0.22 * rising)
                     * Mat4::from_rotation_z(-0.035 * stride * walk),
             ),
-        }
+        };
+        let joint = match part {
+            Part::Head => skin::atlas::RigJoint::Head,
+            Part::Body => skin::atlas::RigJoint::Body,
+            Part::RightArm => skin::atlas::RigJoint::RightArm,
+            Part::LeftArm => skin::atlas::RigJoint::LeftArm,
+            Part::RightLeg => skin::atlas::RigJoint::RightLeg,
+            Part::LeftLeg => skin::atlas::RigJoint::LeftLeg,
+        };
+        base * self.mod_rotation(joint)
     }
 }
 

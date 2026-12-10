@@ -257,7 +257,11 @@ impl SettingsCategory {
                 SettingId::MouseSensitivity,
                 SettingId::Fullscreen,
             ],
-            SettingsCategory::Video => &[SettingId::Fov, SettingId::MinimapPosition],
+            SettingsCategory::Video => &[
+                SettingId::Fov,
+                SettingId::ShowFps,
+                SettingId::MinimapPosition,
+            ],
             SettingsCategory::Audio => &[
                 SettingId::MasterVolume,
                 SettingId::MusicVolume,
@@ -286,6 +290,7 @@ pub enum SettingId {
     MouseSensitivity,
     Fullscreen,
     Fov,
+    ShowFps,
     MinimapPosition,
     MasterVolume,
     MusicVolume,
@@ -321,6 +326,7 @@ impl SettingId {
             SettingId::MouseSensitivity => "Sensibilidad",
             SettingId::Fullscreen => "Pantalla completa",
             SettingId::Fov => "Campo de visión",
+            SettingId::ShowFps => "Mostrar FPS",
             SettingId::MinimapPosition => "CONFIGURAR POSICIÓN DE MINIMAPA",
             SettingId::MasterVolume => "Volumen general",
             SettingId::MusicVolume => "VOLUMEN DE MÚSICA",
@@ -342,6 +348,7 @@ impl SettingId {
             SettingId::MouseSensitivity => "Velocidad del ratón",
             SettingId::Fullscreen => "Sin bordes (F11)",
             SettingId::Fov => "Campo de visión vertical",
+            SettingId::ShowFps => "Contador de FPS arriba a la izquierda",
             SettingId::MinimapPosition => {
                 "MUEVE EL MINIMAPA EN EL LUGAR QUE MAS TE RESULTE CÓMODO."
             }
@@ -369,9 +376,10 @@ impl SettingId {
             | SettingId::VoiceVolume
             | SettingId::VoiceThreshold
             | SettingId::MicVolume => SettingKind::Slider,
-            SettingId::Fullscreen | SettingId::VoiceEnabled | SettingId::VoicePositional => {
-                SettingKind::Toggle
-            }
+            SettingId::Fullscreen
+            | SettingId::ShowFps
+            | SettingId::VoiceEnabled
+            | SettingId::VoicePositional => SettingKind::Toggle,
             SettingId::MinimapPosition => SettingKind::Action,
             SettingId::VoiceMode => SettingKind::Choice,
             SettingId::VoiceInput => SettingKind::InputDevice,
@@ -393,6 +401,8 @@ pub struct Settings {
     pub player_name: String,
     pub mouse_sensitivity: f32,
     pub fov: f32,
+    /// Contador de FPS en la esquina superior izquierda.
+    pub show_fps: bool,
     pub minimap_x: f32,
     pub minimap_y: f32,
     /// Volumen general (incluye voz, música y efectos).
@@ -419,6 +429,10 @@ pub struct Settings {
     /// - `Some("")`: piel procedimental, sin mods.
     /// - `Some(id)`: ese mod.
     pub skin_mod: Option<String>,
+    /// Centro de la vista previa del jugador en el menú principal, en
+    /// fracciones de pantalla (0..1). Se puede arrastrar con el ratón.
+    pub menu_preview_x: f32,
+    pub menu_preview_y: f32,
     /// Pantalla completa sin bordes. Se aplica al cambiar el ajuste y al
     /// arrancar; F11 sigue funcionando como atajo.
     pub fullscreen: bool,
@@ -432,6 +446,7 @@ impl Default for Settings {
             player_name: "Jugador".to_string(),
             mouse_sensitivity: 0.095,
             fov: 75.0,
+            show_fps: true,
             minimap_x: 0.85,
             minimap_y: 0.15,
             master_volume: 1.0,
@@ -446,6 +461,8 @@ impl Default for Settings {
             voice_positional: true,
             recent_server: String::new(),
             skin_mod: None,
+            menu_preview_x: 0.81,
+            menu_preview_y: 0.60,
             fullscreen: false,
             keys: KeyBindings::default(),
         }
@@ -475,6 +492,10 @@ impl Settings {
         self.fov = finite_or(self.fov, defaults.fov).clamp(60.0, 110.0);
         self.minimap_x = finite_or(self.minimap_x, defaults.minimap_x).clamp(0.0, 1.0);
         self.minimap_y = finite_or(self.minimap_y, defaults.minimap_y).clamp(0.0, 1.0);
+        self.menu_preview_x =
+            finite_or(self.menu_preview_x, defaults.menu_preview_x).clamp(0.0, 1.0);
+        self.menu_preview_y =
+            finite_or(self.menu_preview_y, defaults.menu_preview_y).clamp(0.0, 1.0);
         self.master_volume = finite_or(self.master_volume, defaults.master_volume).clamp(0.0, 1.0);
         self.music_volume = finite_or(self.music_volume, defaults.music_volume).clamp(0.0, 1.0);
         self.voice_volume = finite_or(self.voice_volume, defaults.voice_volume).clamp(0.0, 1.0);
@@ -515,6 +536,7 @@ impl Settings {
                 self.voice_threshold = (self.voice_threshold + sign * 0.05).clamp(0.0, 1.0);
             }
             SettingId::Fullscreen => self.fullscreen = !self.fullscreen,
+            SettingId::ShowFps => self.show_fps = !self.show_fps,
             SettingId::VoiceEnabled => self.voice_enabled = !self.voice_enabled,
             SettingId::VoicePositional => self.voice_positional = !self.voice_positional,
             SettingId::VoiceMode => {
@@ -574,6 +596,7 @@ impl Settings {
             SettingId::MicVolume => format!("{:.0}%", self.mic_volume * 100.0),
             SettingId::VoiceThreshold => format!("{:.0}%", self.voice_threshold * 100.0),
             SettingId::Fullscreen => yes_no(self.fullscreen),
+            SettingId::ShowFps => yes_no(self.show_fps),
             SettingId::VoiceEnabled => yes_no(self.voice_enabled),
             SettingId::VoicePositional => yes_no(self.voice_positional),
             SettingId::VoiceMode => self.voice_mode.label().to_string(),

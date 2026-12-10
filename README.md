@@ -63,16 +63,15 @@ nombre, ping, K/D, estado y equipo de cada uno.
 
 ### Build Windows
 
-Hay cuatro paquetes, separados por arquitectura y compatibilidad:
+Windows 8.1 es el mínimo soportado, en 64 y 32 bits. Se publican dos paquetes;
+ambos incluyen chat de voz y música:
 
 | Paquete | Sistema | Chat de voz | Música |
 |---|---|---|---|
-| `strike-fire-windows-x86_64.zip` | Windows 10/11 de 64 bits | Sí | Sí |
-| `strike-fire-windows-x86.zip` | Windows 10 de 32 bits | Sí | Sí |
-| `strike-fire-windows7-x86_64.zip` | Windows 7 SP1+ de 64 bits | No | No |
-| `strike-fire-windows7-x86.zip` | Windows 7 SP1+ de 32 bits | No | No |
+| `strike-fire-windows-x86_64.zip` | Windows 8.1/10/11 de 64 bits | Sí | Sí |
+| `strike-fire-windows-x86.zip` | Windows 8.1/10 de 32 bits | Sí | Sí |
 
-Build estándar (Windows 8+; con voz y música):
+Build (Windows 8.1+; con voz y música):
 
 ```bash
 rustup target add i686-pc-windows-gnu   # solo para el build de 32 bits
@@ -80,38 +79,28 @@ cargo build --release --target x86_64-pc-windows-gnu -p sf-client -p sf-server
 cargo build --release --target i686-pc-windows-gnu -p sf-client -p sf-server
 ```
 
-Build para Windows 7 SP1 (sin chat de voz ni música):
-
-```bash
-rustup toolchain install nightly --component rust-src
-
-# 64 bits
-CC_x86_64_win7_windows_gnu=x86_64-w64-mingw32-gcc \
-AR_x86_64_win7_windows_gnu=x86_64-w64-mingw32-ar \
-CARGO_TARGET_X86_64_WIN7_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc \
-cargo +nightly build --release -Z build-std=std \
-  --target x86_64-win7-windows-gnu -p sf-client -p sf-server
-
-# 32 bits
-CC_i686_win7_windows_gnu=i686-w64-mingw32-gcc \
-AR_i686_win7_windows_gnu=i686-w64-mingw32-ar \
-CARGO_TARGET_I686_WIN7_WINDOWS_GNU_LINKER=i686-w64-mingw32-gcc \
-cargo +nightly build --release -Z build-std=std \
-  --target i686-win7-windows-gnu -p sf-client -p sf-server
-```
-
 El cliente es un ejecutable GUI con icono propio y guarda sus logs en
 `sf-client.log`. Los binarios quedan en `target/<target>/release/` y los
 paquetes en `target/windows-dist/`.
 
-El build estándar usa el `std` de Rust estable y enlaza APIs de Windows 8+;
-no arranca en Windows 7. El build `win7` usa los targets tier 3
-`x86_64-win7-windows-gnu` / `i686-win7-windows-gnu`, que evitan esas APIs y
-compilan `client/src/voice_win7.rs` y `client/src/music_win7.rs` en lugar de
-`cpal`/`rodio`: el chat de voz y la música no están disponibles, pero el resto
-del juego funciona igual. Requiere Windows 7 SP1 y el Universal C Runtime
-(KB2999226), que suele venir con Windows Update. También funciona en Windows
-8/8.1/10/11 (32 bits solo hasta Windows 10).
+El build usa el `std` de Rust estable y enlaza APIs de Windows 8+; no arranca
+en Windows 7, que ya no se distribuye. Windows 8.1 necesita el Universal C
+Runtime (KB2999226), disponible por Windows Update. El build de 32 bits se
+limita a Windows 8.1/10 porque Windows 11 no tiene edición de 32 bits.
+
+### Gráficos y DirectX 9.0c
+
+El renderer usa **OpenGL 2.1 + GLSL 1.20** a través de `glutin`/`glow`; no hay
+backend Direct3D. En Windows 8.1 el driver de una GPU DirectX 9.0c suele
+exponer OpenGL 2.1, y ese es el camino soportado. Para equipos sin un driver
+OpenGL utilizable se incluye el fallback de Mesa3D llvmpipe descrito abajo.
+
+Se descarta ANGLE como ruta DirectX 9: su backend D3D9 fue retirado y el
+backend actual (D3D11 con feature level 9.3) exige drivers WDDM/D3D11, que no
+existen en hardware DX9.0c puro. Si en el futuro hace falta garantizar el
+funcionamiento en esas GPUs sin OpenGL 2.1, la solución sería un backend D3D9
+nativo en `client/src/render`, no ANGLE. Por ahora la decisión es mantener
+OpenGL 2.1 como API gráfica y usar Mesa llvmpipe como red de seguridad.
 
 ### OpenGL software en Windows
 
@@ -119,8 +108,7 @@ Windows solo garantiza OpenGL 1.1 por GDI, insuficiente para GLSL 120. Para que
 **Ejecutar por Software** funcione de verdad, el paquete debe incluir Mesa3D:
 
 1. Descarga un build de Mesa3D para Windows (por ejemplo, *mesa-dist-win* de
-   pal1000) y elige la carpeta `x64` o `x86` según el paquete. Para el paquete
-   de Windows 7 usa una versión de Mesa que todavía soporte Windows 7 SP1.
+   pal1000) y elige la carpeta `x64` o `x86` según el paquete.
 2. Copia sus DLLs (como mínimo `opengl32.dll` y sus dependencias) a
    `target/windows-dist/software/`, junto a `sf-client.exe`. No las añadas al
    repositorio: `software/` está ignorado por Git.
@@ -263,8 +251,6 @@ pista que reproducir.
 - API preparada para el futuro puente cliente→scripts/mods:
   `MusicPlayer::play_file(ruta, bucle)` y `MusicPlayer::stop()`. La ganancia se
   aplica en un único punto, así que cualquier pista nueva hereda el ajuste.
-- En el build de Windows 7 se usa un stub silencioso (`music_win7.rs`) para no
-  depender de `cpal`/`rodio`, igual que ocurre con la voz.
 
 ## Scripts Lua
 
@@ -331,19 +317,20 @@ Dentro de `common/src`:
 - `chat.rs`, `script.rs`, `voice.rs`, `lua.rs` — chat compartido, puente de
   logs Lua, constantes de voz y runtime Lua.
 
-## Pieles personalizadas (mods)
+## Mods: pieles y addons
 
-El cliente puede cargar pieles de jugador como mods desde la carpeta `mods/`.
-Cada mod es un subdirectorio de `mods/` que contiene un archivo `skin.json`
-que nombra el modelo (`.mimodel` de Modelbench) y sus texturas. La piel activa
-se elige desde la pantalla **MODS** del menú principal.
+Un mod es un subdirectorio de `mods/`. Su manifiesto principal es `mod.lua`,
+que declara metadatos, tipo (`skin`, `addon` o `both`), permisos y hooks de
+comportamiento. Los mods antiguos con `skin.json` siguen funcionando como
+pieles sin scripts. El mod activo se elige desde **MODS** o **APARIENCIA** en
+el menú principal.
 
-### Formato de un mod de piel
+### Formato de un mod
 
 ```
 mods/<nombre-del-mod>/
-  skin.json          # manifiesto del mod
-  modelo.mimodel     # geometría del modelo (Modelbench)
+  mod.lua            # manifiesto + comportamiento (recomendado)
+  modelo.mimodel     # geometría del modelo (Modelbench, solo pieles)
   textura.png        # atlas de texturas del cuerpo
   ojos.png           # textura de ojos (opcional)
   boca.png           # textura de boca (opcional)
@@ -351,7 +338,68 @@ mods/<nombre-del-mod>/
   cejas.png          # textura de cejas (opcional)
 ```
 
-#### `skin.json`
+#### `mod.lua`
+
+```lua
+mod = {
+    id = "mi_mod",
+    name = "Mi mod",
+    description = "Piel con respiración y parpadeo.",
+    version = "1.0.0",
+    author = "tu-nombre",
+    license = "MIT",
+    kind = "both",              -- "skin" | "addon" | "both"
+    model = "modelo.mimodel",
+    texture = "textura.png",
+    texture_size = { 128, 128 },
+    face_textures = { ["ojos.png"] = "ojos" },
+    permissions = { "skin.animate", "skin.blink", "camera", "player.read" },
+    client = true,
+    server = false,
+}
+
+function mod.on_animate(state)
+    local t = state.time
+    return {
+        bones = {
+            head = { x = math.sin(t * 1.3) * 0.7 },
+            left_arm = { x = math.sin(t * 1.1) * 0.8 },
+        },
+    }
+end
+
+function mod.on_blink(state)
+    local t = state.time % 4.2
+    if t < 0.16 then return math.sin(t / 0.16 * math.pi) end
+    return 0.0
+end
+```
+
+`mod.lua` puede definir la tabla global `mod` o devolver una tabla. Los hooks
+disponibles son:
+
+- `on_animate(state)` y `on_camera(state)` → devuelven una tabla con `bones`,
+  `offset`, `scale`, `blink` y/o `camera`.
+- `on_blink(state)` → número 0..1 (0 = ojos abiertos, 1 = cerrados). El
+  parpadeo comprime verticalmente la geometría de las texturas cuyo nombre
+  contiene `ojo`/`eye`.
+- `on_server_start(state)` y `on_server_tick(state)` → solo se ejecutan en el
+  servidor. El estado incluye `player` (id, nombre, posición, velocidad,
+  guiñada, pitch, vida) y `world` (tiempo, jugadores y bloques).
+
+Utilidades del puente: `sf.log`, `sf.chat`, `sf.vec3`, `sf.clamp`, `sf.lerp`,
+`sf.round` y `sf.math.*`. Para la piel: `sf.skin.bone(nombre, {x,y,z})`,
+`sf.skin.offset(vec)`, `sf.skin.scale(n)` y `sf.skin.blink(n)`. Para la cámara:
+`sf.camera.set{...}`, `sf.camera.yaw/pitch/roll/fov/dist`. En el servidor,
+`sf.world.set_block(x, y, z, material)` y `sf.player.teleport(x, y, z)` solo
+funcionan con los permisos `world.write` y `player.write`; el servidor valida
+materiales, tamaños y coordenadas antes de difundir el cambio. El cliente
+nunca puede modificar el mundo: sus acciones de escritura se descartan.
+
+#### `skin.json` (compatibilidad)
+
+Los mods antiguos pueden seguir usando `skin.json`; se cargan igual que antes,
+sin hooks. Si existe `mod.lua`, tiene prioridad.
 
 ```json
 {
@@ -385,7 +433,8 @@ mods/<nombre-del-mod>/
 1. Al arrancar, el cliente escanea `mods/` y carga la piel guardada en
    `settings.json` (`skin_mod`). Si el campo no existe (ajustes antiguos), se
    mantiene el comportamiento anterior: se carga el primer mod válido.
-2. La pantalla **MODS** del menú principal permite elegir la piel:
+2. Las pantallas **MODS** y **APARIENCIA** permiten elegir la piel o addon;
+   APARIENCIA muestra una vista previa 3D grande con el mod aplicado:
    - Lista todos los mods encontrados, incluidos los inválidos, con el motivo
      del fallo. Solo los válidos se pueden aplicar.
    - La piel activa se marca `ACTIVA`; la fila seleccionada se confirma con
@@ -405,7 +454,8 @@ mods/<nombre-del-mod>/
    en geometría de vértices con UVs mapeados a un atlas combinado.
 6. El modelo se anima con el mismo rig de seis partes (cabeza, torso, brazos,
    piernas) que la piel por defecto: marcha, agachado, deslizamiento y muerte
-   funcionan igual.
+   funcionan igual. Los hooks de `mod.lua` suman rotaciones y aplican
+   desplazamiento, escala, cámara y parpadeo encima de esa animación.
 7. Las áreas transparentes (orejas, ojos, etc.) se descartan con `alpha test`
    (`discard` si alpha < 0.5).
 

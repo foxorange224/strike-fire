@@ -44,7 +44,7 @@ impl Team {
     pub fn for_player(id: u32, teams: bool) -> Self {
         if !teams {
             Team::None
-        } else if id % 2 == 0 {
+        } else if id.is_multiple_of(2) {
             Team::Red
         } else {
             Team::Blue
@@ -195,6 +195,18 @@ pub enum ServerMsg {
         from: u32,
         seq: u32,
         data: Vec<u8>,
+    },
+    /// Un mod autoritativo del servidor cambió un bloque. El cliente aplica
+    /// el mismo cambio antes de reconstruir la malla del mundo.
+    BlockChanged {
+        min: glam::Vec3,
+        max: glam::Vec3,
+        material: String,
+    },
+    /// Teletransporte autoritativo pedido por un mod del servidor.
+    Teleport {
+        id: u32,
+        pos: glam::Vec3,
     },
 }
 

@@ -88,6 +88,9 @@ pub struct CustomRange {
     pub hierarchy: Mat4,
     /// Articulaciones desde la raíz hasta la más cercana a esta parte.
     pub rig: Vec<RigJoint>,
+    /// Centro del rango en espacio normalizado si la textura es de ojos. El
+    /// renderer lo usa para comprimir los párpados al parpadear.
+    pub blink_center: Option<Vec3>,
 }
 
 /// Información del brazo derecho para el viewmodel en primera persona.
@@ -238,6 +241,13 @@ pub fn create_atlas(
 /// Busca una textura del atlas por nombre.
 fn find_texture<'a>(atlas: &'a Atlas, name: &str) -> Option<&'a AtlasTexture> {
     atlas.textures.iter().find(|t| t.name == name)
+}
+
+/// ¿La textura corresponde a los ojos? Los mods usan nombres como `ojos.png`
+/// o `eyes.png`; el parpadeo solo se aplica a esos rangos.
+fn is_eye_texture(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name.contains("ojo") || name.contains("eye")
 }
 
 /// Calcula el eje principal de un conjunto de puntos (iteración de potencia)
@@ -520,18 +530,32 @@ pub fn generate_geometry(model: &Mimodel, atlas: &Atlas) -> Result<GeometryResul
 
         let part_texture = part.texture.as_deref().unwrap_or(parent_texture);
         let first = vertices.len();
+        let mut blink = false;
         for shape in &part.shapes {
             let tex = resolve_texture(shape, part_texture, model, atlas);
+            blink |= is_eye_texture(&tex.name);
             push_shape_vertices(shape, tex, atlas, vertices)?;
         }
+        blink |= is_eye_texture(part_texture);
         let count = vertices.len() - first;
 
         if count > 0 {
+            let blink_center = if blink {
+                let matrix = normalize * info.hierarchy;
+                let mut sum = Vec3::ZERO;
+                for vertex in &vertices[first..first + count] {
+                    sum += matrix.transform_point3(Vec3::from_array(vertex.pos));
+                }
+                Some(sum / count as f32)
+            } else {
+                None
+            };
             ranges.push(CustomRange {
                 first,
                 count,
                 hierarchy: info.hierarchy,
                 rig: info.rig.clone(),
+                blink_center,
             });
 
             if info.introduces == Some(RigJoint::RightArm) {

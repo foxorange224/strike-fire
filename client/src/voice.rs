@@ -495,7 +495,11 @@ impl VoiceChat {
 
     /// Decodifica y encola un paquete de voz recibido.
     pub fn push_frame(&mut self, from: u32, _seq: u32, data: &[u8]) {
-        if !self.enabled || data.is_empty() || data.len() > MAX_VOICE_BYTES || data.len() % 2 != 0 {
+        if !self.enabled
+            || data.is_empty()
+            || data.len() > MAX_VOICE_BYTES
+            || !data.len().is_multiple_of(2)
+        {
             return;
         }
         let samples: Vec<f32> = data

@@ -34,6 +34,26 @@ impl Material {
             Material::Metal => [0.46, 0.56, 0.66],
         }
     }
+
+    /// Nombre estable que usan los scripts y el protocolo de red.
+    pub fn name(self) -> &'static str {
+        match self {
+            Material::Grass => "grass",
+            Material::Stone => "stone",
+            Material::Metal => "metal",
+        }
+    }
+
+    /// Convierte el nombre de un script en material. Acepta el nombre inglés
+    /// y el español para que los mods sean cómodos de escribir.
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "grass" | "hierba" | "césped" | "cesped" => Some(Material::Grass),
+            "stone" | "piedra" => Some(Material::Stone),
+            "metal" => Some(Material::Metal),
+            _ => None,
+        }
+    }
 }
 
 /// Caja alineada a los ejes. Es la unidad de colisión del mundo (Paso 3) y de

@@ -5,15 +5,18 @@ use sf_common::chat::{ChatCommand, ChatLine, ServerAction, parse_command, saniti
 use sf_common::combat::{HitZone, closest_zone, raycast_player};
 use sf_common::consts::{PROTOCOL_VERSION, TICK_HZ};
 use sf_common::grenade::Grenade;
+use sf_common::lua::{LuaModMeta, ModAction, ModHost, ModRuntime, ModState};
 use sf_common::nickname::sanitize_nickname;
 use sf_common::physics::MovementFlags;
 use sf_common::protocol::{
     ClientMsg, DeathInfo, PlayerState as NetPlayerState, ServerMsg, Snapshot, Team,
 };
+use sf_common::script::ScriptLog;
 use sf_common::tick::{FixedStepper, StepInfo};
 use sf_common::tuning::{MELEE_COOLDOWN_SECS, MELEE_DAMAGE, MELEE_RANGE};
-use sf_common::world::World;
+use sf_common::world::{Block, Material, World};
 use std::net::{SocketAddr, UdpSocket};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 /// Cómo termina el bucle principal. `Restart` hace que `main` vuelva a
@@ -57,6 +60,155 @@ fn send_chat(socket: &UdpSocket, addr: SocketAddr, line: ChatLine) {
     send_msg(socket, addr, &ServerMsg::Chat { line });
 }
 
+/// Busca `mods/` junto al ejecutable o en el directorio de trabajo, igual que
+/// el cliente: así el servidor lanzado desde el repo encuentra los mismos mods.
+fn find_mods_dir() -> Option<PathBuf> {
+    let exe_mods = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|p| p.join("mods")));
+    let cwd_mods = std::env::current_dir().ok().map(|p| p.join("mods"));
+    exe_mods.into_iter().chain(cwd_mods).find(|p| p.is_dir())
+}
+
+/// Carga los mods que declaran `server = true` con `ModHost::Server`. Un mod de
+/// solo cliente se ignora en silencio; los manifiestos rotos se devuelven como
+/// logs para mostrarlos en el chat de los clientes.
+fn load_server_mods() -> (Vec<ModRuntime>, Vec<ScriptLog>) {
+    let mut runtimes = Vec::new();
+    let mut logs = Vec::new();
+    let Some(dir) = find_mods_dir() else {
+        return (runtimes, logs);
+    };
+    let Ok(read_dir) = std::fs::read_dir(&dir) else {
+        logs.push(ScriptLog::error(
+            "mod.lua",
+            format!("no se pudo leer {}", dir.display()),
+        ));
+        return (runtimes, logs);
+    };
+    let mut paths: Vec<PathBuf> = read_dir
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .filter(|path| path.is_dir() && path.join(sf_common::lua::MOD_FILE).is_file())
+        .collect();
+    paths.sort();
+    for path in paths {
+        let meta = match LuaModMeta::read(&path) {
+            Ok(meta) => meta,
+            Err(error) => {
+                logs.push(ScriptLog::error(
+                    path.display().to_string(),
+                    format!("mod.lua inválido: {error}"),
+                ));
+                continue;
+            }
+        };
+        if !meta.server {
+            continue;
+        }
+        match ModRuntime::load(&path, ModHost::Server) {
+            Ok(runtime) => {
+                log::info!("mod de servidor cargado: {}", runtime.meta.name);
+                runtimes.push(runtime);
+            }
+            Err(error) => {
+                log::warn!("mod '{}' no cargado: {error}", meta.name);
+                logs.push(ScriptLog::error(
+                    path.join(sf_common::lua::MOD_FILE).display().to_string(),
+                    error,
+                ));
+            }
+        }
+    }
+    (runtimes, logs)
+}
+
+/// Construye el estado que ven los hooks de servidor para cada jugador vivo.
+fn mod_state_for(session: &crate::session::Session, tick: u64, player_count: u32) -> ModState {
+    ModState {
+        time: tick as f64 / TICK_HZ as f64,
+        dt: 1.0 / TICK_HZ as f32,
+        id: session.id,
+        name: session.name.clone(),
+        position: session.state.position,
+        velocity: session.state.velocity,
+        yaw: session.input.yaw,
+        pitch: session.input.pitch,
+        health: session.state.health,
+        on_ground: session.state.on_ground,
+        walk: (session.state.horizontal_speed() / sf_common::tuning::WALK_SPEED).clamp(0.0, 1.35),
+        crouch: if session.state.sneaking { 1.0 } else { 0.0 },
+        slide: if session.state.sliding { 1.0 } else { 0.0 },
+        player_count,
+        blocks: Vec::new(),
+    }
+}
+
+/// Aplica las acciones que un mod autoritativo emitió en un tick. El servidor
+/// valida rangos y materiales antes de tocar el mundo o mover a nadie.
+fn apply_mod_actions(
+    socket: &UdpSocket,
+    sessions: &mut SessionTable,
+    world: &mut World,
+    mod_blocks: &mut Vec<Block>,
+    mod_name: &str,
+    actions: Vec<ModAction>,
+    owner: u32,
+) {
+    for action in actions {
+        match action {
+            ModAction::Chat(text) => {
+                broadcast_chat(
+                    socket,
+                    sessions,
+                    ChatLine::system(format!("[{mod_name}] {text}")),
+                );
+            }
+            ModAction::SetBlock { min, max, material } => {
+                let size = max - min;
+                let valid = min.is_finite()
+                    && max.is_finite()
+                    && size.x > 0.0
+                    && size.y > 0.0
+                    && size.z > 0.0
+                    && size.max_element() <= 32.0
+                    && min.length_squared() < 512.0 * 512.0;
+                let Some(material) = Material::from_name(&material) else {
+                    log::warn!("mod '{mod_name}': material de bloque desconocido");
+                    continue;
+                };
+                if !valid || world.blocks.len() >= 4096 {
+                    log::warn!("mod '{mod_name}': cambio de bloque rechazado");
+                    continue;
+                }
+                let block = Block::new(min, max, material);
+                world.blocks.push(block);
+                mod_blocks.push(block);
+                broadcast(
+                    socket,
+                    sessions,
+                    &ServerMsg::BlockChanged {
+                        min,
+                        max,
+                        material: material.name().to_string(),
+                    },
+                );
+            }
+            ModAction::TeleportPlayer { pos } => {
+                if !pos.is_finite() || pos.y < -64.0 || pos.y > 256.0 {
+                    continue;
+                }
+                let Some(session) = sessions.sessions.values_mut().find(|s| s.id == owner) else {
+                    continue;
+                };
+                session.state.position = pos;
+                session.state.velocity = Vec3::ZERO;
+                broadcast(socket, sessions, &ServerMsg::Teleport { id: owner, pos });
+            }
+        }
+    }
+}
+
 pub fn run(
     bind_addr: SocketAddr,
     name: String,
@@ -71,7 +223,10 @@ pub fn run(
             return RunOutcome::Shutdown;
         }
     };
-    let world = World::test_map();
+    let mut world = World::test_map();
+    // Bloques añadidos por mods. Se reenvían a cada cliente nuevo para que
+    // una arena construida en `on_server_start` no se pierda al conectarse.
+    let mut mod_blocks: Vec<Block> = Vec::new();
     let teams = mode.eq_ignore_ascii_case("teams");
     let mut sessions = SessionTable::new();
     // El primer jugador conectado es el host y el único que puede reiniciar o
@@ -82,10 +237,45 @@ pub fn run(
     // Los scripts `.lua` del directorio `scripts/` se cargan al arrancar y
     // sus logs se entregan a los clientes al conectarse (o al estar ya
     // conectados). Un error de sintaxis o excepción no tumba el servidor.
-    let mut pending_script_logs: Vec<sf_common::script::ScriptLog> = Vec::new();
+    let mut pending_script_logs: Vec<ScriptLog> = Vec::new();
     if let Ok(logs) = sf_common::lua::ScriptRuntime::new().load_dir(std::path::Path::new("scripts"))
     {
         pending_script_logs = logs;
+    }
+    let (mut mod_runtimes, mod_logs) = load_server_mods();
+    pending_script_logs.extend(mod_logs);
+    // `on_server_start` se ejecuta una vez con un estado vacío. Sus acciones
+    // (por ejemplo, construir una arena) se aplican antes de aceptar clientes.
+    let start_state = ModState::default();
+    for runtime in &mut mod_runtimes {
+        if let Err(error) = runtime.server_start(&start_state) {
+            log::error!("{error}");
+        }
+        let name = runtime.meta.name.clone();
+        let actions = runtime.take_actions();
+        for log in runtime.take_logs() {
+            match log.level {
+                sf_common::script::ScriptLogLevel::Error => {
+                    log::error!("[{name}] {}", log.message);
+                }
+                sf_common::script::ScriptLogLevel::Warn => {
+                    log::warn!("[{name}] {}", log.message);
+                }
+                sf_common::script::ScriptLogLevel::Info => {
+                    log::info!("[{name}] {}", log.message);
+                }
+            }
+            pending_script_logs.push(log);
+        }
+        apply_mod_actions(
+            &handle.socket,
+            &mut sessions,
+            &mut world,
+            &mut mod_blocks,
+            &name,
+            actions,
+            0,
+        );
     }
     let mut next_grenade_id: u32 = 1;
     let mut stepper = FixedStepper::new(TICK_HZ, 5);
@@ -147,6 +337,17 @@ pub fn run(
                         };
                         send_msg(&handle.socket, from, &welcome);
                         if is_new {
+                            for block in &mod_blocks {
+                                send_msg(
+                                    &handle.socket,
+                                    from,
+                                    &ServerMsg::BlockChanged {
+                                        min: block.min,
+                                        max: block.max,
+                                        material: block.material.name().to_string(),
+                                    },
+                                );
+                            }
                             for log in &pending_script_logs {
                                 send_msg(
                                     &handle.socket,
@@ -586,6 +787,49 @@ pub fn run(
                 broadcast(&handle.socket, &sessions, &msg2);
             }
             grenades.retain(|(g, _)| !g.exploded);
+
+            // Mods autoritativos: cada runtime recibe el estado de todos los
+            // jugadores y sus acciones se aplican antes del snapshot para que
+            // el cliente vea el resultado en el mismo tick.
+            let player_count = sessions.sessions.len() as u32;
+            let states: Vec<ModState> = sessions
+                .sessions
+                .values()
+                .map(|session| mod_state_for(session, tick, player_count))
+                .collect();
+            for runtime in &mut mod_runtimes {
+                let name = runtime.meta.name.clone();
+                for state in &states {
+                    if let Err(error) = runtime.server_tick(state) {
+                        log::error!("{error}");
+                    }
+                    let actions = runtime.take_actions();
+                    apply_mod_actions(
+                        &handle.socket,
+                        &mut sessions,
+                        &mut world,
+                        &mut mod_blocks,
+                        &name,
+                        actions,
+                        state.id,
+                    );
+                }
+                for log in runtime.take_logs() {
+                    match log.level {
+                        sf_common::script::ScriptLogLevel::Error => {
+                            log::error!("[{name}] {}", log.message);
+                        }
+                        sf_common::script::ScriptLogLevel::Warn => {
+                            log::warn!("[{name}] {}", log.message);
+                        }
+                        sf_common::script::ScriptLogLevel::Info => {
+                            log::info!("[{name}] {}", log.message);
+                        }
+                    }
+                    broadcast(&handle.socket, &sessions, &ServerMsg::ScriptLog { log });
+                }
+            }
+
             // enviar snapshot
             let players: Vec<NetPlayerState> = sessions
                 .sessions

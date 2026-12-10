@@ -21,5 +21,5 @@ pub const VOICE_BURST_PACKETS: f32 = 12.0;
 /// Comprueba que un fragmento de voz tiene un tamaño plausible y está
 /// alineado a muestras i16.
 pub fn valid_voice_payload(data: &[u8]) -> bool {
-    !data.is_empty() && data.len() <= MAX_VOICE_BYTES && data.len() % 2 == 0
+    !data.is_empty() && data.len() <= MAX_VOICE_BYTES && data.len().is_multiple_of(2)
 }

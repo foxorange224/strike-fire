@@ -100,6 +100,12 @@ pub struct Renderer {
     settings_slider_tracks: Vec<(SettingId, f32, f32)>,
     /// Última posición del ratón mientras se arrastra el mapa completo.
     map_drag_last: Option<(f32, f32)>,
+    /// Desplazamiento entre el cursor y el centro de la vista previa del
+    /// menú mientras se arrastra. `None` si no hay arrastre activo.
+    preview_drag: Option<(f32, f32)>,
+    /// Pose del mod activo aplicada a las vistas previas y al jugador de
+    /// muestra. La app la actualiza cada frame antes de dibujar.
+    pub preview_pose: sf_common::lua::ModPose,
 }
 
 impl Renderer {
@@ -148,6 +154,8 @@ void main() {
             settings_slider_drag: None,
             settings_slider_tracks: Vec::new(),
             map_drag_last: None,
+            preview_drag: None,
+            preview_pose: sf_common::lua::ModPose::default(),
         })
     }
 
@@ -155,6 +163,17 @@ void main() {
     /// botón sigue pulsado.
     pub fn reset_map_drag(&mut self) {
         self.map_drag_last = None;
+    }
+
+    /// Reconstruye la malla del mundo tras un cambio autoritativo de bloque.
+    /// Los recursos GL anteriores se liberan para no filtrar texturas en cada
+    /// cambio.
+    pub fn replace_world(&mut self, gl: &glow::Context, world: &World) -> Result<(), String> {
+        let rebuilt = world::WorldRenderer::new(gl, world)?;
+        self.world.delete(gl);
+        self.world = rebuilt;
+        self.world_data = world.clone();
+        Ok(())
     }
 
     /// Cambia la piel del jugador sin reiniciar. La app ya cargó la `Skin`
@@ -188,6 +207,7 @@ void main() {
         scoreboard: ScoreboardData<'_>,
         cinematic: f32,
         map_open: bool,
+        mirror_map: bool,
         notices: &[(String, f32)],
     ) {
         // Durante el colapso se oculta el HUD normal: quedan la escena, la
@@ -299,7 +319,16 @@ void main() {
             gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
         }
         if hud_visible {
-            self.draw_hud(gl, width, height, stats, view, melee_flash, notices);
+            self.draw_hud(
+                gl,
+                width,
+                height,
+                stats,
+                view,
+                melee_flash,
+                notices,
+                settings.show_fps,
+            );
         }
         unsafe {
             gl.disable(glow::BLEND);
@@ -328,7 +357,7 @@ void main() {
 
         // Minimapa: se dibuja despues del HUD, usando world y posicion/yaw del jugador.
         if hud_visible {
-            self.draw_minimap(gl, width, height, view, settings, server_mode);
+            self.draw_minimap(gl, width, height, view, settings, server_mode, mirror_map);
         }
 
         // Viñeta roja radial cuando la vida es baja. El shader difumina el
@@ -536,12 +565,199 @@ void main() {
             health: 100.0,
             death: 0.0,
             ragdoll: None,
+            mod_pose: self.preview_pose,
         };
         self.player.draw(gl, &view_projection, &model, time);
         unsafe {
             gl.disable(glow::CULL_FACE);
             gl.disable(glow::DEPTH_TEST);
         }
+    }
+
+    /// Pinta el jugador sobre una pequeña plataforma dentro del rectángulo
+    /// indicado. Se usa en la vista previa del menú principal y en APARIENCIA.
+    /// Recorta el viewport para no tocar el resto de la escena.
+    fn draw_preview_panel(
+        &mut self,
+        gl: &glow::Context,
+        width: u32,
+        height: u32,
+        rect: (f32, f32, f32, f32),
+        time: f32,
+    ) {
+        let (rx, ry, rw, rh) = rect;
+        if rw < 4.0 || rh < 4.0 || width == 0 || height == 0 {
+            return;
+        }
+        let x = rx.round().clamp(0.0, width as f32 - 1.0) as i32;
+        let y = ry.round().clamp(0.0, height as f32 - 1.0) as i32;
+        let w = rw.round().max(1.0).min(width as f32 - x as f32) as i32;
+        let h = rh.round().max(1.0).min(height as f32 - y as f32) as i32;
+        let vx = x;
+        let vy = height as i32 - (y + h);
+
+        unsafe {
+            gl.enable(glow::SCISSOR_TEST);
+            gl.scissor(vx, vy, w, h);
+            gl.viewport(vx, vy, w, h);
+            gl.clear_color(0.035, 0.045, 0.075, 1.0);
+            gl.clear(glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT);
+            gl.disable(glow::DEPTH_TEST);
+        }
+
+        // Cámara de tres cuartos: cuerpo entero y un poco de profundidad.
+        let mut camera = Camera::new(glam::Vec3::new(0.78, 1.30, -3.35), 0.0, 0.0);
+        camera.fov_y_deg = 36.0;
+        let dir = (glam::Vec3::new(0.0, 0.92, 0.0) - camera.position).normalize_or_zero();
+        camera.yaw = (-dir.x).atan2(-dir.z).to_degrees();
+        camera.pitch = dir.y.asin().to_degrees();
+        let aspect = w as f32 / h as f32;
+        let view_projection = camera.view_projection(aspect);
+
+        unsafe {
+            gl.enable(glow::DEPTH_TEST);
+            gl.depth_func(glow::LESS);
+            gl.disable(glow::CULL_FACE);
+        }
+
+        // Plataforma: disco oscuro con borde más claro, sin textura.
+        let mut verts: Vec<f32> = Vec::new();
+        const SEGMENTS: usize = 28;
+        let center = [0.0_f32, 0.0, 0.0];
+        let center_color = [0.075, 0.09, 0.12];
+        let edge_color = [0.22, 0.27, 0.35];
+        for i in 0..SEGMENTS {
+            let a = i as f32 / SEGMENTS as f32 * std::f32::consts::TAU;
+            let b = (i + 1) as f32 / SEGMENTS as f32 * std::f32::consts::TAU;
+            let pa = [a.cos() * 0.66, 0.0, a.sin() * 0.66];
+            let pb = [b.cos() * 0.66, 0.0, b.sin() * 0.66];
+            for (v, c) in [(center, center_color), (pa, edge_color), (pb, edge_color)] {
+                verts.extend_from_slice(&v);
+                verts.extend_from_slice(&c);
+            }
+        }
+        // Canto de la plataforma, para que no parezca una pegatina.
+        let side_color = [0.05, 0.06, 0.09];
+        for i in 0..SEGMENTS {
+            let a = i as f32 / SEGMENTS as f32 * std::f32::consts::TAU;
+            let b = (i + 1) as f32 / SEGMENTS as f32 * std::f32::consts::TAU;
+            let (ca, sa) = (a.cos() * 0.66, a.sin() * 0.66);
+            let (cb, sb) = (b.cos() * 0.66, b.sin() * 0.66);
+            let top_a = [ca, 0.0, sa];
+            let top_b = [cb, 0.0, sb];
+            let bot_a = [ca, -0.07, sa];
+            let bot_b = [cb, -0.07, sb];
+            for (v, c) in [
+                (top_a, edge_color),
+                (bot_a, side_color),
+                (top_b, edge_color),
+                (top_b, edge_color),
+                (bot_a, side_color),
+                (bot_b, side_color),
+            ] {
+                verts.extend_from_slice(&v);
+                verts.extend_from_slice(&c);
+            }
+        }
+        unsafe {
+            self.grenade_shader.bind(gl);
+            gl.uniform_matrix_4_f32_slice(
+                Some(&self.u_vp_grenade),
+                false,
+                &view_projection.to_cols_array(),
+            );
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.grenade_vbo));
+            gl.buffer_data_u8_slice(
+                glow::ARRAY_BUFFER,
+                bytemuck::cast_slice(&verts),
+                glow::DYNAMIC_DRAW,
+            );
+            let stride = 6 * 4;
+            gl.enable_vertex_attrib_array(0);
+            gl.vertex_attrib_pointer_f32(0, 3, glow::FLOAT, false, stride, 0);
+            gl.enable_vertex_attrib_array(1);
+            gl.vertex_attrib_pointer_f32(1, 3, glow::FLOAT, false, stride, 12);
+            gl.draw_arrays(glow::TRIANGLES, 0, (verts.len() / 6) as i32);
+            gl.disable_vertex_attrib_array(0);
+            gl.disable_vertex_attrib_array(1);
+            gl.bind_buffer(glow::ARRAY_BUFFER, None);
+        }
+
+        let model = PlayerView {
+            feet: glam::Vec3::new(0.0, 0.01, 0.0),
+            yaw_deg: 16.0,
+            body_yaw_deg: 16.0,
+            pitch_deg: 0.0,
+            walk_phase: 0.0,
+            walk_amount: 0.0,
+            crouch: 0.0,
+            slide: 0.0,
+            first_person: false,
+            air: 0.0,
+            melee: 0.0,
+            health: 100.0,
+            death: 0.0,
+            ragdoll: None,
+            mod_pose: self.preview_pose,
+        };
+        self.player.draw(gl, &view_projection, &model, time);
+
+        unsafe {
+            gl.disable(glow::DEPTH_TEST);
+            gl.disable(glow::CULL_FACE);
+            gl.disable(glow::SCISSOR_TEST);
+            gl.viewport(0, 0, width as i32, height as i32);
+        }
+    }
+
+    /// Vista previa arrastrable del jugador en el menú principal. Guarda la
+    /// posición al soltar el ratón para conservarla entre sesiones.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_menu_preview(
+        &mut self,
+        gl: &glow::Context,
+        width: u32,
+        height: u32,
+        time: f32,
+        mouse: (f32, f32),
+        clicked: bool,
+        mouse_down: bool,
+        settings: &mut Settings,
+    ) {
+        let rect = menu_preview_rect(width, height, settings);
+        let inside = mouse.0 >= rect.0
+            && mouse.0 <= rect.0 + rect.2
+            && mouse.1 >= rect.1
+            && mouse.1 <= rect.1 + rect.3;
+        if clicked && inside {
+            let cx = rect.0 + rect.2 * 0.5;
+            let cy = rect.1 + rect.3 * 0.5;
+            self.preview_drag = Some((mouse.0 - cx, mouse.1 - cy));
+        }
+        if let Some((off_x, off_y)) = self.preview_drag {
+            if mouse_down {
+                settings.menu_preview_x = ((mouse.0 - off_x) / width.max(1) as f32).clamp(0.0, 1.0);
+                settings.menu_preview_y =
+                    ((mouse.1 - off_y) / height.max(1) as f32).clamp(0.0, 1.0);
+            } else {
+                self.preview_drag = None;
+                let _ = settings.save();
+            }
+        }
+        let rect = menu_preview_rect(width, height, settings);
+        self.draw_preview_panel(gl, width, height, rect, time);
+    }
+
+    /// Vista previa grande de APARIENCIA. Usa el mismo panel que el menú.
+    pub fn draw_appearance_preview(
+        &mut self,
+        gl: &glow::Context,
+        width: u32,
+        height: u32,
+        time: f32,
+    ) {
+        let rect = appearance_preview_rect(width, height);
+        self.draw_preview_panel(gl, width, height, rect, time);
     }
 
     /// Limpia la pantalla con un fondo oscuro. Ajustes lo usa en vez de la
@@ -1369,6 +1585,58 @@ void main() {
         }
 
         if screen == MenuScreen::Main {
+            // Vista previa del aspecto: el panel 3D ya está pintado; aquí van
+            // el marco, la etiqueta y el botón que abre APARIENCIA.
+            let preview = menu_preview_rect(width, height, settings);
+            let border = [0.30, 0.42, 0.64, 0.85];
+            hud.rect(
+                preview.0 - px,
+                preview.1 - px,
+                preview.2 + 2.0 * px,
+                px,
+                border,
+            );
+            hud.rect(
+                preview.0 - px,
+                preview.1 + preview.3,
+                preview.2 + 2.0 * px,
+                px,
+                border,
+            );
+            hud.rect(preview.0 - px, preview.1, px, preview.3, border);
+            hud.rect(preview.0 + preview.2, preview.1, px, preview.3, border);
+            hud.text_shadow(
+                (preview.0 + 6.0 * px).round(),
+                (preview.1 + 5.0 * px).round(),
+                px.min(mpx),
+                [0.62, 0.72, 0.88, 1.0],
+                "TU ASPECTO",
+            );
+
+            let aspect_w = (190.0 * px).min(preview.2 + 40.0 * px).max(120.0 * px);
+            let aspect_h = (26.0 * px).max(20.0);
+            let aspect_x = (preview.0 + (preview.2 - aspect_w) * 0.5).round();
+            let aspect_y = preview.1 + preview.3 + 6.0 * px;
+            let hover = mouse.0 >= aspect_x
+                && mouse.0 <= aspect_x + aspect_w
+                && mouse.1 >= aspect_y
+                && mouse.1 <= aspect_y + aspect_h;
+            draw_menu_button(
+                hud,
+                aspect_x,
+                aspect_y,
+                aspect_w,
+                aspect_h,
+                "CAMBIAR ASPECTO",
+                true,
+                hover,
+                px,
+                mpx,
+            );
+            if clicked && hover {
+                action = MenuAction::OpenAppearance;
+            }
+
             let version = format!("v{} — Strike Fire", env!("CARGO_PKG_VERSION"));
             let vpx = mpx.min(hud.text_pixel_to_fit((w - 32.0 * px).max(1.0), &version));
             let (vx, vy) = if left_layout {
@@ -1826,6 +2094,7 @@ void main() {
         active_id: Option<&str>,
         notice: Option<&str>,
         toast: Option<(&str, bool)>,
+        appearance: bool,
     ) -> ModsAction {
         let (w, h) = (width as f32, height as f32);
         if w <= 0.0 || h <= 0.0 {
@@ -1842,13 +2111,22 @@ void main() {
         let mpx = px.max(2.0);
         let cx = (w * 0.5).round();
 
-        hud.rect(0.0, 0.0, w, h, [0.02, 0.03, 0.055, 0.98]);
+        // APARIENCIA ya pintó su fondo oscuro y la vista previa 3D: un rect
+        // opaco aquí taparía el modelo. MODS sí necesita su propio fondo.
+        if !appearance {
+            hud.rect(0.0, 0.0, w, h, [0.02, 0.03, 0.055, 0.98]);
+        }
         hud.rect(0.0, 0.0, w, 2.0 * px, [0.28, 0.42, 0.68, 0.7]);
 
         let title_px = mpx * 2.0;
         let title_y = (h * 0.055).round();
-        centered_shadow(hud, cx, title_y, title_px, [0.9, 0.95, 1.0, 1.0], "MODS");
-        let subtitle = "PIELES DEL JUGADOR";
+        let title = if appearance { "APARIENCIA" } else { "MODS" };
+        centered_shadow(hud, cx, title_y, title_px, [0.9, 0.95, 1.0, 1.0], title);
+        let subtitle = if appearance {
+            "ELIGE TU PIEL O ADDON"
+        } else {
+            "PIELES Y ADDONS"
+        };
         let subtitle_y = (title_y + title_px * 8.5).round();
         centered_shadow(hud, cx, subtitle_y, mpx, [0.62, 0.70, 0.82, 1.0], subtitle);
 
@@ -1896,33 +2174,76 @@ void main() {
             0
         };
         // Sin mensaje se reserva igualmente una línea, como antes, para que
-        // la lista no salte al aplicar una piel.
-        let header_y = (message_y + message_lines.max(1) as f32 * mpx * 8.5 + 8.0 * px).round();
+        // la lista no salte al aplicar una piel. En APARIENCIA se reservan dos
+        // y el resto de la geometría viene de `appearance_layout`, compartida
+        // con la vista previa 3D.
+        let appearance_layout = if appearance {
+            Some(appearance_layout(width, height))
+        } else {
+            None
+        };
+        let header_y = appearance_layout.as_ref().map_or_else(
+            || (message_y + message_lines.max(1) as f32 * mpx * 8.5 + 8.0 * px).round(),
+            |layout| layout.header_y,
+        );
 
         let margin = (w * 0.05).max(24.0 * px);
-        let content_w = (w - margin * 2.0).min(1120.0 * px);
-        let content_x = ((w - content_w) * 0.5).round();
+        let content_w = appearance_layout.as_ref().map_or_else(
+            || (w - margin * 2.0).min(1120.0 * px),
+            |layout| layout.content_w,
+        );
+        let content_x = appearance_layout.as_ref().map_or_else(
+            || ((w - content_w) * 0.5).round(),
+            |layout| layout.content_x,
+        );
         let col_gap = 20.0 * px;
-        let list_w = (content_w * 0.46)
-            .min(content_w - 220.0 * px)
-            .max(240.0 * px);
-        let detail_x = content_x + list_w + col_gap;
-        let detail_w = (content_w - list_w - col_gap).max(180.0 * px);
+        let list_w = appearance_layout.as_ref().map_or_else(
+            || {
+                (content_w * 0.46)
+                    .min(content_w - 220.0 * px)
+                    .max(240.0 * px)
+            },
+            |layout| layout.list_w,
+        );
+        let detail_x = appearance_layout
+            .as_ref()
+            .map_or_else(|| content_x + list_w + col_gap, |layout| layout.detail_x);
+        let detail_w = appearance_layout.as_ref().map_or_else(
+            || (content_w - list_w - col_gap).max(180.0 * px),
+            |layout| layout.detail_w,
+        );
 
         hud.text_shadow(
             content_x.round(),
             header_y,
             mpx,
             [0.62, 0.72, 0.88, 1.0],
-            "PIELES",
+            if appearance { "ASPECTOS" } else { "MODS" },
         );
-        hud.text_shadow(
-            detail_x.round(),
-            header_y,
-            mpx,
-            [0.62, 0.72, 0.88, 1.0],
-            "DETALLE",
-        );
+        if let Some(layout) = &appearance_layout {
+            hud.text_shadow(
+                layout.preview.0.round(),
+                header_y,
+                mpx,
+                [0.62, 0.72, 0.88, 1.0],
+                "VISTA PREVIA",
+            );
+            hud.text_shadow(
+                layout.detail_text_x.round(),
+                header_y,
+                mpx,
+                [0.62, 0.72, 0.88, 1.0],
+                "DETALLE",
+            );
+        } else {
+            hud.text_shadow(
+                detail_x.round(),
+                header_y,
+                mpx,
+                [0.62, 0.72, 0.88, 1.0],
+                "DETALLE",
+            );
+        }
 
         let button_h = (38.0 * px).max(28.0);
         let back_y = (h - 14.0 * px - button_h).round();
@@ -1938,8 +2259,14 @@ void main() {
         let apply_x = (content_x + content_w - footer_w).round();
         let refresh_x = (apply_x + apply_w + footer_gap).round();
         let back_x = (refresh_x + refresh_w + footer_gap).round();
-        let panel_top = (header_y + 10.0 * mpx).round();
-        let panel_bottom = (back_y - 14.0 * px).max(panel_top + 1.0);
+        let panel_top = appearance_layout.as_ref().map_or_else(
+            || (header_y + 10.0 * mpx).round(),
+            |layout| layout.panel_top,
+        );
+        let panel_bottom = appearance_layout.as_ref().map_or_else(
+            || (back_y - 14.0 * px).max(panel_top + 1.0),
+            |layout| layout.panel_bottom,
+        );
 
         hud.rect(
             content_x,
@@ -1948,13 +2275,17 @@ void main() {
             panel_bottom - panel_top,
             [0.05, 0.07, 0.11, 0.92],
         );
-        hud.rect(
-            detail_x,
-            panel_top,
-            detail_w,
-            panel_bottom - panel_top,
-            [0.06, 0.08, 0.12, 0.96],
-        );
+        // En APARIENCIA el panel derecho no lleva fondo opaco: la vista
+        // previa 3D ya se pintó y el HUD no debe taparla.
+        if appearance_layout.is_none() {
+            hud.rect(
+                detail_x,
+                panel_top,
+                detail_w,
+                panel_bottom - panel_top,
+                [0.06, 0.08, 0.12, 0.96],
+            );
+        }
         hud.rect(
             detail_x,
             panel_top,
@@ -1962,6 +2293,14 @@ void main() {
             2.0 * px,
             [0.32, 0.48, 0.74, 0.8],
         );
+        if let Some(layout) = &appearance_layout {
+            let (px0, py0, pw0, ph0) = layout.preview;
+            let border = [0.32, 0.44, 0.66, 0.85];
+            hud.rect(px0 - px, py0 - px, pw0 + 2.0 * px, px, border);
+            hud.rect(px0 - px, py0 + ph0, pw0 + 2.0 * px, px, border);
+            hud.rect(px0 - px, py0, px, ph0, border);
+            hud.rect(px0 + pw0, py0, px, ph0, border);
+        }
 
         let total_rows = 1 + catalog.mods.len();
         *selected = (*selected).min(total_rows.saturating_sub(1));
@@ -2070,14 +2409,25 @@ void main() {
                 Some(entry) => {
                     if let Some(error) = &entry.error {
                         error.clone()
-                    } else if let Some(manifest) = &entry.manifest {
-                        format!(
-                            "v{} · {}",
-                            manifest.version,
-                            manifest.author.as_deref().unwrap_or("sin autor")
-                        )
                     } else {
-                        "mod no válido".to_string()
+                        let version = entry
+                            .lua
+                            .as_ref()
+                            .map(|lua| lua.version.as_str())
+                            .or_else(|| entry.manifest.as_ref().map(|m| m.version.as_str()))
+                            .unwrap_or("1.0.0");
+                        let author = entry
+                            .lua
+                            .as_ref()
+                            .and_then(|lua| lua.author.as_deref())
+                            .or_else(|| entry.manifest.as_ref().and_then(|m| m.author.as_deref()))
+                            .unwrap_or("sin autor");
+                        let kind = entry.kind().label();
+                        if entry.has_hooks() {
+                            format!("{kind} · v{version} · {author}")
+                        } else {
+                            format!("v{version} · {author}")
+                        }
                     }
                 }
             };
@@ -2116,10 +2466,20 @@ void main() {
             catalog.mods.get(*selected - 1)
         };
         let detail_pad = 14.0 * px;
-        let detail_x = (detail_x + detail_pad).round();
-        let detail_w = (detail_w - detail_pad * 2.0).max(30.0);
+        let (detail_x, detail_w) = appearance_layout.as_ref().map_or_else(
+            || {
+                (
+                    (detail_x + detail_pad).round(),
+                    (detail_w - detail_pad * 2.0).max(30.0),
+                )
+            },
+            |layout| (layout.detail_text_x, layout.detail_text_w.max(30.0)),
+        );
         let detail_chars = (detail_w / (font::ADVANCE as f32 * mpx)).floor().max(1.0) as usize;
-        let mut cursor_y = (panel_top + detail_pad).round();
+        let detail_top = appearance_layout
+            .as_ref()
+            .map_or(panel_top, |layout| layout.preview.1);
+        let mut cursor_y = (detail_top + detail_pad * 0.5).round();
 
         let detail_name = detail_entry
             .map(|entry| entry.name())
@@ -2173,6 +2533,67 @@ void main() {
                     ));
                     for line in wrap_words(error, detail_chars).into_iter().take(5) {
                         lines.push((line, [1.0, 0.55, 0.5, 1.0]));
+                    }
+                } else if let Some(lua) = &entry.lua {
+                    let is_active = active_id == Some(lua.id.as_str());
+                    lines.push((
+                        if is_active {
+                            "ESTADO: ACTIVA".to_string()
+                        } else {
+                            "ESTADO: LISTA PARA APLICAR".to_string()
+                        },
+                        if is_active {
+                            [0.95, 0.82, 0.45, 1.0]
+                        } else {
+                            [0.62, 0.82, 0.68, 1.0]
+                        },
+                    ));
+                    lines.push((format!("ID: {}", lua.id), [0.68, 0.74, 0.84, 1.0]));
+                    lines.push((
+                        format!("TIPO: {}", lua.kind.label()),
+                        [0.68, 0.74, 0.84, 1.0],
+                    ));
+                    lines.push((format!("VERSION: {}", lua.version), [0.68, 0.74, 0.84, 1.0]));
+                    lines.push((
+                        format!("AUTOR: {}", lua.author.as_deref().unwrap_or("sin autor")),
+                        [0.68, 0.74, 0.84, 1.0],
+                    ));
+                    lines.push((
+                        format!(
+                            "LICENCIA: {}",
+                            lua.license.as_deref().unwrap_or("sin licencia")
+                        ),
+                        [0.68, 0.74, 0.84, 1.0],
+                    ));
+                    let hooks = [
+                        ("animacion", lua.has_animate),
+                        ("camara", lua.has_camera),
+                        ("parpadeo", lua.has_blink),
+                        ("servidor", lua.has_server_tick || lua.has_server_start),
+                    ];
+                    let active_hooks: Vec<&str> = hooks
+                        .into_iter()
+                        .filter_map(|(name, on)| on.then_some(name))
+                        .collect();
+                    lines.push((
+                        format!(
+                            "HOOKS: {}",
+                            if active_hooks.is_empty() {
+                                "ninguno".to_string()
+                            } else {
+                                active_hooks.join(", ")
+                            }
+                        ),
+                        [0.68, 0.74, 0.84, 1.0],
+                    ));
+                    if !lua.description.trim().is_empty() {
+                        cursor_y += 4.0 * px;
+                        for line in wrap_words(&lua.description, detail_chars)
+                            .into_iter()
+                            .take(6)
+                        {
+                            lines.push((line, [0.82, 0.88, 0.96, 1.0]));
+                        }
                     }
                 } else if let Some(manifest) = &entry.manifest {
                     let is_active = active_id == Some(manifest.id.as_str());
@@ -2554,6 +2975,7 @@ void main() {
             health: 82.0,
             death: 0.0,
             ragdoll: None,
+            mod_pose: self.preview_pose,
         };
         self.draw_minimap_at(
             gl,
@@ -2563,6 +2985,7 @@ void main() {
             editor.draft_x,
             editor.draft_y,
             GameMode::Ffa,
+            false,
         );
 
         // Capa superior: crosshair, título, ayuda, botones y confirmación.
@@ -2685,6 +3108,7 @@ void main() {
         view: &PlayerView,
         melee_flash: f32,
         notices: &[(String, f32)],
+        show_fps: bool,
     ) {
         let (w, h) = (width as f32, height as f32);
         self.hud.begin(w, h);
@@ -2706,15 +3130,17 @@ void main() {
         let health = view.health;
 
         let (x, y) = (16.0 * pixel, 16.0 * pixel);
-        let text = match stats.fps {
-            0 => "FPS --".to_string(),
-            fps => format!("FPS {fps}"),
-        };
+        if show_fps {
+            let text = match stats.fps {
+                0 => "FPS --".to_string(),
+                fps => format!("FPS {fps}"),
+            };
 
-        // Sombra a 1 píxel para que el texto se lea sobre cielos claros.
-        self.hud
-            .text(x + pixel, y + pixel, pixel, [0.0, 0.0, 0.0, 0.55], &text);
-        self.hud.text(x, y, pixel, [0.96, 0.98, 1.0, 1.0], &text);
+            // Sombra a 1 píxel para que el texto se lea sobre cielos claros.
+            self.hud
+                .text(x + pixel, y + pixel, pixel, [0.0, 0.0, 0.0, 0.55], &text);
+            self.hud.text(x, y, pixel, [0.96, 0.98, 1.0, 1.0], &text);
+        }
 
         if stats.connection != ConnectionStatus::Offline {
             let mut label = stats.connection.label().to_string();
@@ -2820,6 +3246,7 @@ void main() {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_minimap(
         &mut self,
         gl: &glow::Context,
@@ -2828,6 +3255,7 @@ void main() {
         view: &PlayerView,
         settings: &Settings,
         server_mode: GameMode,
+        mirror: bool,
     ) {
         self.draw_minimap_at(
             gl,
@@ -2837,6 +3265,7 @@ void main() {
             settings.minimap_x,
             settings.minimap_y,
             server_mode,
+            mirror,
         );
     }
 
@@ -2850,6 +3279,7 @@ void main() {
         minimap_x: f32,
         minimap_y: f32,
         server_mode: GameMode,
+        mirror: bool,
     ) {
         let (w, h) = (width as f32, height as f32);
         let scale = self.hud.scale();
@@ -2893,11 +3323,12 @@ void main() {
         let world_scale = size / blocks_wide;
         let yaw = view.yaw_deg.to_radians();
         let (sin_yaw, cos_yaw) = yaw.sin_cos();
+        let mirror_x = if mirror { -1.0 } else { 1.0 };
         let map_point = |x: f32, z: f32| -> [f32; 2] {
             let rx = x - view.feet.x;
             let rz = z - view.feet.z;
             [
-                cx + (rx * cos_yaw - rz * sin_yaw) * world_scale,
+                cx + (rx * cos_yaw - rz * sin_yaw) * world_scale * mirror_x,
                 cy + (rx * sin_yaw + rz * cos_yaw) * world_scale,
             ]
         };
@@ -3181,6 +3612,7 @@ void main() {
         mouse: (f32, f32),
         clicked: bool,
         mouse_down: bool,
+        mirror: bool,
     ) -> MapAction {
         let (w, h) = (width as f32, height as f32);
         self.hud.begin(w, h);
@@ -3326,9 +3758,10 @@ void main() {
         self.hud.begin(w, h);
         let map_cx = map_x + map_w * 0.5;
         let map_cy = map_y + map_h * 0.5;
+        let mirror_x = if mirror { -1.0 } else { 1.0 };
         let map_point = |x: f32, z: f32| -> [f32; 2] {
             [
-                map_cx + (x - world_center.x) * world_scale,
+                map_cx + (x - world_center.x) * world_scale * mirror_x,
                 map_cy + (z - world_center.y) * world_scale,
             ]
         };
@@ -3383,8 +3816,9 @@ void main() {
             self.hud.rect(mxp - d * 0.5, myp - d * 0.5, d, d, color);
         }
         let [mxp, myp] = map_point(view.feet.x, view.feet.z);
+        let arrow_yaw = if mirror { -view.yaw_deg } else { view.yaw_deg };
         self.hud
-            .player_arrow(mxp, myp, view.yaw_deg, len, [1.0, 0.9, 0.3, 1.0]);
+            .player_arrow(mxp, myp, arrow_yaw, len, [1.0, 0.9, 0.3, 1.0]);
 
         if let Err(e) = self.hud.draw(gl) {
             log::error!("mapa terreno: {e}");
@@ -3939,6 +4373,112 @@ fn setting_value(settings: &Settings, id: SettingId, devices: &VoiceDevices) -> 
         SettingId::VoiceOutput => device_name(&devices.outputs, &settings.voice_output_id),
         _ => settings.value(id),
     }
+}
+
+/// Escala entera del HUD para un tamaño de ventana. Debe coincidir con
+/// `hud::Hud::begin`; se usa para calcular la vista previa antes de que el
+/// HUD prepare el frame.
+fn ui_scale(width: f32, height: f32) -> f32 {
+    (height / 760.0).min(width / 1280.0).round().clamp(1.0, 3.0)
+}
+
+/// Rectángulo de la vista previa del jugador en el menú principal. Las
+/// coordenadas son de pantalla, con origen arriba a la izquierda.
+pub fn menu_preview_rect(
+    width: u32,
+    height: u32,
+    settings: &crate::settings::Settings,
+) -> (f32, f32, f32, f32) {
+    let (w, h) = (width as f32, height as f32);
+    let ph = (h * 0.44).clamp(170.0, 430.0);
+    let pw = (ph * 0.72).clamp(130.0, 320.0);
+    let cx = (settings.menu_preview_x * w)
+        .clamp(pw * 0.5 + 8.0, (w - pw * 0.5 - 8.0).max(pw * 0.5 + 8.0));
+    let cy = (settings.menu_preview_y * h)
+        .clamp(ph * 0.5 + 8.0, (h - ph * 0.5 - 46.0).max(ph * 0.5 + 8.0));
+    (
+        (cx - pw * 0.5).round(),
+        (cy - ph * 0.5).round(),
+        pw.round(),
+        ph.round(),
+    )
+}
+
+/// Geometría compartida por la pantalla APARIENCIA y su vista previa 3D.
+pub struct AppearanceLayout {
+    pub header_y: f32,
+    pub content_x: f32,
+    pub content_w: f32,
+    pub list_w: f32,
+    pub detail_x: f32,
+    pub detail_w: f32,
+    pub panel_top: f32,
+    pub panel_bottom: f32,
+    /// Marco de la vista previa 3D, a la izquierda del detalle.
+    pub preview: (f32, f32, f32, f32),
+    /// Columna de texto a la derecha de la vista previa.
+    pub detail_text_x: f32,
+    pub detail_text_w: f32,
+}
+
+pub fn appearance_layout(width: u32, height: u32) -> AppearanceLayout {
+    let (w, h) = (width as f32, height as f32);
+    let px = ui_scale(w, h);
+    let mpx = px.max(2.0);
+    let title_px = mpx * 2.0;
+    let title_y = (h * 0.055).round();
+    let subtitle_y = (title_y + title_px * 8.5).round();
+    let message_y = (subtitle_y + mpx * 8.5 + 6.0 * px).round();
+    // Dos líneas de mensaje reservadas siempre: así el panel no salta al
+    // aplicar una piel y la vista previa conserva su sitio.
+    let header_y = (message_y + 2.0 * mpx * 8.5 + 8.0 * px).round();
+
+    let margin = (w * 0.05).max(24.0 * px);
+    let content_w = (w - margin * 2.0).min(1120.0 * px);
+    let content_x = ((w - content_w) * 0.5).round();
+    let col_gap = 20.0 * px;
+    let list_w = (content_w * 0.38)
+        .min(content_w - 240.0 * px)
+        .max(230.0 * px);
+    let detail_x = content_x + list_w + col_gap;
+    let detail_w = (content_w - list_w - col_gap).max(180.0 * px);
+    let button_h = (38.0 * px).max(28.0);
+    let back_y = (h - 14.0 * px - button_h).round();
+    let panel_top = (header_y + 10.0 * mpx).round();
+    let panel_bottom = (back_y - 14.0 * px).max(panel_top + 1.0);
+    let pad = 8.0 * px;
+    // La vista previa ocupa el alto útil y deja a su derecha una columna de
+    // detalle: así el modelo se ve grande aunque la pantalla sea apaisada.
+    let preview_w = (detail_w * 0.40)
+        .clamp(110.0 * px, 240.0 * px)
+        .min((detail_w - 170.0 * px).max(90.0 * px));
+    let preview = (
+        (detail_x + pad).round(),
+        (panel_top + pad).round(),
+        preview_w.round(),
+        (panel_bottom - panel_top - pad * 2.0).max(60.0).round(),
+    );
+    let detail_text_x = (preview.0 + preview.2 + 14.0 * px).round();
+    let detail_text_w = (detail_x + detail_w - detail_text_x).max(60.0 * px).round();
+
+    AppearanceLayout {
+        header_y,
+        content_x,
+        content_w,
+        list_w,
+        detail_x,
+        detail_w,
+        panel_top,
+        panel_bottom,
+        preview,
+        detail_text_x,
+        detail_text_w,
+    }
+}
+
+/// Rectángulo interior de la vista previa 3D en APARIENCIA.
+pub fn appearance_preview_rect(width: u32, height: u32) -> (f32, f32, f32, f32) {
+    appearance_layout(width, height).preview
 }
 
 /// Dibuja texto centrado horizontalmente en `cx`, con sombra y alineado a

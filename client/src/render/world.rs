@@ -148,6 +148,15 @@ pub struct WorldRenderer {
 }
 
 impl WorldRenderer {
+    /// Libera los recursos GL al reconstruir la malla por un cambio de bloque.
+    /// El contexto debe seguir vivo, igual que en `Texture::delete`.
+    pub fn delete(&self, gl: &glow::Context) {
+        self.shader.delete(gl);
+        unsafe { gl.delete_buffer(self.vbo) };
+        self.floor_texture.delete(gl);
+        self.block_texture.delete(gl);
+    }
+
     pub fn new(gl: &glow::Context, world: &World) -> Result<Self, String> {
         let tile = texture::TILE_SIZE;
         let floor_texture =

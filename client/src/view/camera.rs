@@ -9,6 +9,7 @@ use glam::camera::rh::{proj::opengl, view};
 use glam::{Mat4, Vec3};
 use sf_common::math::{clamp_pitch, look_dir, wrap_yaw};
 
+#[derive(Clone, Copy)]
 pub struct Camera {
     /// Posición de los ojos, en bloques.
     pub position: Vec3,

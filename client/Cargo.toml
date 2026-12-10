@@ -23,12 +23,9 @@ glow = { workspace = true }
 bytemuck = { workspace = true }
 arboard = { workspace = true }
 
-# cpal/WASAPI requiere Windows 8; en el target win7 se usan stubs sin voz ni
-# música.
-[target.'cfg(not(target_vendor = "win7"))'.dependencies]
+# Audio: cpal/WASAPI exige Windows 8 o superior. Windows 8.1 es el mínimo
+# soportado, así que voz y música van siempre habilitadas.
 cpal = { workspace = true }
-# El bus de música usa rodio (playback + decodificadores) solo donde hay
-# backend de audio; en Windows 7 se compila music_win7.rs.
 rodio = { version = "0.23", default-features = false, features = [
     "playback",
     "wav",
