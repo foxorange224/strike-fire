@@ -531,6 +531,8 @@ void main() {
             crouch: 0.0,
             slide: 0.0,
             first_person: false,
+            air: 0.0,
+            melee: 0.0,
             health: 100.0,
             death: 0.0,
             ragdoll: None,
@@ -654,7 +656,37 @@ void main() {
             MenuScreen::Settings => "AJUSTES",
             _ => "STRIKE FIRE",
         };
-        let title_px = mpx * 2.0;
+        // En ventanas bajas el menú principal se compacta: título más pequeño
+        // y bloques medidos desde arriba, en vez de porcentajes que se pisan.
+        let main_compact = screen == MenuScreen::Main && h < 350.0;
+        let title_px = if main_compact {
+            (mpx * 1.5)
+                .round()
+                .min(hud.text_pixel_to_fit((panel_w - panel_pad * 2.0).max(1.0), title))
+                .max(1.0)
+        } else if left_layout {
+            // También en MULTIJUGADOR: el título comparte el panel estrecho
+            // del menú y no debe salirse de él en ventanas pequeñas.
+            (mpx * 2.0)
+                .min(hud.text_pixel_to_fit((panel_w - panel_pad * 2.0).max(1.0), title))
+                .max(1.0)
+        } else {
+            mpx * 2.0
+        };
+        let left_title_y = if main_compact {
+            (10.0 * px).round()
+        } else {
+            (h * 0.085).round()
+        };
+        let left_subtitle_y = (left_title_y + title_px * 8.5).round();
+        let main_field_y = if main_compact {
+            (left_subtitle_y + 7.0 * px + 5.0 * px).round()
+        } else {
+            (h * 0.205).round()
+        };
+        // La pila de botones del menú principal empieza bajo la ayuda del campo
+        // de nombre; así nunca invade el título ni el apodo.
+        let main_buttons_y = (main_field_y + 12.0 * mpx + 7.0 * px + 7.0 * px).round();
         if settings_screen {
             centered_shadow(hud, cx, h * 0.075, title_px, [0.9, 0.95, 1.0, 1.0], title);
             if ui.saved_timer > 0.0 && h >= 420.0 {
@@ -670,7 +702,7 @@ void main() {
         } else if left_layout {
             hud.text_shadow(
                 title_x.round(),
-                (h * 0.085).round(),
+                left_title_y,
                 title_px,
                 [0.95, 0.93, 0.82, 1.0],
                 title,
@@ -681,7 +713,7 @@ void main() {
                 .min(px);
             hud.text_shadow(
                 title_x.round(),
-                (h * 0.085 + title_px * 8.5).round(),
+                left_subtitle_y,
                 sub_px,
                 [0.72, 0.75, 0.8, 1.0],
                 subtitle,
@@ -696,21 +728,29 @@ void main() {
         } else {
             260.0 * px
         };
-        let btn_h = if screen == MenuScreen::Main {
+        let (btn_h, gap) = if main_compact {
+            // Cinco botones tienen que caber entre el apodo y la versión: se
+            // reparte el alto disponible en vez de usar una altura fija.
+            let gap = 6.0 * px;
+            let bottom = (h - 18.0 * px - 6.0 * px).max(main_buttons_y + gap);
+            let height = ((bottom - main_buttons_y - gap * 4.0) / 5.0)
+                .floor()
+                .clamp(18.0 * px, 30.0 * px);
+            (height, gap)
+        } else if screen == MenuScreen::Main {
             // Con cinco botones, en ventanas bajas hay que reducir algo la
             // altura para que no choquen con la versión del pie.
-            (h * 0.075).clamp(30.0 * px, 40.0 * px)
+            ((h * 0.075).clamp(30.0 * px, 40.0 * px), 16.0 * px)
         } else {
-            40.0 * px
+            (40.0 * px, 16.0 * px)
         };
-        let gap = 16.0 * px;
 
         if screen == MenuScreen::Main {
             let shown_empty = text_fields.get(TextFieldId::Nickname).is_empty();
             let label = "NOMBRE";
             let label_px =
                 mpx.min(hud.text_pixel_to_fit((panel_w - panel_pad * 2.0).max(1.0), label));
-            let field_y = (h * 0.205).round();
+            let field_y = main_field_y;
             hud.text_shadow(
                 title_x.round(),
                 field_y,
@@ -1275,6 +1315,7 @@ void main() {
                 (h * 0.305)
                     .round()
                     .min((h - stack_h - 46.0 * px).max(h * 0.22))
+                    .max(main_buttons_y)
             } else {
                 (h * 0.38).round()
             };
@@ -1379,24 +1420,27 @@ void main() {
 
         let title = "CREAR SERVIDOR";
         let title_px = mpx * 2.0;
-        centered_shadow(hud, cx, h * 0.16, title_px, [0.9, 0.95, 1.0, 1.0], title);
+        let title_y = (h * 0.12).round().max(8.0 * px);
+        centered_shadow(hud, cx, title_y, title_px, [0.9, 0.95, 1.0, 1.0], title);
 
         let mut action = MenuAction::None;
         let list_w = (460.0 * px).min((w - 32.0 * px).max(200.0));
         let lx = (cx - list_w * 0.5).round();
-        let btn_h = 44.0 * px;
-        let gap = 16.0 * px;
+        // En ventanas bajas se encogen también botones y huecos: si no, las
+        // filas con altura mínima empujaban VOLVER fuera de la pantalla.
+        let btn_h = (44.0 * px).min((h * 0.13).max(30.0 * px)).max(28.0 * px);
+        let gap = (16.0 * px).min((h * 0.05).max(8.0 * px)).max(6.0 * px);
 
         // Las filas se encogen si la ventana es baja; los botones INICIAR y
         // VOLVER se mantienen dentro de la pantalla hasta el tamaño mínimo.
-        let start_y = (h * 0.30).round();
-        let back_limit = h - 12.0 * px;
+        let start_y = (title_y + title_px * 8.5 + 8.0 * px).round();
+        let back_limit = h - 10.0 * px;
         let fixed_height = 10.0 * px + btn_h + gap + btn_h;
         let rows_room = (back_limit - start_y - fixed_height).max(40.0);
         let ideal_rows = 4.0 * 48.0 * px + 3.0 * 12.0 * px;
-        let row_scale = (rows_room / ideal_rows).clamp(0.35, 1.0);
-        let row_h = (48.0 * px * row_scale).max(16.0);
-        let row_gap = (12.0 * px * row_scale).max(3.0);
+        let row_scale = (rows_room / ideal_rows).clamp(0.30, 1.0);
+        let row_h = (48.0 * px * row_scale).max(16.0 * px);
+        let row_gap = (12.0 * px * row_scale).max(3.0 * px);
 
         let labels = [
             "Nombre servidor",
@@ -1426,11 +1470,13 @@ void main() {
                 label,
             );
 
-            let val_x = lx + list_w * 0.5;
+            // La columna de valores empieza algo antes del centro: en 480 px
+            // el nombre por defecto ("STRIKE FIRE SERVER") necesita 216 px.
+            let val_x = lx + list_w * 0.45;
             let val_room = if i == 1 || i == 3 {
                 150.0 * px
             } else {
-                (list_w * 0.5 - 12.0 * px).max(40.0)
+                (list_w * 0.55 - 12.0 * px).max(40.0)
             };
             if i == 0 || i == 2 {
                 let field_id = if i == 0 {
@@ -1880,12 +1926,18 @@ void main() {
 
         let button_h = (38.0 * px).max(28.0);
         let back_y = (h - 14.0 * px - button_h).round();
-        let back_w = 140.0 * px;
-        let back_x = (content_x + content_w - back_w).round();
-        let refresh_w = 190.0 * px;
-        let refresh_x = (back_x - 12.0 * px - refresh_w).round();
-        let apply_w = 140.0 * px;
-        let apply_x = (refresh_x - 12.0 * px - apply_w).round();
+        // Tres botones al pie. En ventanas estrechas se reparten el ancho
+        // disponible en vez de empujar APLICAR fuera del panel izquierdo.
+        let footer_gap = 12.0 * px;
+        let ideal_w = 470.0 * px;
+        let shrink = ((content_w - footer_gap * 2.0) / ideal_w).clamp(0.0, 1.0);
+        let apply_w = (140.0 * px * shrink).floor().max(70.0 * px);
+        let refresh_w = (190.0 * px * shrink).floor().max(90.0 * px);
+        let back_w = apply_w;
+        let footer_w = apply_w + refresh_w + back_w + footer_gap * 2.0;
+        let apply_x = (content_x + content_w - footer_w).round();
+        let refresh_x = (apply_x + apply_w + footer_gap).round();
+        let back_x = (refresh_x + refresh_w + footer_gap).round();
         let panel_top = (header_y + 10.0 * mpx).round();
         let panel_bottom = (back_y - 14.0 * px).max(panel_top + 1.0);
 
@@ -2497,6 +2549,8 @@ void main() {
             crouch: 0.0,
             slide: 0.0,
             first_person: true,
+            air: 0.0,
+            melee: 0.0,
             health: 82.0,
             death: 0.0,
             ragdoll: None,
@@ -3371,7 +3425,8 @@ void main() {
 
         let title = "BUSCAR SERVIDOR";
         let title_px = mpx * 2.0;
-        centered_shadow(hud, cx, h * 0.10, title_px, [0.9, 0.95, 1.0, 1.0], title);
+        let title_y = (h * 0.08).round().max(8.0 * px);
+        centered_shadow(hud, cx, title_y, title_px, [0.9, 0.95, 1.0, 1.0], title);
         if let Some(message) = notice {
             let npx = hud
                 .text_pixel_to_fit((w - 32.0 * px).max(1.0), message)
@@ -3379,7 +3434,7 @@ void main() {
             centered_shadow(
                 hud,
                 cx,
-                (h * 0.10 + title_px * 9.0 + 8.0 * px).round(),
+                (title_y + title_px * 9.0 + 8.0 * px).round(),
                 npx,
                 [1.0, 0.45, 0.4, 1.0],
                 message,
@@ -3387,11 +3442,10 @@ void main() {
         }
 
         let mut action = MenuAction::None;
-        let list_w = 520.0 * px;
+        let list_w = (520.0 * px).min((w - 32.0 * px).max(200.0));
         let lx = (cx - list_w * 0.5).round();
-        let row_h = 38.0 * px;
         let row_gap = 6.0 * px;
-        let btn_w = 200.0 * px;
+        let btn_w = (200.0 * px).min((w - 24.0 * px) * 0.5);
         let btn_h = 40.0 * px;
         let gap = 12.0 * px;
 
@@ -3399,10 +3453,22 @@ void main() {
         // nunca deja los botones fuera de pantalla.
         let back_y = (h - 12.0 * px - btn_h).max(0.0);
         let by = (back_y - gap - btn_h).max(0.0);
-        let direct_y = (by - gap - row_h).max(0.0);
-        let start_y = (h * 0.20).round();
-        let list_bottom = (direct_y - 10.0 * px).max(start_y + row_h);
-        let max_rows = (((list_bottom - start_y) / (row_h + row_gap)).floor() as usize).clamp(1, 8);
+        let direct_row_h = 38.0 * px;
+        let direct_y = (by - gap - direct_row_h).max(0.0);
+        // El aviso, si lo hay, ocupa una línea más: la lista empieza debajo
+        // para que no se pisen en ventanas bajas.
+        let notice_extra = if notice.is_some() {
+            mpx * 8.5 + 6.0 * px
+        } else {
+            0.0
+        };
+        let start_y = (title_y + title_px * 8.5 + 8.0 * px + notice_extra).round();
+        let list_bottom = (direct_y - 10.0 * px).max(start_y + 24.0 * px);
+        let room = (list_bottom - start_y).max(24.0 * px);
+        // Si el hueco es muy bajo, la fila se encoge antes que invadir la fila
+        // de IP o los botones.
+        let row_h = room.min(direct_row_h).max(24.0 * px);
+        let max_rows = ((room / (row_h + row_gap)).floor() as usize).clamp(1, 8);
         let n = servers.len().min(max_rows);
 
         // Server list
@@ -3454,7 +3520,7 @@ void main() {
         let direct_hover = mouse.0 >= lx
             && mouse.0 <= lx + list_w
             && mouse.1 >= direct_y
-            && mouse.1 <= direct_y + row_h;
+            && mouse.1 <= direct_y + direct_row_h;
         if clicked && direct_hover {
             *selected = direct_idx;
             text_fields.focus(TextFieldId::FindDirect);
@@ -3464,12 +3530,12 @@ void main() {
         } else {
             [0.12, 0.16, 0.22, 0.85]
         };
-        hud.rect(lx, direct_y, list_w, row_h, dbg);
+        hud.rect(lx, direct_y, list_w, direct_row_h, dbg);
         let dlabel = "IP:PUERTO";
         let dlabel_px = px.min(hud.text_pixel_to_fit(84.0 * px, dlabel));
         hud.text_shadow(
             lx + 10.0 * px,
-            (direct_y + row_h * 0.5 - 3.5 * dlabel_px).round(),
+            (direct_y + direct_row_h * 0.5 - 3.5 * dlabel_px).round(),
             dlabel_px,
             [0.72, 0.78, 0.88, 1.0],
             dlabel,
@@ -3481,7 +3547,7 @@ void main() {
             hud,
             direct_input,
             lx + 92.0 * px,
-            (direct_y + row_h * 0.5 - 4.5 * mpx).round(),
+            (direct_y + direct_row_h * 0.5 - 4.5 * mpx).round(),
             (list_w - 102.0 * px).max(40.0),
             mpx,
             direct_focused,

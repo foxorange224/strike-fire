@@ -3075,6 +3075,12 @@ impl App {
             // En primera persona la mano sigue dibujándose durante el
             // colapso para que resbale fuera del encuadre.
             first_person: self.view_mode.is_first_person(),
+            air: if self.player.on_ground {
+                0.0
+            } else {
+                (self.player.velocity.y / 6.0).clamp(-1.0, 1.0)
+            },
+            melee: self.melee_anim,
             health: self.player.health,
             death,
             ragdoll: self.local_ragdoll.as_ref().map(|ragdoll| ragdoll.pose()),
@@ -3153,6 +3159,12 @@ impl App {
                     crouch: pose.crouch,
                     slide: pose.slide,
                     first_person: false,
+                    air: if p.movement.on_ground() {
+                        0.0
+                    } else {
+                        (p.vel.y / 6.0).clamp(-1.0, 1.0)
+                    },
+                    melee: 0.0,
                     health: p.health,
                     death: pose.death,
                     ragdoll: self

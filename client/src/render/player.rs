@@ -117,6 +117,11 @@ pub struct PlayerView {
     pub slide: f32,
     /// En primera persona no se dibuja el cuerpo (solo la mano).
     pub first_person: bool,
+    /// Velocidad vertical normalizada: 0 en el suelo, positiva al subir y
+    /// negativa al caer. Se usa para tuckear brazos y piernas en el aire.
+    pub air: f32,
+    /// Progreso del golpe de melee (1 al empezar, 0 al terminar).
+    pub melee: f32,
     /// Vida del jugador (para HUD).
     pub health: f32,
     /// Progreso del colapso al morir (0 vivo, 1 en el suelo). Solo es visual;
@@ -465,14 +470,7 @@ impl PlayerModel {
         // Golpe hacia delante: la mano retrocede un instante, avanza en -Z
         // (hacia donde mira la cámara) y vuelve. La rotación X negativa inclina
         // el brazo hacia delante; el signo contrario parecía un autogolpe.
-        let t = 1.0 - melee_anim.clamp(0.0, 1.0);
-        let punch = if t < 0.12 {
-            -0.12 * smoothstep(t / 0.12)
-        } else if t < 0.30 {
-            smoothstep((t - 0.12) / 0.18)
-        } else {
-            (1.0 - (t - 0.30) / 0.70).powf(1.6)
-        };
+        let punch = melee_curve(melee_anim);
         let melee_offset = Vec3::new(-0.07 * punch, -0.02 * punch, -0.50 * punch);
         let melee_pitch = -1.05 * punch;
         let melee_roll = 0.20 * punch;
@@ -515,25 +513,38 @@ impl PlayerModel {
                 // Primera persona con modelo custom: dibujar el brazo derecho
                 // como viewmodel anclado a la cámara.
                 if let Some(hand) = &custom.hand {
-                    // La pata se ancla delante de la cámara y el brazo se
-                    // orienta con su eje real (calculado por PCA) para que
-                    // entre desde la esquina inferior derecha como en
-                    // Minecraft, mostrando la pata y el dorso del brazo.
-                    let base = Vec3::new(0.35, -0.30, -0.98) + (pos - HAND_BASE_POS);
-                    let target = Vec3::new(-0.7, 1.0, 0.7).normalize();
+                    // La pata se ancla delante y a la derecha de la cámara, y
+                    // el brazo entra desde fuera de pantalla. El eje real del
+                    // brazo (calculado por PCA) se alinea con una diagonal
+                    // estable, así el viewmodel no depende de la postura que
+                    // tenga el brazo en el modelo de Modelbench.
+                    let shoulder = custom.pivots[skin::atlas::RigJoint::RightArm.index()];
+                    let length = (hand.paw - shoulder).dot(hand.axis).abs().max(MODEL_SCALE);
+                    let target = Vec3::new(-0.58, 0.50, -0.64).normalize();
+                    let paw_target = Vec3::new(0.64, -0.46, -1.05) + (pos - HAND_BASE_POS) * 0.8;
                     let axis = hand.axis.normalize();
                     let align = Mat4::from_quat(glam::Quat::from_rotation_arc(axis, target));
-                    let roll = Mat4::from_axis_angle(axis, 20.0_f32.to_radians());
+                    // El giro se aplica sobre el eje real del brazo, antes de
+                    // alinearlo, para que la pata ruede sobre su propio eje.
+                    let roll = Mat4::from_axis_angle(axis, 25.0_f32.to_radians());
+                    // El brazo se escala por su longitud real para que todos
+                    // los mods ocupen un tamaño parecido en pantalla. Solo se
+                    // enseña el antebrazo: el hombro queda fuera del encuadre.
+                    let scale = (0.55 / length).clamp(MODEL_SCALE * 0.65, MODEL_SCALE * 1.2);
                     let anim = Mat4::from_rotation_x(
-                        -0.35 * punch + 0.35 * death_pitch + 0.25 * self.hand_sway.y * 0.012,
-                    ) * Mat4::from_rotation_z(
-                        0.35 * melee_roll + 0.4 * death_roll + self.hand_sway.x * 0.012,
-                    );
-                    let local = Mat4::from_translation(base)
+                        -0.06 * bounce
+                            + 0.55 * melee_pitch
+                            + 0.55 * death_pitch
+                            + self.hand_sway.y * 0.006,
+                    ) * Mat4::from_rotation_y(-self.hand_sway.x * 0.006)
+                        * Mat4::from_rotation_z(
+                            0.06 * sway + 0.45 * melee_roll + 0.45 * death_roll,
+                        );
+                    let local = Mat4::from_translation(paw_target)
                         * anim
                         * align
                         * roll
-                        * Mat4::from_scale(Vec3::splat(MODEL_SCALE * 2.31))
+                        * Mat4::from_scale(Vec3::splat(scale))
                         * Mat4::from_translation(-hand.paw);
                     let world =
                         camera.view_matrix().inverse() * local * custom.normalize * hand.hierarchy;
@@ -567,15 +578,22 @@ impl PlayerModel {
     }
 
     fn root_matrix(&self, view: &PlayerView) -> Mat4 {
+        let slide = view.slide.clamp(0.0, 1.0);
         // Al deslizarse el cuerpo baja: las piernas van extendidas y el torso
-        // queda casi a ras de suelo.
-        let drop = Vec3::Y * (6.0 * MODEL_SCALE * view.slide.clamp(0.0, 1.0));
+        // queda casi a ras de suelo. Al agacharse baja solo un poco para no
+        // hundir los pies: la pose de las piernas hace el resto.
+        let crouch = view.crouch.clamp(0.0, 1.0) * (1.0 - slide);
+        let drop = Vec3::Y * (6.0 * MODEL_SCALE * slide + 1.4 * MODEL_SCALE * crouch);
+        // Pequeño rebote vertical del paso: da peso al cuerpo sin mover los
+        // pies de la cámara, que se controla por separado.
+        let walk = view.walk_amount.clamp(0.0, 1.35) * (1.0 - slide);
+        let step_bob = Vec3::Y * ((view.walk_phase * 2.0).sin().abs() * 0.022 * walk);
         // Colapso: el modelo pivota sobre los pies y cae hacia delante. El
         // pequeño levantamiento evita que el torso atraviese el suelo al
         // quedar tumbado. La cámara no depende de esto: es solo la pose.
         let death = view.death.clamp(0.0, 1.0);
         let death_lift = Vec3::Y * (0.08 * death);
-        Mat4::from_translation(view.feet - drop + death_lift)
+        Mat4::from_translation(view.feet - drop + step_bob + death_lift)
             * Mat4::from_rotation_y(view.body_yaw_deg.to_radians())
             * Mat4::from_rotation_x(-1.35 * death)
             * Mat4::from_rotation_z(0.28 * death)
@@ -635,47 +653,87 @@ impl PlayerView {
         use skin::atlas::RigJoint;
 
         let slide = self.slide.clamp(0.0, 1.0);
-        let walk = 1.0 - slide;
-        let swing = self.walk_phase.sin() * 0.85 * self.walk_amount * walk;
-        let crouch = self.crouch.clamp(0.0, 1.0) * walk;
-        let idle = (1.0 - self.walk_amount.clamp(0.0, 1.0)).max(0.0);
-        let breathe = (time * 1.7).sin() * 0.03 * idle * (1.0 - self.death.clamp(0.0, 1.0));
-        let lean = -0.7 * crouch + 0.5 * slide;
+        let walk = self.walk_amount.clamp(0.0, 1.35) * (1.0 - slide);
+        let stride = self.walk_phase.sin();
+        let bounce = (self.walk_phase * 2.0).sin().abs();
+        let swing = stride * 0.82 * walk;
+        let crouch = self.crouch.clamp(0.0, 1.0) * (1.0 - slide);
+        let idle = (1.0 - walk.min(1.0)).max(0.0);
+        let breath = (time * 1.7).sin() * 0.04 * idle * (1.0 - self.death.clamp(0.0, 1.0));
+        let sway = (time * 0.8).sin() * 0.018 * idle;
+        let air = self.air.clamp(-1.0, 1.0);
+        let rising = air.max(0.0);
+        let falling = (-air).max(0.0);
+        let punch = melee_curve(self.melee);
+        let lean = -0.68 * crouch + 0.5 * slide - 0.06 * rising;
         let head_yaw = sf_common::math::wrap_yaw(self.yaw_deg - self.body_yaw_deg).to_radians();
         let head_pitch = self.pitch_deg.to_radians() * 0.3 + 0.7 * crouch;
 
         match joint {
-            RigJoint::Body => Mat4::from_rotation_x(lean),
-            RigJoint::Head => Mat4::from_rotation_y(head_yaw) * Mat4::from_rotation_x(head_pitch),
+            RigJoint::Body => {
+                Mat4::from_rotation_y(-swing * 0.14 + punch * 0.12 + sway)
+                    * Mat4::from_rotation_x(lean + 0.03 * bounce * walk)
+                    * Mat4::from_rotation_z(stride * 0.045 * walk + sway * 1.5)
+            }
+            RigJoint::Head => {
+                Mat4::from_rotation_y(head_yaw + swing * 0.05)
+                    * Mat4::from_rotation_x(head_pitch - 0.025 * bounce * walk + 0.12 * falling)
+                    * Mat4::from_rotation_z(-stride * 0.06 * walk - sway)
+            }
             RigJoint::RightArm => {
-                Mat4::from_rotation_x(-swing - 0.4 * crouch - 0.9 * slide + breathe)
+                Mat4::from_rotation_x(
+                    -swing * 1.05 - 0.45 * crouch - 0.9 * slide + breath
+                        - 0.35 * rising
+                        - 1.15 * punch,
+                ) * Mat4::from_rotation_z(-0.06 - 0.05 * falling)
             }
             RigJoint::LeftArm => {
-                Mat4::from_rotation_x(swing - 0.4 * crouch - 0.9 * slide - breathe)
+                Mat4::from_rotation_x(
+                    swing * 1.05 - 0.45 * crouch - 0.9 * slide - breath - 0.35 * rising
+                        + 0.25 * punch,
+                ) * Mat4::from_rotation_z(0.06 + 0.05 * falling)
             }
-            RigJoint::RightLeg => Mat4::from_rotation_x(swing + 1.2 * slide),
-            RigJoint::LeftLeg => Mat4::from_rotation_x(-swing + 1.05 * slide),
+            RigJoint::RightLeg => {
+                Mat4::from_rotation_x(swing * 1.12 + 1.2 * slide + 0.38 * crouch + 0.28 * rising)
+                    * Mat4::from_rotation_z(0.035 * stride * walk)
+            }
+            RigJoint::LeftLeg => {
+                Mat4::from_rotation_x(-swing * 1.12 + 1.05 * slide + 0.32 * crouch + 0.22 * rising)
+                    * Mat4::from_rotation_z(-0.035 * stride * walk)
+            }
         }
     }
 
     /// Matriz local de cada parte en píxeles de modelo (antes de escala/raíz).
     fn part_matrix(&self, part: Part, time: f32) -> Mat4 {
         let slide = self.slide.clamp(0.0, 1.0);
-        let walk = 1.0 - slide;
+        let walk = self.walk_amount.clamp(0.0, 1.35) * (1.0 - slide);
         // El ciclo de marcha se apaga al deslizarse, que tiene pose propia.
-        let swing = self.walk_phase.sin() * 0.85 * self.walk_amount * walk;
-        let crouch = self.crouch.clamp(0.0, 1.0) * walk;
+        let stride = self.walk_phase.sin();
+        let bounce = (self.walk_phase * 2.0).sin().abs();
+        let swing = stride * 0.82 * walk;
+        let crouch = self.crouch.clamp(0.0, 1.0) * (1.0 - slide);
 
         // Respiración en reposo: los brazos se abren y cierran muy despacio,
         // con la misma frecuencia que la mano en primera persona. Se apaga al
         // caminar y al morir para no competir con el balanceo ni el colapso.
-        let idle = (1.0 - self.walk_amount.clamp(0.0, 1.0)).max(0.0);
-        let breathe = (time * 1.7).sin() * 0.03 * idle * (1.0 - self.death.clamp(0.0, 1.0));
+        let idle = (1.0 - walk.min(1.0)).max(0.0);
+        let breathe = (time * 1.7).sin() * 0.04 * idle * (1.0 - self.death.clamp(0.0, 1.0));
+        let sway = (time * 0.8).sin() * 0.018 * idle;
+        let air = self.air.clamp(-1.0, 1.0);
+        let rising = air.max(0.0);
+        let falling = (-air).max(0.0);
+        let punch = melee_curve(self.melee);
 
         // El torso se inclina hacia delante al agacharse y hacia atrás al
         // deslizarse; cabeza y brazos son hijos suyos, así que acompañan.
-        let lean = -0.7 * crouch + 0.5 * slide;
-        let torso = rotate_about(Vec3::new(0.0, 12.0, 0.0), Mat4::from_rotation_x(lean));
+        let lean = -0.68 * crouch + 0.5 * slide - 0.06 * rising;
+        let torso = rotate_about(
+            Vec3::new(0.0, 12.0, 0.0),
+            Mat4::from_rotation_y(-swing * 0.14 + punch * 0.12 + sway)
+                * Mat4::from_rotation_x(lean + 0.03 * bounce * walk)
+                * Mat4::from_rotation_z(stride * 0.045 * walk + sway * 1.5),
+        );
 
         // La cabeza mira a la cámara aunque el cuerpo se haya girado hacia el
         // movimiento: la diferencia se compensa girando solo el cuello.
@@ -687,7 +745,9 @@ impl PlayerView {
                 torso
                     * rotate_about(
                         Vec3::new(0.0, 23.0, 0.0),
-                        Mat4::from_rotation_y(head_yaw) * Mat4::from_rotation_x(pitch),
+                        Mat4::from_rotation_y(head_yaw + swing * 0.05)
+                            * Mat4::from_rotation_x(pitch - 0.025 * bounce * walk + 0.12 * falling)
+                            * Mat4::from_rotation_z(-stride * 0.06 * walk - sway),
                     )
             }
             Part::Body => torso,
@@ -695,23 +755,32 @@ impl PlayerView {
                 torso
                     * rotate_about(
                         Vec3::new(6.0, 22.0, 0.0),
-                        Mat4::from_rotation_x(-swing - 0.4 * crouch - 0.9 * slide + breathe),
+                        Mat4::from_rotation_x(
+                            -swing * 1.05 - 0.45 * crouch - 0.9 * slide + breathe
+                                - 0.35 * rising
+                                - 1.15 * punch,
+                        ) * Mat4::from_rotation_z(-0.06 - 0.05 * falling),
                     )
             }
             Part::LeftArm => {
                 torso
                     * rotate_about(
                         Vec3::new(-6.0, 22.0, 0.0),
-                        Mat4::from_rotation_x(swing - 0.4 * crouch - 0.9 * slide - breathe),
+                        Mat4::from_rotation_x(
+                            swing * 1.05 - 0.45 * crouch - 0.9 * slide - breathe - 0.35 * rising
+                                + 0.25 * punch,
+                        ) * Mat4::from_rotation_z(0.06 + 0.05 * falling),
                     )
             }
             Part::RightLeg => rotate_about(
                 Vec3::new(2.0, 12.0, 0.0),
-                Mat4::from_rotation_x(swing + 1.2 * slide),
+                Mat4::from_rotation_x(swing * 1.12 + 1.2 * slide + 0.38 * crouch + 0.28 * rising)
+                    * Mat4::from_rotation_z(0.035 * stride * walk),
             ),
             Part::LeftLeg => rotate_about(
                 Vec3::new(-2.0, 12.0, 0.0),
-                Mat4::from_rotation_x(-swing + 1.05 * slide),
+                Mat4::from_rotation_x(-swing * 1.12 + 1.05 * slide + 0.32 * crouch + 0.22 * rising)
+                    * Mat4::from_rotation_z(-0.035 * stride * walk),
             ),
         }
     }
@@ -726,6 +795,20 @@ fn rotate_about(pivot: Vec3, rotation: Mat4) -> Mat4 {
 fn smoothstep(value: f32) -> f32 {
     let value = value.clamp(0.0, 1.0);
     value * value * (3.0 - 2.0 * value)
+}
+
+/// Convierte el temporizador de melee (1 al empezar, 0 al terminar) en una
+/// curva de anticipación, golpe y recuperación. La usan el brazo en primera
+/// persona y el rig de la tercera persona para que ambos vayan sincronizados.
+fn melee_curve(melee_anim: f32) -> f32 {
+    let t = 1.0 - melee_anim.clamp(0.0, 1.0);
+    if t < 0.12 {
+        -0.12 * smoothstep(t / 0.12)
+    } else if t < 0.30 {
+        smoothstep((t - 0.12) / 0.18)
+    } else {
+        (1.0 - (t - 0.30) / 0.70).powf(1.6)
+    }
 }
 
 /// Matriz de una parte del ragdoll a partir de su centro y orientación en el
