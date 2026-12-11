@@ -100,9 +100,12 @@ pub struct Renderer {
     settings_slider_tracks: Vec<(SettingId, f32, f32)>,
     /// Última posición del ratón mientras se arrastra el mapa completo.
     map_drag_last: Option<(f32, f32)>,
-    /// Desplazamiento entre el cursor y el centro de la vista previa del
-    /// menú mientras se arrastra. `None` si no hay arrastre activo.
+    /// Última posición del ratón mientras se gira el modelo de las vistas
+    /// previas. `None` si no hay arrastre activo.
     preview_drag: Option<(f32, f32)>,
+    /// Órbita de la cámara de la vista previa: giro horizontal y elevación,
+    /// en radianes, respecto a la vista de tres cuartos inicial.
+    preview_orbit: (f32, f32),
     /// Pose del mod activo aplicada a las vistas previas y al jugador de
     /// muestra. La app la actualiza cada frame antes de dibujar.
     pub preview_pose: sf_common::lua::ModPose,
@@ -155,6 +158,7 @@ void main() {
             settings_slider_tracks: Vec::new(),
             map_drag_last: None,
             preview_drag: None,
+            preview_orbit: (0.0, 0.0),
             preview_pose: sf_common::lua::ModPose::default(),
         })
     }
@@ -605,10 +609,24 @@ void main() {
             gl.disable(glow::DEPTH_TEST);
         }
 
-        // Cámara de tres cuartos: cuerpo entero y un poco de profundidad.
-        let mut camera = Camera::new(glam::Vec3::new(0.78, 1.30, -3.35), 0.0, 0.0);
+        // Cámara de tres cuartos sobre el jugador. El arrastre orbita alrededor
+        // del modelo, pero el marco y la plataforma siguen fijos en pantalla.
+        let target = glam::Vec3::new(0.0, 0.92, 0.0);
+        let base_offset = glam::Vec3::new(0.78, 0.38, -3.35);
+        let radius = base_offset.length();
+        let base_azimuth = base_offset.x.atan2(-base_offset.z);
+        let base_elevation = (base_offset.y / radius).asin();
+        let azimuth = base_azimuth + self.preview_orbit.0;
+        let elevation = (base_elevation + self.preview_orbit.1).clamp(-0.12, 0.85);
+        let camera_pos = target
+            + glam::Vec3::new(
+                radius * elevation.cos() * azimuth.sin(),
+                radius * elevation.sin(),
+                -radius * elevation.cos() * azimuth.cos(),
+            );
+        let mut camera = Camera::new(camera_pos, 0.0, 0.0);
         camera.fov_y_deg = 36.0;
-        let dir = (glam::Vec3::new(0.0, 0.92, 0.0) - camera.position).normalize_or_zero();
+        let dir = (target - camera.position).normalize_or_zero();
         camera.yaw = (-dir.x).atan2(-dir.z).to_degrees();
         camera.pitch = dir.y.asin().to_degrees();
         let aspect = w as f32 / h as f32;
@@ -710,8 +728,38 @@ void main() {
         }
     }
 
-    /// Vista previa arrastrable del jugador en el menú principal. Guarda la
-    /// posición al soltar el ratón para conservarla entre sesiones.
+    /// Actualiza la órbita de la vista previa al arrastrar sobre el modelo.
+    /// El marco no se mueve: solo cambia el ángulo desde el que se mira.
+    fn update_preview_orbit(
+        &mut self,
+        rect: (f32, f32, f32, f32),
+        mouse: (f32, f32),
+        clicked: bool,
+        mouse_down: bool,
+    ) {
+        let inside = mouse.0 >= rect.0
+            && mouse.0 <= rect.0 + rect.2
+            && mouse.1 >= rect.1
+            && mouse.1 <= rect.1 + rect.3;
+        if clicked && inside {
+            self.preview_drag = Some(mouse);
+        }
+        let Some(last) = self.preview_drag else {
+            return;
+        };
+        if !mouse_down {
+            self.preview_drag = None;
+            return;
+        }
+        let dx = mouse.0 - last.0;
+        let dy = mouse.1 - last.1;
+        self.preview_orbit.0 -= dx * 0.012;
+        self.preview_orbit.1 = (self.preview_orbit.1 - dy * 0.008).clamp(-0.22, 0.74);
+        self.preview_drag = Some(mouse);
+    }
+
+    /// Vista previa fija del jugador en el menú principal. El modelo se puede
+    /// girar arrastrando dentro del marco.
     #[allow(clippy::too_many_arguments)]
     pub fn draw_menu_preview(
         &mut self,
@@ -722,41 +770,27 @@ void main() {
         mouse: (f32, f32),
         clicked: bool,
         mouse_down: bool,
-        settings: &mut Settings,
     ) {
-        let rect = menu_preview_rect(width, height, settings);
-        let inside = mouse.0 >= rect.0
-            && mouse.0 <= rect.0 + rect.2
-            && mouse.1 >= rect.1
-            && mouse.1 <= rect.1 + rect.3;
-        if clicked && inside {
-            let cx = rect.0 + rect.2 * 0.5;
-            let cy = rect.1 + rect.3 * 0.5;
-            self.preview_drag = Some((mouse.0 - cx, mouse.1 - cy));
-        }
-        if let Some((off_x, off_y)) = self.preview_drag {
-            if mouse_down {
-                settings.menu_preview_x = ((mouse.0 - off_x) / width.max(1) as f32).clamp(0.0, 1.0);
-                settings.menu_preview_y =
-                    ((mouse.1 - off_y) / height.max(1) as f32).clamp(0.0, 1.0);
-            } else {
-                self.preview_drag = None;
-                let _ = settings.save();
-            }
-        }
-        let rect = menu_preview_rect(width, height, settings);
+        let rect = menu_preview_rect(width, height);
+        self.update_preview_orbit(rect, mouse, clicked, mouse_down);
         self.draw_preview_panel(gl, width, height, rect, time);
     }
 
-    /// Vista previa grande de APARIENCIA. Usa el mismo panel que el menú.
+    /// Vista previa grande de APARIENCIA. Usa el mismo panel que el menú y
+    /// también permite girar el modelo arrastrando.
+    #[allow(clippy::too_many_arguments)]
     pub fn draw_appearance_preview(
         &mut self,
         gl: &glow::Context,
         width: u32,
         height: u32,
         time: f32,
+        mouse: (f32, f32),
+        clicked: bool,
+        mouse_down: bool,
     ) {
         let rect = appearance_preview_rect(width, height);
+        self.update_preview_orbit(rect, mouse, clicked, mouse_down);
         self.draw_preview_panel(gl, width, height, rect, time);
     }
 
@@ -1587,7 +1621,7 @@ void main() {
         if screen == MenuScreen::Main {
             // Vista previa del aspecto: el panel 3D ya está pintado; aquí van
             // el marco, la etiqueta y el botón que abre APARIENCIA.
-            let preview = menu_preview_rect(width, height, settings);
+            let preview = menu_preview_rect(width, height);
             let border = [0.30, 0.42, 0.64, 0.85];
             hud.rect(
                 preview.0 - px,
@@ -2302,19 +2336,34 @@ void main() {
             hud.rect(px0 + pw0, py0, px, ph0, border);
         }
 
-        let total_rows = 1 + catalog.mods.len();
-        *selected = (*selected).min(total_rows.saturating_sub(1));
+        // En MODS solo se listan mods instalados. La piel predeterminada es
+        // parte del motor y solo aparece en APARIENCIA, donde sí es una opción
+        // de aspecto seleccionable.
+        let show_default = appearance;
+        let total_rows = catalog.mods.len() + usize::from(show_default);
+        if show_default {
+            *selected = (*selected).min(total_rows.saturating_sub(1));
+        } else if catalog.mods.is_empty() {
+            *selected = 0;
+        } else {
+            *selected = (*selected).clamp(1, catalog.mods.len());
+        }
+        let selected_row = if show_default {
+            *selected
+        } else {
+            selected.saturating_sub(1)
+        };
         let row_h = (54.0 * px).max(40.0);
         let row_gap = 8.0 * px;
         let list_top = panel_top + 8.0 * px;
         let list_bottom = panel_bottom - 8.0 * px;
         let row_x = content_x + 8.0 * px;
         let row_w = (list_w - 16.0 * px).max(40.0);
-        let content_h = total_rows as f32 * (row_h + row_gap) - row_gap;
+        let content_h = (total_rows as f32 * (row_h + row_gap) - row_gap).max(0.0);
         let view_h = (list_bottom - list_top).max(1.0);
         let max_scroll = (content_h - view_h).max(0.0);
         *scroll = scroll.clamp(0.0, max_scroll);
-        let selected_top = list_top + *selected as f32 * (row_h + row_gap);
+        let selected_top = list_top + selected_row as f32 * (row_h + row_gap);
         if selected_top - *scroll < list_top {
             *scroll = selected_top - list_top;
         } else if selected_top - *scroll + row_h > list_bottom {
@@ -2328,7 +2377,11 @@ void main() {
                 (list_bottom - 18.0 * px).round(),
                 px,
                 [0.55, 0.6, 0.7, 1.0],
-                "NO HAY MODS EN MODS/",
+                if appearance {
+                    "SOLO PIEL PREDETERMINADA"
+                } else {
+                    "NO HAY MODS EN MODS/"
+                },
             );
         }
         if let Some(error) = &catalog.error {
@@ -2347,10 +2400,14 @@ void main() {
             if ry < list_top - 1.0 || ry + row_h > list_bottom + 1.0 {
                 continue;
             }
-            let entry = if index == 0 {
-                None
+            let entry = if show_default {
+                if index == 0 {
+                    None
+                } else {
+                    catalog.mods.get(index - 1)
+                }
             } else {
-                catalog.mods.get(index - 1)
+                catalog.mods.get(index)
             };
             let valid = entry.is_none_or(|entry| entry.is_valid());
             let is_active = match entry {
@@ -2364,10 +2421,14 @@ void main() {
                 && mouse.1 >= ry
                 && mouse.1 <= ry + row_h;
             if clicked && hover {
-                *selected = index;
+                *selected = if show_default { index } else { index + 1 };
             }
-            let selected_row = *selected == index;
-            let background = if selected_row {
+            let row_selected = if show_default {
+                *selected == index
+            } else {
+                *selected == index + 1
+            };
+            let background = if row_selected {
                 [0.22, 0.36, 0.58, 0.94]
             } else if !valid {
                 [0.15, 0.09, 0.10, 0.90]
@@ -2459,7 +2520,9 @@ void main() {
             }
         }
 
-        // Panel de detalle de la fila seleccionada.
+        // Panel de detalle de la fila seleccionada. En MODS sin mods no se
+        // muestra la piel predeterminada: no es un mod instalado.
+        let no_mods = !appearance && catalog.mods.is_empty();
         let detail_entry = if *selected == 0 {
             None
         } else {
@@ -2481,9 +2544,13 @@ void main() {
             .map_or(panel_top, |layout| layout.preview.1);
         let mut cursor_y = (detail_top + detail_pad * 0.5).round();
 
-        let detail_name = detail_entry
-            .map(|entry| entry.name())
-            .unwrap_or("PIEL PREDETERMINADA");
+        let detail_name = if no_mods {
+            "SIN MODS"
+        } else {
+            detail_entry
+                .map(|entry| entry.name())
+                .unwrap_or("PIEL PREDETERMINADA")
+        };
         let detail_title_px = (mpx * 2.0)
             .min(hud.text_pixel_to_fit(detail_w, detail_name))
             .max(mpx);
@@ -2498,6 +2565,16 @@ void main() {
 
         let mut lines: Vec<(String, [f32; 4])> = Vec::new();
         match detail_entry {
+            None if no_mods => {
+                lines.push((
+                    "NO HAY MODS INSTALADOS.".to_string(),
+                    [0.82, 0.88, 0.96, 1.0],
+                ));
+                lines.push((
+                    "AÑADE UNA CARPETA CON MOD.LUA EN MODS/.".to_string(),
+                    [0.68, 0.74, 0.84, 1.0],
+                ));
+            }
             None => {
                 lines.push((
                     if active_id.is_none() {
@@ -2653,7 +2730,11 @@ void main() {
 
         // Aplicar la fila activa vuelve a leer sus archivos: útil mientras se
         // edita un mod. Los mods inválidos nunca se pueden aplicar.
-        let can_apply = detail_entry.is_none_or(|entry| entry.is_valid());
+        let can_apply = if appearance {
+            detail_entry.is_none_or(|entry| entry.is_valid())
+        } else {
+            !catalog.mods.is_empty() && detail_entry.is_some_and(|entry| entry.is_valid())
+        };
         let apply_hover = can_apply
             && mouse.0 >= apply_x
             && mouse.0 <= apply_x + apply_w
@@ -4382,26 +4463,17 @@ fn ui_scale(width: f32, height: f32) -> f32 {
     (height / 760.0).min(width / 1280.0).round().clamp(1.0, 3.0)
 }
 
-/// Rectángulo de la vista previa del jugador en el menú principal. Las
-/// coordenadas son de pantalla, con origen arriba a la izquierda.
-pub fn menu_preview_rect(
-    width: u32,
-    height: u32,
-    settings: &crate::settings::Settings,
-) -> (f32, f32, f32, f32) {
+/// Rectángulo fijo de la vista previa del jugador en el menú principal. Se
+/// ancla abajo a la derecha para no tapar los botones; solo el modelo gira.
+pub fn menu_preview_rect(width: u32, height: u32) -> (f32, f32, f32, f32) {
     let (w, h) = (width as f32, height as f32);
+    let px = ui_scale(w, h);
     let ph = (h * 0.44).clamp(170.0, 430.0);
     let pw = (ph * 0.72).clamp(130.0, 320.0);
-    let cx = (settings.menu_preview_x * w)
-        .clamp(pw * 0.5 + 8.0, (w - pw * 0.5 - 8.0).max(pw * 0.5 + 8.0));
-    let cy = (settings.menu_preview_y * h)
-        .clamp(ph * 0.5 + 8.0, (h - ph * 0.5 - 46.0).max(ph * 0.5 + 8.0));
-    (
-        (cx - pw * 0.5).round(),
-        (cy - ph * 0.5).round(),
-        pw.round(),
-        ph.round(),
-    )
+    let margin = 24.0 * px;
+    let x = (w - pw - margin).max(8.0);
+    let y = (h - ph - 58.0 * px).max(8.0);
+    (x.round(), y.round(), pw.round(), ph.round())
 }
 
 /// Geometría compartida por la pantalla APARIENCIA y su vista previa 3D.

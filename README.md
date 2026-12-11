@@ -433,19 +433,24 @@ sin hooks. Si existe `mod.lua`, tiene prioridad.
 1. Al arrancar, el cliente escanea `mods/` y carga la piel guardada en
    `settings.json` (`skin_mod`). Si el campo no existe (ajustes antiguos), se
    mantiene el comportamiento anterior: se carga el primer mod válido.
-2. Las pantallas **MODS** y **APARIENCIA** permiten elegir la piel o addon;
-   APARIENCIA muestra una vista previa 3D grande con el mod aplicado:
-   - Lista todos los mods encontrados, incluidos los inválidos, con el motivo
-     del fallo. Solo los válidos se pueden aplicar.
-   - La piel activa se marca `ACTIVA`; la fila seleccionada se confirma con
-     **APLICAR** o `Enter` (un clic solo selecciona).
+2. Las pantallas **MODS** y **APARIENCIA** permiten elegir la piel o addon:
+   - **MODS** lista solo los mods instalados. La piel predeterminada forma
+     parte del motor y no aparece como si fuera un mod.
+   - **APARIENCIA** incluye la **PIEL PREDETERMINADA** como primer aspecto,
+     además de los mods, y muestra una vista previa 3D grande con el aspecto
+     aplicado. En el menú principal también hay una vista previa del jugador.
+   - El marco de las vistas previas es fijo. Arrastra dentro del marco para
+     girar el modelo 3D y verlo desde otro ángulo.
+   - La lista incluye los mods inválidos con el motivo del fallo. Solo los
+     válidos se pueden aplicar. La piel activa se marca `ACTIVA`; la fila
+     seleccionada se confirma con **APLICAR** o `Enter` (un clic solo
+     selecciona).
    - **RECARGAR LISTA** (o `R`) vuelve a escanear `mods/` sin reiniciar.
    - La piel se cambia en caliente: no hace falta reiniciar. Si la carga
      falla, se conserva la piel anterior y se muestra el error. Volver a
      aplicar la piel activa relee sus archivos del disco.
    - Si el mod activo desaparece del disco, la piel ya cargada se mantiene en
-     memoria y la pantalla avisa; no se cambia sola. La primera fila,
-     **PIEL PREDETERMINADA**, siempre está disponible.
+     memoria y la pantalla avisa; no se cambia sola.
 3. Los mods con el mismo `id` se marcan inválidos a partir del primero en
    orden de carpeta, para que la selección guardada no sea ambigua.
 4. Si no hay ningún mod válido, se usa la piel procedimental por defecto

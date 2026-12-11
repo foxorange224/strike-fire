@@ -429,10 +429,6 @@ pub struct Settings {
     /// - `Some("")`: piel procedimental, sin mods.
     /// - `Some(id)`: ese mod.
     pub skin_mod: Option<String>,
-    /// Centro de la vista previa del jugador en el menú principal, en
-    /// fracciones de pantalla (0..1). Se puede arrastrar con el ratón.
-    pub menu_preview_x: f32,
-    pub menu_preview_y: f32,
     /// Pantalla completa sin bordes. Se aplica al cambiar el ajuste y al
     /// arrancar; F11 sigue funcionando como atajo.
     pub fullscreen: bool,
@@ -461,8 +457,6 @@ impl Default for Settings {
             voice_positional: true,
             recent_server: String::new(),
             skin_mod: None,
-            menu_preview_x: 0.81,
-            menu_preview_y: 0.60,
             fullscreen: false,
             keys: KeyBindings::default(),
         }
@@ -492,10 +486,6 @@ impl Settings {
         self.fov = finite_or(self.fov, defaults.fov).clamp(60.0, 110.0);
         self.minimap_x = finite_or(self.minimap_x, defaults.minimap_x).clamp(0.0, 1.0);
         self.minimap_y = finite_or(self.minimap_y, defaults.minimap_y).clamp(0.0, 1.0);
-        self.menu_preview_x =
-            finite_or(self.menu_preview_x, defaults.menu_preview_x).clamp(0.0, 1.0);
-        self.menu_preview_y =
-            finite_or(self.menu_preview_y, defaults.menu_preview_y).clamp(0.0, 1.0);
         self.master_volume = finite_or(self.master_volume, defaults.master_volume).clamp(0.0, 1.0);
         self.music_volume = finite_or(self.music_volume, defaults.music_volume).clamp(0.0, 1.0);
         self.voice_volume = finite_or(self.voice_volume, defaults.voice_volume).clamp(0.0, 1.0);

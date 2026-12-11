@@ -279,7 +279,8 @@ pub struct App {
     /// Catálogo de pieles descubiertas en `mods/`. Se refresca al abrir la
     /// pantalla MODS y con su botón de recarga.
     mod_catalog: ModCatalog,
-    /// Fila seleccionada en MODS: 0 = piel predeterminada, 1.. = mods.
+    /// Fila seleccionada en la lista de mods: 0 = piel predeterminada (solo
+    /// APARIENCIA), 1.. = mods instalados.
     mods_selected: usize,
     /// Desplazamiento vertical de la lista de mods, en píxeles.
     mods_scroll: f32,
@@ -817,8 +818,8 @@ impl App {
     fn open_mods(&mut self) {
         self.rebinding = None;
         self.text_fields.blur();
-        self.refresh_mods();
         self.menu_screen = MenuScreen::Mods;
+        self.refresh_mods();
         self.menu_clicked = false;
         self.menu_cooldown = 0.0;
         self.mods_scroll = 0.0;
@@ -872,6 +873,25 @@ impl App {
             }
             _ => self.mods_notice.take(),
         };
+        self.normalize_mods_selection();
+    }
+
+    /// Ajusta la selección al modo de la pantalla. MODS no muestra la fila
+    /// predeterminada, así que su índice válido empieza en 1; APARIENCIA sí la
+    /// incluye como primer aspecto.
+    fn normalize_mods_selection(&mut self) {
+        let count = self.mod_catalog.mods.len();
+        self.mods_selected = if self.menu_screen == MenuScreen::Appearance {
+            self.mods_selected.min(count)
+        } else if self.menu_screen == MenuScreen::Mods {
+            if count == 0 {
+                0
+            } else {
+                self.mods_selected.clamp(1, count)
+            }
+        } else {
+            self.mods_selected.min(count)
+        };
     }
 
     /// Carga y aplica la fila seleccionada en MODS. Si algo falla, la piel
@@ -879,6 +899,11 @@ impl App {
     fn apply_selected_mod(&mut self) {
         let selected = self.mods_selected;
         if selected > self.mod_catalog.mods.len() {
+            return;
+        }
+        // En MODS la fila 0 no existe: aplicar la predeterminada solo tiene
+        // sentido desde APARIENCIA.
+        if self.menu_screen == MenuScreen::Mods && selected == 0 {
             return;
         }
         let selected_entry = if selected == 0 {
@@ -964,8 +989,8 @@ impl App {
     fn open_appearance(&mut self) {
         self.rebinding = None;
         self.text_fields.blur();
-        self.refresh_mods();
         self.menu_screen = MenuScreen::Appearance;
+        self.refresh_mods();
         self.menu_clicked = false;
         self.menu_cooldown = 0.0;
         self.mods_scroll = 0.0;
@@ -1464,31 +1489,41 @@ impl App {
                 }
                 _ => false,
             },
-            MenuScreen::Mods | MenuScreen::Appearance => match code {
-                KeyCode::ArrowUp => {
-                    self.mods_selected = self.mods_selected.saturating_sub(1);
-                    true
-                }
-                KeyCode::ArrowDown => {
-                    if self.mods_selected < self.mod_catalog.mods.len() {
-                        self.mods_selected += 1;
+            MenuScreen::Mods | MenuScreen::Appearance => {
+                let appearance = self.menu_screen == MenuScreen::Appearance;
+                match code {
+                    KeyCode::ArrowUp => {
+                        // En MODS no se puede bajar de la primera fila, que ya
+                        // es un mod; APARIENCIA sí permite elegir la default.
+                        let min = if appearance {
+                            0
+                        } else {
+                            usize::from(!self.mod_catalog.mods.is_empty())
+                        };
+                        self.mods_selected = self.mods_selected.saturating_sub(1).max(min);
+                        true
                     }
-                    true
+                    KeyCode::ArrowDown => {
+                        if self.mods_selected < self.mod_catalog.mods.len() {
+                            self.mods_selected += 1;
+                        }
+                        true
+                    }
+                    KeyCode::KeyR => {
+                        self.refresh_mods();
+                        true
+                    }
+                    KeyCode::Enter | KeyCode::Space => {
+                        self.apply_selected_mod();
+                        true
+                    }
+                    KeyCode::Backspace => {
+                        self.menu_screen = MenuScreen::Main;
+                        true
+                    }
+                    _ => false,
                 }
-                KeyCode::KeyR => {
-                    self.refresh_mods();
-                    true
-                }
-                KeyCode::Enter | KeyCode::Space => {
-                    self.apply_selected_mod();
-                    true
-                }
-                KeyCode::Backspace => {
-                    self.menu_screen = MenuScreen::Main;
-                    true
-                }
-                _ => false,
-            },
+            }
             MenuScreen::Settings => {
                 match code {
                     KeyCode::Tab => {
@@ -1757,10 +1792,17 @@ impl App {
                 self.mouse_pos,
                 self.menu_clicked,
                 self.mouse_left_down,
-                &mut self.settings,
             );
         } else if self.menu_screen == MenuScreen::Appearance {
-            renderer.draw_appearance_preview(&gl_window.gl, width, height, self.menu_time);
+            renderer.draw_appearance_preview(
+                &gl_window.gl,
+                width,
+                height,
+                self.menu_time,
+                self.mouse_pos,
+                self.menu_clicked,
+                self.mouse_left_down,
+            );
         }
 
         let mut editor_action = MinimapEditorAction::None;
