@@ -162,11 +162,19 @@ fn main() {
         .arg("-o")
         .arg(&obj)
         .status();
+    // En los builds GNU de Windows el icono y el manifiesto son parte del
+    // ejecutable. Si `windres` falta, el paquete saldría incompleto: es mejor
+    // fallar en el build que publicar un cliente sin icono ni Common Controls.
+    let gnu_windows = std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("gnu");
     match status {
         Ok(s) if s.success() => {
             println!("cargo:rustc-link-arg={}", obj.display());
         }
+        Ok(s) if gnu_windows => panic!("windres terminó con {s}; revisa mingw-w64"),
         Ok(s) => println!("cargo:warning=windres terminó con {s}"),
+        Err(err) if gnu_windows => {
+            panic!("no se encontró {windres}: {err}; instala mingw-w64")
+        }
         Err(err) => println!("cargo:warning=no se encontró {windres}: {err}"),
     }
 }

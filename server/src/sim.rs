@@ -2,18 +2,21 @@ use crate::net::{NetEvent, bind, send_msg};
 use crate::session::{AUTO_RESPAWN_DELAY, GRENADE_COOLDOWN, MANUAL_RESPAWN_DELAY, SessionTable};
 use glam::Vec3;
 use sf_common::chat::{ChatCommand, ChatLine, ServerAction, parse_command, sanitize_chat};
-use sf_common::combat::{HitZone, closest_zone, raycast_player};
+use sf_common::combat::{HitZone, closest_zone, melee_damage, raycast_player};
 use sf_common::consts::{PROTOCOL_VERSION, TICK_HZ};
 use sf_common::grenade::Grenade;
 use sf_common::lua::{LuaModMeta, ModAction, ModHost, ModRuntime, ModState};
 use sf_common::nickname::sanitize_nickname;
 use sf_common::physics::MovementFlags;
+use sf_common::physics::player::resolve_player_contacts;
 use sf_common::protocol::{
     ClientMsg, DeathInfo, PlayerState as NetPlayerState, ServerMsg, Snapshot, Team,
 };
 use sf_common::script::ScriptLog;
 use sf_common::tick::{FixedStepper, StepInfo};
-use sf_common::tuning::{MELEE_COOLDOWN_SECS, MELEE_DAMAGE, MELEE_RANGE};
+use sf_common::tuning::{
+    MELEE_COOLDOWN_SECS, MELEE_KNOCKBACK_LIFT, MELEE_KNOCKBACK_SPEED, MELEE_RANGE,
+};
 use sf_common::world::{Block, Material, World};
 use std::net::{SocketAddr, UdpSocket};
 use std::path::PathBuf;
@@ -520,6 +523,33 @@ pub fn run(
                             RunOutcome::Shutdown
                         };
                     }
+                    ClientMsg::Disconnect => {
+                        let Some(session) = sessions.sessions.remove(&from) else {
+                            continue;
+                        };
+                        log::info!(
+                            "jugador {} desconectado limpiamente ({})",
+                            session.id,
+                            session.name
+                        );
+                        broadcast(
+                            &handle.socket,
+                            &sessions,
+                            &ServerMsg::PlayerLeft {
+                                id: session.id,
+                                name: session.name,
+                            },
+                        );
+                        if host_id == Some(session.id) {
+                            // El host se ha ido: el servidor se apaga entero.
+                            broadcast(
+                                &handle.socket,
+                                &sessions,
+                                &ServerMsg::ServerShutdown { restart: false },
+                            );
+                            return RunOutcome::Shutdown;
+                        }
+                    }
                     ClientMsg::Voice { seq, data } => {
                         sessions.touch(from);
                         let Some(session) = sessions.sessions.get_mut(&from) else {
@@ -572,7 +602,7 @@ pub fn run(
                         // Origen autoritativo: se ignora el que manda el
                         // cliente y se usa el ojo del jugador en el servidor.
                         let now = Instant::now();
-                        let (attacker_id, origin) = {
+                        let (attacker_id, origin, airborne) = {
                             let Some(attacker) = sessions.sessions.get_mut(&from) else {
                                 continue;
                             };
@@ -587,8 +617,22 @@ pub fn run(
                                 continue;
                             }
                             attacker.last_melee = Some(now);
-                            (attacker.id, attacker.state.eye_position())
+                            (
+                                attacker.id,
+                                attacker.state.eye_position(),
+                                !attacker.state.on_ground,
+                            )
                         };
+
+                        // La animación se difunde siempre, incluso si el golpe
+                        // no alcanza a nadie: los demás deben ver el brazo.
+                        broadcast(
+                            &handle.socket,
+                            &sessions,
+                            &ServerMsg::MeleeSwing {
+                                attacker: attacker_id,
+                            },
+                        );
 
                         // Objetivo y zona más cercanos al rayo, solo entre
                         // vivos. Las cajas se giran con la guiñada del cuerpo
@@ -613,12 +657,20 @@ pub fn run(
                             }
                         }
                         if let Some((target, zone, _)) = best {
-                            let dmg = MELEE_DAMAGE * zone.multiplier();
+                            let dmg = melee_damage(airborne);
                             let impulse = dir * 7.0 + Vec3::Y * 2.0;
+                            // El retroceso es una velocidad que decae en el
+                            // step del jugador, no un desplazamiento
+                            // instantáneo. Se ve suave en todos los clientes y
+                            // levanta los pies ~0.2 bloques.
+                            let push_dir = Vec3::new(dir.x, 0.0, dir.z).normalize_or_zero();
+                            let knockback =
+                                push_dir * MELEE_KNOCKBACK_SPEED + Vec3::Y * MELEE_KNOCKBACK_LIFT;
                             let mut killed = false;
                             if let Some(s) = sessions.sessions.values_mut().find(|s| s.id == target)
                             {
                                 let was_alive = s.state.health > 0.0;
+                                s.state.apply_knockback(knockback);
                                 s.state.health = (s.state.health - dmg).max(0.0);
                                 if was_alive && s.state.health <= 0.0 {
                                     s.mark_dead(DeathInfo { zone, impulse });
@@ -637,6 +689,7 @@ pub fn run(
                                 target,
                                 dmg,
                                 zone,
+                                knockback,
                             };
                             broadcast(&handle.socket, &sessions, &hit);
                         }
@@ -681,6 +734,7 @@ pub fn run(
         // Limpiar clientes que dejaron de enviar keepalive/input y avisar al
         // resto. La lista del snapshot también lo refleja, pero el evento
         // permite mostrar el mensaje de salida al instante.
+        let mut host_left = false;
         for session in sessions.remove_stale() {
             log::info!("jugador {} desconectado ({})", session.id, session.name);
             let left = ServerMsg::PlayerLeft {
@@ -689,22 +743,18 @@ pub fn run(
             };
             broadcast(&handle.socket, &sessions, &left);
             if host_id == Some(session.id) {
-                host_id = None;
+                host_left = true;
             }
         }
-        // Si el host se fue, el jugador vivo más antiguo (id más bajo) hereda
-        // el rol para que el servidor siga siendo administrable.
-        if host_id.is_none() {
-            if let Some(next) = sessions.sessions.values().min_by_key(|s| s.id) {
-                host_id = Some(next.id);
-                let name = next.name.clone();
-                log::info!("nuevo host: {} ({})", next.id, name);
-                broadcast_chat(
-                    &handle.socket,
-                    &sessions,
-                    ChatLine::system(format!("{name} es ahora el host del servidor.")),
-                );
-            }
+        // El host no se hereda: si desaparece, el servidor completo se apaga.
+        if host_left {
+            log::info!("el host se ha desconectado; apagando el servidor");
+            broadcast(
+                &handle.socket,
+                &sessions,
+                &ServerMsg::ServerShutdown { restart: false },
+            );
+            return RunOutcome::Shutdown;
         }
 
         for _ in 0..info.steps {
@@ -739,6 +789,29 @@ pub fn run(
                     }
                 }
             }
+
+            // Contactos entre jugadores: se resuelven después de mover a todos
+            // para que el empuje use las posiciones de este mismo tick. Solo el
+            // que avanza imprime velocidad al otro; las posiciones se mueven en
+            // los ticks siguientes, nunca de golpe.
+            let contacts: Vec<(u32, sf_common::physics::PlayerState, Vec3)> = sessions
+                .sessions
+                .values()
+                .filter(|s| !s.is_dead())
+                .map(|s| (s.id, s.state.clone(), s.input.wish_dir()))
+                .collect();
+            if contacts.len() >= 2 {
+                let wishes: Vec<Vec3> = contacts.iter().map(|(_, _, wish)| *wish).collect();
+                let mut states: Vec<sf_common::physics::PlayerState> =
+                    contacts.iter().map(|(_, state, _)| state.clone()).collect();
+                resolve_player_contacts(&world, &mut states, &wishes, 1.0 / TICK_HZ as f32);
+                for (index, (id, _, _)) in contacts.iter().enumerate() {
+                    if let Some(session) = sessions.sessions.values_mut().find(|s| s.id == *id) {
+                        session.state.push_vel = states[index].push_vel;
+                    }
+                }
+            }
+
             // Simular granadas y aplicar daño solo a jugadores vivos.
             let mut exploded = Vec::new();
             for (g, owner) in grenades.iter_mut() {
@@ -834,27 +907,33 @@ pub fn run(
             let players: Vec<NetPlayerState> = sessions
                 .sessions
                 .values()
-                .map(|s| NetPlayerState {
-                    id: s.id,
-                    name: s.name.clone(),
-                    pos: s.state.position,
-                    vel: s.state.velocity,
-                    yaw: s.input.yaw,
-                    pitch: s.input.pitch,
-                    movement: MovementFlags::from_input(
-                        &s.input,
-                        s.state.sneaking,
-                        s.state.sliding,
-                        s.state.on_ground,
-                        s.state.velocity.y,
-                    ),
-                    eye_height: s.state.eye_height,
-                    health: s.state.health,
-                    death: s.death_info,
-                    ping_ms: s.ping_ms,
-                    kills: s.kills,
-                    deaths: s.deaths,
-                    team: Team::for_player(s.id, teams),
+                .map(|s| {
+                    let wish = s.input.wish_dir();
+                    NetPlayerState {
+                        id: s.id,
+                        name: s.name.clone(),
+                        pos: s.state.position,
+                        vel: s.state.velocity,
+                        yaw: s.input.yaw,
+                        pitch: s.input.pitch,
+                        movement: MovementFlags::from_input(
+                            &s.input,
+                            s.state.sneaking,
+                            s.state.sliding,
+                            s.state.on_ground,
+                            s.state.velocity.y,
+                        ),
+                        move_dir: glam::Vec2::new(wish.x, wish.z),
+                        knockback: s.state.knockback,
+                        push_vel: s.state.push_vel,
+                        eye_height: s.state.eye_height,
+                        health: s.state.health,
+                        death: s.death_info,
+                        ping_ms: s.ping_ms,
+                        kills: s.kills,
+                        deaths: s.deaths,
+                        team: Team::for_player(s.id, teams),
+                    }
                 })
                 .collect();
             let snap = ServerMsg::Snapshot(Snapshot {

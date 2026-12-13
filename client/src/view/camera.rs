@@ -58,11 +58,28 @@ impl Camera {
     /// la orientación de la pantalla.
     pub fn view_matrix(&self) -> Mat4 {
         let forward = self.forward();
-        let up = if self.roll.abs() > 1e-4 {
-            glam::Quat::from_axis_angle(forward, self.roll.to_radians()) * Vec3::Y
+        // Al mirar exactamente arriba o abajo, `Vec3::Y` es paralelo a la
+        // dirección y el producto vectorial de `look_to_mat4` degenera. Se usa
+        // la dirección horizontal del yaw como referencia de giro: la cámara
+        // sigue siendo estable y sin NaN en la vertical.
+        //
+        // El signo debe ser el del límite: +horizontal al mirar abajo y
+        // -horizontal al mirar arriba. Usar siempre +horizontal invertía la
+        // pantalla 180° justo al llegar a +90° (la cabeza parecía torcerse
+        // hacia abajo).
+        let horizontal = Vec3::new(
+            -self.yaw.to_radians().sin(),
+            0.0,
+            -self.yaw.to_radians().cos(),
+        );
+        let mut up = if forward.cross(Vec3::Y).length_squared() < 1e-8 {
+            -forward.y.signum() * horizontal
         } else {
             Vec3::Y
         };
+        if self.roll.abs() > 1e-4 {
+            up = glam::Quat::from_axis_angle(forward, self.roll.to_radians()) * up;
+        }
         view::look_to_mat4(self.position, forward, up)
     }
 
@@ -108,6 +125,48 @@ mod tests {
         let clip = vp * Vec4::new(2.0, 0.0, -10.0, 1.0);
         let ndc = clip.truncate() / clip.w;
         assert!(ndc.x > 0.0, "x: {}", ndc.x);
+    }
+
+    /// Mirar exactamente arriba o abajo no debe producir NaN ni una base de
+    /// cámara degenerada. La referencia de giro pasa a ser el yaw horizontal.
+    #[test]
+    fn la_vertical_exacta_no_degenera_la_camara() {
+        for pitch in [90.0, -90.0] {
+            let camera = Camera::new(Vec3::new(1.0, 2.0, 3.0), 35.0, pitch);
+            let vp = camera.view_projection(16.0 / 9.0);
+            assert!(
+                vp.to_cols_array().iter().all(|v| v.is_finite()),
+                "pitch {pitch}: matriz no finita"
+            );
+            let point = camera.position + camera.forward() * 10.0;
+            let clip = vp * point.extend(1.0);
+            assert!(clip.w > 0.0, "pitch {pitch}: punto delante con w<=0");
+        }
+    }
+
+    /// El "arriba" de la pantalla debe ser continuo al llegar al límite
+    /// vertical. Si en +90° se elige el signo contrario, el mundo se gira
+    /// 180° de golpe y la cabeza parece torcerse hacia abajo.
+    #[test]
+    fn la_pantalla_no_se_invierte_en_los_limites_verticales() {
+        for yaw in [0.0, 35.0, 90.0, -120.0] {
+            for (near, exact) in [(89.9, 90.0), (-89.9, -90.0)] {
+                let up_near = Camera::new(Vec3::ZERO, yaw, near)
+                    .view_matrix()
+                    .inverse()
+                    .y_axis
+                    .truncate();
+                let up_exact = Camera::new(Vec3::ZERO, yaw, exact)
+                    .view_matrix()
+                    .inverse()
+                    .y_axis
+                    .truncate();
+                assert!(
+                    up_near.dot(up_exact) > 0.9,
+                    "yaw {yaw}, pitch {near}→{exact}: arriba {up_near:?} → {up_exact:?}"
+                );
+            }
+        }
     }
 
     /// El alabeo de la muerte no debe cambiar hacia dónde se mira, solo cómo

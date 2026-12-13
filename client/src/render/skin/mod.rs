@@ -24,7 +24,7 @@ pub(crate) const MODEL_HEIGHT_PX: f32 = 32.0;
 
 /// Pivote de la cabeza en píxeles de modelo (y del rig actual).
 #[allow(dead_code)]
-pub(crate) const HEAD_PIVOT_Y: f32 = 23.0;
+pub(crate) const HEAD_PIVOT_Y: f32 = 24.0;
 
 /// Pivote del cuerpo en píxeles de modelo.
 #[allow(dead_code)]

@@ -24,18 +24,27 @@ const LEFT_FOOT: usize = 5;
 const RIGHT_FOOT: usize = 6;
 const PARTICLE_COUNT: usize = 7;
 
-/// Gravedad visual del ragdoll (bloques/s²). Algo menor que la del jugador
-/// para que las partes no se claven en el suelo entre pasos.
-const RAGDOLL_GRAVITY: f32 = 24.0;
+/// Gravedad visual del ragdoll (bloques/s²). Menor que la del jugador para que
+/// el cuerpo caiga con más peso y no se clave en el suelo entre pasos.
+const RAGDOLL_GRAVITY: f32 = 15.0;
 /// Amortiguación por paso; el cuerpo pierde energía al rebotar y al rozar.
-const RAGDOLL_DAMPING: f32 = 0.995;
+const RAGDOLL_DAMPING: f32 = 0.994;
 /// Paso fijo de la simulación. Así el ragdoll cae a la misma velocidad a 60,
 /// 144 o 30 FPS; el acumulador reparte los frames largos.
 const FIXED_DT: f32 = 1.0 / 120.0;
 /// Tope de pasos por frame para no entrar en espiral si el juego se congela.
 const MAX_STEPS_PER_FRAME: usize = 8;
 /// Iteraciones de restricciones + colisión por paso.
-const SOLVER_ITERATIONS: usize = 4;
+const SOLVER_ITERATIONS: usize = 6;
+/// Rebote vertical al tocar el suelo. Muy bajo: el cuerpo se deja caer y se
+/// queda apoyado en vez de botar como una pelota.
+const GROUND_BOUNCE: f32 = 0.08;
+/// Rozamiento horizontal al apoyarse en el suelo.
+const GROUND_FRICTION: f32 = 0.35;
+/// Límites angulares naturales de las articulaciones (grados).
+const NECK_MAX_ANGLE: f32 = 55.0;
+const SHOULDER_MAX_ANGLE: f32 = 105.0;
+const HIP_MAX_ANGLE: f32 = 95.0;
 
 #[derive(Clone, Copy, Debug)]
 struct Particle {
@@ -66,20 +75,20 @@ const CONSTRAINTS: [Constraint; 9] = [
     Constraint {
         a: CHEST,
         b: HEAD,
-        rest: 7.0 * MODEL_SCALE,
+        rest: 8.0 * MODEL_SCALE,
         stiffness: 1.0,
     },
     Constraint {
         a: CHEST,
         b: LEFT_HAND,
-        rest: 11.66 * MODEL_SCALE,
-        stiffness: 0.9,
+        rest: 10.0 * MODEL_SCALE,
+        stiffness: 1.0,
     },
     Constraint {
         a: CHEST,
         b: RIGHT_HAND,
-        rest: 11.66 * MODEL_SCALE,
-        stiffness: 0.9,
+        rest: 10.0 * MODEL_SCALE,
+        stiffness: 1.0,
     },
     Constraint {
         a: PELVIS,
@@ -97,19 +106,19 @@ const CONSTRAINTS: [Constraint; 9] = [
         a: CHEST,
         b: LEFT_FOOT,
         rest: 18.1 * MODEL_SCALE,
-        stiffness: 0.35,
+        stiffness: 0.5,
     },
     Constraint {
         a: CHEST,
         b: RIGHT_FOOT,
         rest: 18.1 * MODEL_SCALE,
-        stiffness: 0.35,
+        stiffness: 0.5,
     },
     Constraint {
         a: PELVIS,
         b: HEAD,
-        rest: 15.0 * MODEL_SCALE,
-        stiffness: 0.35,
+        rest: 16.0 * MODEL_SCALE,
+        stiffness: 0.5,
     },
 ];
 
@@ -150,8 +159,8 @@ impl Ragdoll {
 
         let mut particles = [
             Particle {
-                pos: point(0.0, 27.0, 0.0),
-                prev: point(0.0, 27.0, 0.0),
+                pos: point(0.0, 28.0, 0.0),
+                prev: point(0.0, 28.0, 0.0),
                 inv_mass: 1.0 / 5.0,
                 radius: 0.22,
             },
@@ -168,14 +177,14 @@ impl Ragdoll {
                 radius: 0.22,
             },
             Particle {
-                pos: point(-6.0, 10.0, 0.0),
-                prev: point(-6.0, 10.0, 0.0),
+                pos: point(-6.0, 12.0, 0.0),
+                prev: point(-6.0, 12.0, 0.0),
                 inv_mass: 1.0 / 3.0,
                 radius: 0.09,
             },
             Particle {
-                pos: point(6.0, 10.0, 0.0),
-                prev: point(6.0, 10.0, 0.0),
+                pos: point(6.0, 12.0, 0.0),
+                prev: point(6.0, 12.0, 0.0),
                 inv_mass: 1.0 / 3.0,
                 radius: 0.09,
             },
@@ -241,6 +250,7 @@ impl Ragdoll {
             self.integrate(FIXED_DT);
             for _ in 0..SOLVER_ITERATIONS {
                 self.solve_constraints();
+                self.limit_angles();
                 self.collide(world);
                 self.collide_particles();
             }
@@ -278,6 +288,89 @@ impl Ragdoll {
         }
     }
 
+    /// Limita el ángulo de cada hueso respecto al torso. Sin esto el ragdoll
+    /// podía doblar la cabeza hacia atrás o abrir las piernas como una estrella.
+    /// Solo se mueve la partícula final y su `prev` con el mismo delta, así que
+    /// la corrección no inyecta velocidad.
+    fn limit_angles(&mut self) {
+        let chest = self.particles[CHEST].pos;
+        let pelvis = self.particles[PELVIS].pos;
+        let up = (chest - pelvis).normalize_or_zero();
+        if up.length_squared() < 0.5 {
+            return;
+        }
+        let down = -up;
+        self.limit_bone(CHEST, HEAD, up, NECK_MAX_ANGLE);
+        self.limit_bone(CHEST, RIGHT_HAND, down, SHOULDER_MAX_ANGLE);
+        self.limit_bone(CHEST, LEFT_HAND, down, SHOULDER_MAX_ANGLE);
+        self.limit_bone(PELVIS, RIGHT_FOOT, down, HIP_MAX_ANGLE);
+        self.limit_bone(PELVIS, LEFT_FOOT, down, HIP_MAX_ANGLE);
+    }
+
+    fn limit_bone(&mut self, root: usize, end: usize, reference: Vec3, max_deg: f32) {
+        let root_pos = self.particles[root].pos;
+        let end_pos = self.particles[end].pos;
+        let delta = end_pos - root_pos;
+        let length = delta.length();
+        if length < 1e-5 {
+            return;
+        }
+        let dir = delta / length;
+        let reference = reference.normalize_or_zero();
+        if reference.length_squared() < 0.5 {
+            return;
+        }
+        let angle = dir.dot(reference).clamp(-1.0, 1.0).acos();
+        let max = max_deg.to_radians();
+        if angle <= max {
+            return;
+        }
+        let mut axis = dir.cross(reference);
+        if axis.length_squared() < 1e-8 {
+            // Hueso exactamente opuesto al torso: `dir × reference` es cero y
+            // no hay eje de giro. Se elige uno perpendicular estable para
+            // sacarlo del cono; el giro siempre aleja del ángulo de 180°.
+            let fallback = if dir.y.abs() < 0.9 {
+                Vec3::Y.cross(dir)
+            } else {
+                Vec3::X.cross(dir)
+            };
+            if fallback.length_squared() < 1e-8 {
+                return;
+            }
+            axis = fallback;
+        }
+        let rotation = Quat::from_axis_angle(axis.normalize(), (angle - max) * 0.75);
+        let target = root_pos + (rotation * dir) * length;
+        let correction = target - end_pos;
+        self.particles[end].pos += correction;
+        self.particles[end].prev += correction;
+    }
+
+    /// Impulso radial de una explosión u otro impacto externo. Se aplica a
+    /// `prev` en espacio Verlet para añadir velocidad sin teletransportar el
+    /// cuerpo. La caída es cuadrática y solo afecta a las partes dentro del
+    /// radio.
+    pub fn apply_radial_impulse(&mut self, origin: Vec3, radius: f32, strength: f32) {
+        if !origin.is_finite() || !radius.is_finite() || !strength.is_finite() {
+            return;
+        }
+        if radius <= 0.0 || strength <= 0.0 {
+            return;
+        }
+        for particle in &mut self.particles {
+            let delta = particle.pos - origin;
+            let distance = delta.length();
+            if distance > radius || distance < 1e-4 {
+                continue;
+            }
+            let falloff = 1.0 - distance / radius;
+            let direction = delta / distance;
+            let impulse = (direction + Vec3::Y * 0.18) * (strength * falloff * falloff);
+            particle.prev -= impulse * FIXED_DT;
+        }
+    }
+
     /// Colisión de cada partícula contra el suelo y los bloques. Es una
     /// resolución de posición con un pequeño rebote; suficiente para que el
     /// cuerpo ruede y se apoye sin atravesar el mapa.
@@ -292,10 +385,12 @@ impl Ragdoll {
             if particle.pos.y < floor {
                 let vy = particle.pos.y - particle.prev.y;
                 particle.pos.y = floor;
-                particle.prev.y = particle.pos.y + vy * 0.18;
+                particle.prev.y = particle.pos.y + vy * GROUND_BOUNCE;
                 // Rozamiento horizontal al tocar el suelo.
-                particle.prev.x = particle.pos.x - (particle.pos.x - particle.prev.x) * 0.55;
-                particle.prev.z = particle.pos.z - (particle.pos.z - particle.prev.z) * 0.55;
+                particle.prev.x =
+                    particle.pos.x - (particle.pos.x - particle.prev.x) * GROUND_FRICTION;
+                particle.prev.z =
+                    particle.pos.z - (particle.pos.z - particle.prev.z) * GROUND_FRICTION;
             }
 
             for block in &world.blocks {
@@ -418,8 +513,8 @@ impl Ragdoll {
         }
 
         let torso_center = pelvis + up * (6.0 * MODEL_SCALE);
-        let right_shoulder = chest + right * (2.0 * MODEL_SCALE) + up * (2.0 * MODEL_SCALE);
-        let left_shoulder = chest - right * (2.0 * MODEL_SCALE) + up * (2.0 * MODEL_SCALE);
+        let right_shoulder = chest + right * (2.0 * MODEL_SCALE) + up * (4.0 * MODEL_SCALE);
+        let left_shoulder = chest - right * (2.0 * MODEL_SCALE) + up * (4.0 * MODEL_SCALE);
         let right_hip = pelvis + right * (2.0 * MODEL_SCALE);
         let left_hip = pelvis - right * (2.0 * MODEL_SCALE);
 
@@ -614,5 +709,55 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn los_limites_angulares_mantienen_el_brazo_dentro_del_cono() {
+        let mut ragdoll = Ragdoll::from_death(
+            Vec3::new(0.0, 0.0, 8.0),
+            0.0,
+            1.62,
+            death(HitZone::Torso, Vec3::ZERO),
+        );
+        let chest = ragdoll.particles[CHEST].pos;
+        let pelvis = ragdoll.particles[PELVIS].pos;
+        let up = (chest - pelvis).normalize();
+        // Brazo apuntando justo hacia arriba: 180° respecto al torso, fuera
+        // del cono natural del hombro.
+        ragdoll.particles[RIGHT_HAND].pos = chest + up;
+        ragdoll.particles[RIGHT_HAND].prev = ragdoll.particles[RIGHT_HAND].pos;
+        for _ in 0..8 {
+            ragdoll.limit_angles();
+        }
+        let direction = (ragdoll.particles[RIGHT_HAND].pos - chest).normalize();
+        let angle = direction.dot(-up).clamp(-1.0, 1.0).acos().to_degrees();
+        assert!(
+            angle <= SHOULDER_MAX_ANGLE + 2.0,
+            "el brazo quedó a {angle:.1}° del torso"
+        );
+    }
+
+    #[test]
+    fn el_impulso_radial_no_teletransporta_y_mueve_el_cuerpo() {
+        let world = World::test_map();
+        let mut ragdoll = Ragdoll::from_death(
+            Vec3::new(0.0, 0.0, 8.0),
+            0.0,
+            1.62,
+            death(HitZone::Torso, Vec3::ZERO),
+        );
+        let before = ragdoll.particles[CHEST].pos;
+        ragdoll.apply_radial_impulse(Vec3::new(0.0, 1.0, 8.5), 3.0, 8.0);
+        assert_eq!(
+            ragdoll.particles[CHEST].pos, before,
+            "el impulso no debe mover la posición de golpe"
+        );
+        for _ in 0..12 {
+            ragdoll.step(&world, 1.0 / 120.0);
+        }
+        assert!(
+            ragdoll.particles[CHEST].pos.distance(before) > 0.01,
+            "el impulso radial no movió el pecho"
+        );
     }
 }

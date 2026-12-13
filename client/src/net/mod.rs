@@ -27,6 +27,12 @@ pub struct NetClient {
     /// Sube con cada Welcome. Permite al cliente detectar un reinicio del
     /// servidor aunque vuelva a asignarle el mismo id.
     generation: Arc<AtomicU32>,
+    /// Hellos enviados desde el último Welcome. Alimenta el aviso
+    /// «Reconectando... (Intento N)».
+    attempts: Arc<AtomicU32>,
+    /// `true` tras el primer Welcome. Distingue la conexión inicial de una
+    /// reconexión tras perder el servidor.
+    was_connected: Arc<AtomicBool>,
     /// Al soltar el cliente se detiene el hilo de red; si no, seguiría
     /// enviando Hello/Ping y mantendría viva la sesión del servidor.
     stop: Arc<AtomicBool>,
@@ -48,6 +54,8 @@ impl NetClient {
         let voice = Arc::new(Mutex::new(Vec::new()));
         let ping_ms = Arc::new(AtomicU32::new(0));
         let generation = Arc::new(AtomicU32::new(0));
+        let attempts = Arc::new(AtomicU32::new(0));
+        let was_connected = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
         let reject = Arc::new(Mutex::new(None));
         let started = Instant::now();
@@ -59,6 +67,8 @@ impl NetClient {
         let voice2 = voice.clone();
         let ping_ms2 = ping_ms.clone();
         let generation2 = generation.clone();
+        let attempts2 = attempts.clone();
+        let was_connected2 = was_connected.clone();
         let stop2 = stop.clone();
         let reject2 = reject.clone();
         let hello_name = sf_common::nickname::sanitize_nickname(player_name, "Jugador");
@@ -92,6 +102,7 @@ impl NetClient {
                     && id2.lock().map(|id| id.is_none()).unwrap_or(false)
                 {
                     let _ = sock.send_to(&hello_bytes, server);
+                    attempts2.fetch_add(1, Ordering::Relaxed);
                     last_hello = Instant::now();
                 }
                 // Keepalive: mantiene viva la sesión del servidor aunque el
@@ -115,6 +126,8 @@ impl NetClient {
                                         *assigned = Some(name.clone());
                                     }
                                     generation2.fetch_add(1, Ordering::Relaxed);
+                                    attempts2.store(0, Ordering::Relaxed);
+                                    was_connected2.store(true, Ordering::Relaxed);
                                 }
                                 ServerMsg::Snapshot(s) => {
                                     // Los snapshots son estado, no eventos: se
@@ -185,6 +198,8 @@ impl NetClient {
             voice,
             ping_ms,
             generation,
+            attempts,
+            was_connected,
             stop,
             reject,
             started,
@@ -308,11 +323,29 @@ impl NetClient {
     pub fn generation(&self) -> u32 {
         self.generation.load(Ordering::Relaxed)
     }
+
+    /// Hellos enviados desde el último Welcome.
+    pub fn attempts(&self) -> u32 {
+        self.attempts.load(Ordering::Relaxed)
+    }
+
+    /// Si esta conexión llegó a recibir un Welcome alguna vez.
+    pub fn was_connected(&self) -> bool {
+        self.was_connected.load(Ordering::Relaxed)
+    }
+
+    /// Envía la desconexión limpia al servidor y detiene el hilo de red.
+    pub fn disconnect(&self) {
+        if let Ok(bytes) = postcard::to_allocvec(&ClientMsg::Disconnect) {
+            let _ = self.socket.send_to(&bytes, self.server);
+        }
+        self.stop.store(true, Ordering::Relaxed);
+    }
 }
 
 impl Drop for NetClient {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.disconnect();
     }
 }
 

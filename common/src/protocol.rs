@@ -27,8 +27,8 @@ impl Team {
     pub fn label(self) -> &'static str {
         match self {
             Team::None => "FFA",
-            Team::Red => "ROJO",
-            Team::Blue => "AZUL",
+            Team::Red => "Rojo",
+            Team::Blue => "Azul",
         }
     }
 
@@ -67,6 +67,17 @@ pub struct PlayerState {
     pub yaw: f32,
     pub pitch: f32,
     pub movement: MovementFlags,
+    /// Dirección horizontal deseada por el input, en espacio de mundo y
+    /// normalizada. Cero si el jugador no se está moviendo. Permite animar
+    /// adelante, atrás y strafe sin deducirlo de la velocidad (que incluye
+    /// retrocesos y empujes).
+    pub move_dir: glam::Vec2,
+    /// Retroceso autoritativo de melee. El cliente lo predice al recibir el
+    /// golpe y lo sincroniza con el snapshot.
+    pub knockback: glam::Vec3,
+    /// Empuje autoritativo entre jugadores. Se separa del knockback de melee
+    /// porque decae mucho más rápido.
+    pub push_vel: glam::Vec3,
     pub eye_height: f32,
     pub health: f32,
     /// Presente solo mientras el jugador está muerto. El cliente lo usa para
@@ -120,6 +131,9 @@ pub enum ClientMsg {
     ServerCommand {
         action: ServerAction,
     },
+    /// Cierre limpio: el servidor elimina la sesión al instante en vez de
+    /// esperar el timeout de 10 s.
+    Disconnect,
     /// Fragmento de voz PCM mono 16 kHz con signo, 16 bits little-endian.
     /// Cada paquete dura 20 ms (320 muestras, 640 bytes).
     Voice {
@@ -153,11 +167,19 @@ pub enum ServerMsg {
         id: u32,
         name: String,
     },
+    /// Un ataque válido, aunque no alcance a nadie. Los demás clientes lo usan
+    /// para reproducir la animación del brazo del atacante.
+    MeleeSwing {
+        attacker: u32,
+    },
     MeleeHit {
         attacker: u32,
         target: u32,
         dmg: f32,
         zone: HitZone,
+        /// Retroceso autoritativo: x/z es la velocidad horizontal inicial y
+        /// `y` la velocidad vertical que levanta al objetivo.
+        knockback: glam::Vec3,
     },
     GrenadeSpawn {
         id: u32,

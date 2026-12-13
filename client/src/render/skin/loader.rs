@@ -131,6 +131,19 @@ impl ModCatalog {
             .iter()
             .position(|entry| entry.is_valid() && entry.id() == Some(id))
     }
+
+    /// Mods que pueden elegirse en APARIENCIA: solo el que está aplicado y
+    /// aporta una piel. Los mods instalados pero inactivos siguen en MODS,
+    /// aunque no deben aparecer como aspectos disponibles.
+    pub fn appearance_entries(&self, active_id: Option<&str>) -> Vec<&ModEntry> {
+        let Some(active) = active_id else {
+            return Vec::new();
+        };
+        self.mods
+            .iter()
+            .filter(|entry| entry.has_skin() && entry.is_valid() && entry.id() == Some(active))
+            .collect()
+    }
 }
 
 /// Piel resuelta al arrancar. Si la selección guardada ya no existe o falla,
@@ -720,5 +733,27 @@ mod = {
         let catalog = ModCatalog::default();
         assert!(catalog.mods.is_empty());
         assert!(catalog.find("cualquiera").is_none());
+    }
+
+    #[test]
+    fn apariencia_solo_lista_el_mod_activo() {
+        let root = temp_dir("apariencia");
+        make_mod(&root, "uno", "uno", true);
+        make_mod(&root, "dos", "dos", true);
+        let catalog = scan_mods_in(&root);
+
+        let activo: Vec<&str> = catalog
+            .appearance_entries(Some("dos"))
+            .iter()
+            .filter_map(|entry| entry.id())
+            .collect();
+        assert_eq!(activo, ["dos"]);
+
+        // Sin mod aplicado solo queda la piel predeterminada, que pinta la UI.
+        assert!(catalog.appearance_entries(None).is_empty());
+        // Un id que ya no existe tampoco inventa una fila.
+        assert!(catalog.appearance_entries(Some("fantasma")).is_empty());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

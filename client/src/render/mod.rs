@@ -21,6 +21,7 @@ use sf_common::protocol::PlayerState as NetPlayerState;
 use sf_common::world::World;
 
 use crate::app::ConnectionStatus;
+use crate::app::DebugInfo;
 use crate::app::FrameStats;
 use crate::app::GameMode;
 use crate::app::MenuAction;
@@ -74,12 +75,23 @@ pub struct ScoreboardData<'a> {
     pub my_health: f32,
 }
 
+/// Lo mínimo que necesita el renderer para dibujar una granada: posición y
+/// orientación. Así el render no depende de la simulación ni de `Grenade`.
+#[derive(Clone, Copy, Debug)]
+pub struct GrenadeVisual {
+    pub pos: glam::Vec3,
+    pub rot: glam::Quat,
+}
+
 /// Azul del cénit.
 pub const SKY_TOP: [f32; 3] = [0.24, 0.50, 0.84];
 /// Color del horizonte (también se usa como color de limpieza).
 pub const SKY_HORIZON: [f32; 3] = [0.78, 0.87, 0.95];
 /// Vida a partir de la cual aparece la viñeta roja; por debajo se intensifica.
 pub const LOW_HEALTH_VIGNETTE: f32 = 20.0;
+/// Guiñada del modelo en las vistas previas del menú: gira hacia la izquierda
+/// de la pantalla y compensa el desvío lateral de la cámara.
+const PREVIEW_PLAYER_YAW_DEG: f32 = -42.0;
 
 pub struct Renderer {
     hud: hud::Hud,
@@ -100,12 +112,14 @@ pub struct Renderer {
     settings_slider_tracks: Vec<(SettingId, f32, f32)>,
     /// Última posición del ratón mientras se arrastra el mapa completo.
     map_drag_last: Option<(f32, f32)>,
-    /// Última posición del ratón mientras se gira el modelo de las vistas
-    /// previas. `None` si no hay arrastre activo.
-    preview_drag: Option<(f32, f32)>,
-    /// Órbita de la cámara de la vista previa: giro horizontal y elevación,
-    /// en radianes, respecto a la vista de tres cuartos inicial.
-    preview_orbit: (f32, f32),
+    /// Arrastre y órbita independientes para el menú principal y APARIENCIA.
+    preview_menu_drag: Option<(f32, f32)>,
+    preview_appearance_drag: Option<(f32, f32)>,
+    preview_menu_orbit: (f32, f32),
+    preview_appearance_orbit: (f32, f32),
+    /// Modelo temporal que muestra el aspecto seleccionado en APARIENCIA sin
+    /// tocar la piel activa del juego.
+    preview_player: Option<player::PlayerModel>,
     /// Pose del mod activo aplicada a las vistas previas y al jugador de
     /// muestra. La app la actualiza cada frame antes de dibujar.
     pub preview_pose: sf_common::lua::ModPose,
@@ -127,16 +141,16 @@ impl Renderer {
             r#"#version 120
 uniform mat4 u_vp;
 attribute vec3 a_pos;
-attribute vec3 a_color;
-varying vec3 v_color;
+attribute vec4 a_color;
+varying vec4 v_color;
 void main() {
     v_color = a_color;
     gl_Position = u_vp * vec4(a_pos, 1.0);
 }"#,
             r#"#version 120
-varying vec3 v_color;
+varying vec4 v_color;
 void main() {
-    gl_FragColor = vec4(v_color, 1.0);
+    gl_FragColor = v_color;
 }"#,
             &["a_pos", "a_color"],
         )?;
@@ -157,8 +171,11 @@ void main() {
             settings_slider_drag: None,
             settings_slider_tracks: Vec::new(),
             map_drag_last: None,
-            preview_drag: None,
-            preview_orbit: (0.0, 0.0),
+            preview_menu_drag: None,
+            preview_appearance_drag: None,
+            preview_menu_orbit: (0.0, 0.0),
+            preview_appearance_orbit: (0.0, 0.0),
+            preview_player: None,
             preview_pose: sf_common::lua::ModPose::default(),
         })
     }
@@ -190,6 +207,34 @@ void main() {
         self.player.replace(gl, skin)
     }
 
+    /// Carga el modelo temporal de la vista previa de APARIENCIA. El nuevo se
+    /// construye antes de liberar el anterior, así una selección inválida no
+    /// deja el panel sin modelo.
+    pub fn set_preview_skin(
+        &mut self,
+        gl: &glow::Context,
+        skin: Option<skin::Skin>,
+    ) -> Result<(), String> {
+        let replacement = player::PlayerModel::new(gl, skin)?;
+        if let Some(previous) = self.preview_player.replace(replacement) {
+            previous.release(gl);
+        }
+        Ok(())
+    }
+
+    /// Libera el modelo temporal al salir de APARIENCIA.
+    pub fn clear_preview_skin(&mut self, gl: &glow::Context) {
+        if let Some(previous) = self.preview_player.take() {
+            previous.release(gl);
+        }
+    }
+
+    /// Vuelve a la vista de tres cuartos al entrar en APARIENCIA.
+    pub fn reset_appearance_preview(&mut self) {
+        self.preview_appearance_orbit = (0.0, 0.0);
+        self.preview_appearance_drag = None;
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn frame_with_combat(
         &mut self,
@@ -203,7 +248,7 @@ void main() {
         show_scoreboard: bool,
         settings: &Settings,
         server_mode: GameMode,
-        grenades: &[glam::Vec3],
+        grenades: &[GrenadeVisual],
         melee_flash: f32,
         melee_anim: f32,
         explosion_flash: f32,
@@ -211,8 +256,9 @@ void main() {
         scoreboard: ScoreboardData<'_>,
         cinematic: f32,
         map_open: bool,
-        mirror_map: bool,
+        reverse_view: bool,
         notices: &[(String, f32)],
+        debug: Option<&DebugInfo>,
     ) {
         // Durante el colapso se oculta el HUD normal: quedan la escena, la
         // viñeta de muerte y el aviso de respawn.
@@ -257,27 +303,23 @@ void main() {
         }
         self.world.draw(gl, &view_projection, camera.position);
 
-        // Sombras blob: un disco oscuro bajo cada jugador y granada. Se
-        // dibujan después del mundo (para que el depth test las recorte contra
-        // paredes) y antes de los modelos.
-        let mut shadows: Vec<(glam::Vec3, f32)> = Vec::with_capacity(remotes.len() + 1);
-        shadows.push((
-            shadow_anchor(&self.world_data, view.feet, view.ragdoll.as_ref()),
-            0.55,
-        ));
-        for remote in remotes {
-            shadows.push((
-                shadow_anchor(&self.world_data, remote.feet, remote.ragdoll.as_ref()),
-                0.55,
-            ));
-        }
-        for pos in grenades {
+        // Sombras blob: un disco oscuro bajo cada granada. Los jugadores no
+        // llevan sombra porque el círculo bajo sus pies se veía como un
+        // manchón pegado al suelo. Se dibujan después del mundo (para que el
+        // depth test las recorte contra paredes) y antes de los modelos. La
+        // opacidad cae con la altura: opacas en el suelo y casi invisibles
+        // cuando la granada vuela.
+        let mut shadows: Vec<(glam::Vec3, f32, f32)> = Vec::with_capacity(grenades.len());
+        for grenade in grenades {
+            let pos = grenade.pos;
             let floor_y = if self.world_data.is_hole(glam::Vec2::new(pos.x, pos.z)) {
                 -2.88
             } else {
                 0.02
             };
-            shadows.push((glam::Vec3::new(pos.x, floor_y, pos.z), 0.32));
+            let height = (pos.y - floor_y).max(0.0);
+            let alpha = (1.0 - height / 3.0).clamp(0.0, 1.0).powf(1.5);
+            shadows.push((glam::Vec3::new(pos.x, floor_y, pos.z), 0.32, alpha));
         }
         self.draw_blob_shadows(gl, &view_projection, &shadows);
 
@@ -332,6 +374,7 @@ void main() {
                 melee_flash,
                 notices,
                 settings.show_fps,
+                debug,
             );
         }
         unsafe {
@@ -361,7 +404,7 @@ void main() {
 
         // Minimapa: se dibuja despues del HUD, usando world y posicion/yaw del jugador.
         if hud_visible {
-            self.draw_minimap(gl, width, height, view, settings, server_mode, mirror_map);
+            self.draw_minimap(gl, width, height, view, settings, server_mode, reverse_view);
         }
 
         // Viñeta roja radial cuando la vida es baja. El shader difumina el
@@ -387,7 +430,7 @@ void main() {
         &mut self,
         gl: &glow::Context,
         view_projection: &glam::Mat4,
-        shadows: &[(glam::Vec3, f32)],
+        shadows: &[(glam::Vec3, f32, f32)],
     ) {
         if shadows.is_empty() {
             return;
@@ -396,20 +439,24 @@ void main() {
         const SEGMENTS: usize = 14;
         let center_color = [0.06, 0.07, 0.06];
         let edge_color = [0.52, 0.56, 0.50];
-        for (pos, radius) in shadows {
+        for (pos, radius, alpha) in shadows {
             let center = [pos.x, pos.y, pos.z];
             for i in 0..SEGMENTS {
                 let a = i as f32 / SEGMENTS as f32 * std::f32::consts::TAU;
                 let b = (i + 1) as f32 / SEGMENTS as f32 * std::f32::consts::TAU;
                 let pa = [pos.x + a.cos() * radius, pos.y, pos.z + a.sin() * radius];
                 let pb = [pos.x + b.cos() * radius, pos.y, pos.z + b.sin() * radius];
-                for (v, c) in [(center, center_color), (pa, edge_color), (pb, edge_color)] {
+                // La cara debe mirar a +Y para verse desde arriba y quedar
+                // culled cuando la cámara mira desde debajo del suelo.
+                for (v, c) in [(center, center_color), (pb, edge_color), (pa, edge_color)] {
                     verts.extend_from_slice(&v);
-                    verts.extend_from_slice(&c);
+                    verts.extend_from_slice(&[c[0], c[1], c[2], *alpha]);
                 }
             }
         }
         unsafe {
+            gl.enable(glow::BLEND);
+            gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
             self.grenade_shader.bind(gl);
             gl.uniform_matrix_4_f32_slice(
                 Some(&self.u_vp_grenade),
@@ -422,15 +469,16 @@ void main() {
                 bytemuck::cast_slice(&verts),
                 glow::DYNAMIC_DRAW,
             );
-            let stride = 6 * 4;
+            let stride = 7 * 4;
             gl.enable_vertex_attrib_array(0);
             gl.vertex_attrib_pointer_f32(0, 3, glow::FLOAT, false, stride, 0);
             gl.enable_vertex_attrib_array(1);
-            gl.vertex_attrib_pointer_f32(1, 3, glow::FLOAT, false, stride, 12);
-            gl.draw_arrays(glow::TRIANGLES, 0, (verts.len() / 6) as i32);
+            gl.vertex_attrib_pointer_f32(1, 4, glow::FLOAT, false, stride, 12);
+            gl.draw_arrays(glow::TRIANGLES, 0, (verts.len() / 7) as i32);
             gl.disable_vertex_attrib_array(0);
             gl.disable_vertex_attrib_array(1);
             gl.bind_buffer(glow::ARRAY_BUFFER, None);
+            gl.disable(glow::BLEND);
         }
     }
 
@@ -438,48 +486,79 @@ void main() {
         &mut self,
         gl: &glow::Context,
         view_projection: &glam::Mat4,
-        grenades: &[glam::Vec3],
+        grenades: &[GrenadeVisual],
     ) {
         if grenades.is_empty() {
             return;
         }
+        // Cilindro de 12 caras: el giro se nota en los bordes y las tapas, y
+        // sigue siendo barato para OpenGL ES 2.0. La altura coincide con el
+        // collider (`Grenade::HEIGHT`).
+        const SIDES: usize = 12;
+        let radius = 0.14_f32;
+        let half_height = 0.20_f32;
+        let light = glam::Vec3::new(0.38, 0.82, 0.42).normalize();
+        let base_color = [0.16, 0.68, 0.25];
         let mut verts: Vec<f32> = Vec::new();
-        for pos in grenades {
-            let s = 0.2_f32;
-            let (x, y, z) = (pos.x, pos.y + 0.2, pos.z);
-            let color = [0.2, 0.8, 0.3];
-            // cube 12 triangles
-            let corners = [
-                [x - s, y - s, z - s],
-                [x + s, y - s, z - s],
-                [x + s, y + s, z - s],
-                [x - s, y + s, z - s],
-                [x - s, y - s, z + s],
-                [x + s, y - s, z + s],
-                [x + s, y + s, z + s],
-                [x - s, y + s, z + s],
+        let mut push = |pos: glam::Vec3, color: [f32; 3]| {
+            verts.extend_from_slice(&pos.to_array());
+            verts.extend_from_slice(&[color[0], color[1], color[2], 1.0]);
+        };
+        let ring =
+            |angle: f32, y: f32| glam::Vec3::new(angle.cos() * radius, y, angle.sin() * radius);
+        for grenade in grenades {
+            let center = grenade.pos;
+            let rot = grenade.rot;
+            let world = |local: glam::Vec3| center + rot * local;
+            for i in 0..SIDES {
+                let a0 = i as f32 / SIDES as f32 * std::f32::consts::TAU;
+                let a1 = (i + 1) as f32 / SIDES as f32 * std::f32::consts::TAU;
+                let mid = (a0 + a1) * 0.5;
+                let normal = rot * glam::Vec3::new(mid.cos(), 0.0, mid.sin());
+                let shade = 0.55 + 0.45 * normal.dot(light).max(0.0);
+                let color = [
+                    base_color[0] * shade,
+                    base_color[1] * shade,
+                    base_color[2] * shade,
+                ];
+                let b0 = world(ring(a0, -half_height));
+                let t0 = world(ring(a0, half_height));
+                let b1 = world(ring(a1, -half_height));
+                let t1 = world(ring(a1, half_height));
+                push(b0, color);
+                push(t0, color);
+                push(t1, color);
+                push(b0, color);
+                push(t1, color);
+                push(b1, color);
+            }
+            // Tapas. El orden de los vértices deja la normal hacia fuera para
+            // que el culling no las elimine.
+            let top_color = [
+                base_color[0] * 1.05,
+                base_color[1] * 1.05,
+                base_color[2] * 1.05,
             ];
-            // Caras hacia fuera (CCW vistas desde el exterior). El orden
-            // antiguo miraba hacia dentro y el culling dejaba el cubo hueco.
-            let idx = [
-                (0, 2, 1),
-                (0, 3, 2), // -Z
-                (4, 5, 6),
-                (4, 6, 7), // +Z
-                (0, 4, 7),
-                (0, 7, 3), // -X
-                (1, 2, 6),
-                (1, 6, 5), // +X
-                (0, 1, 5),
-                (0, 5, 4), // -Y
-                (3, 7, 6),
-                (3, 6, 2), // +Y
+            let bottom_color = [
+                base_color[0] * 0.55,
+                base_color[1] * 0.55,
+                base_color[2] * 0.55,
             ];
-            for (a, b, c) in idx {
-                for ci in [a, b, c] {
-                    verts.extend_from_slice(&corners[ci]);
-                    verts.extend_from_slice(&color);
-                }
+            let top_center = world(glam::Vec3::Y * half_height);
+            let bottom_center = world(glam::Vec3::NEG_Y * half_height);
+            for i in 0..SIDES {
+                let a0 = i as f32 / SIDES as f32 * std::f32::consts::TAU;
+                let a1 = (i + 1) as f32 / SIDES as f32 * std::f32::consts::TAU;
+                let t0 = world(ring(a0, half_height));
+                let t1 = world(ring(a1, half_height));
+                push(top_center, top_color);
+                push(t1, top_color);
+                push(t0, top_color);
+                let b0 = world(ring(a0, -half_height));
+                let b1 = world(ring(a1, -half_height));
+                push(bottom_center, bottom_color);
+                push(b0, bottom_color);
+                push(b1, bottom_color);
             }
         }
         unsafe {
@@ -495,12 +574,12 @@ void main() {
                 bytemuck::cast_slice(&verts),
                 glow::DYNAMIC_DRAW,
             );
-            let stride = 6 * 4;
+            let stride = 7 * 4;
             gl.enable_vertex_attrib_array(0);
             gl.vertex_attrib_pointer_f32(0, 3, glow::FLOAT, false, stride, 0);
             gl.enable_vertex_attrib_array(1);
-            gl.vertex_attrib_pointer_f32(1, 3, glow::FLOAT, false, stride, 12);
-            gl.draw_arrays(glow::TRIANGLES, 0, (verts.len() / 6) as i32);
+            gl.vertex_attrib_pointer_f32(1, 4, glow::FLOAT, false, stride, 12);
+            gl.draw_arrays(glow::TRIANGLES, 0, (verts.len() / 7) as i32);
             gl.disable_vertex_attrib_array(0);
             gl.disable_vertex_attrib_array(1);
             gl.bind_buffer(glow::ARRAY_BUFFER, None);
@@ -547,13 +626,9 @@ void main() {
         self.world.draw(gl, &view_projection, camera.position);
 
         // Un jugador de muestra en el spawn: da escala y vida al fondo sin
-        // depender de una partida en curso.
+        // depender de una partida en curso. Sin sombra blob: el círculo bajo
+        // los pies del jugador se veía como un manchón pegado al suelo.
         let spawn = self.world_data.spawn();
-        self.draw_blob_shadows(
-            gl,
-            &view_projection,
-            &[(spawn + glam::Vec3::Y * 0.02, 0.55)],
-        );
         let model = PlayerView {
             feet: spawn,
             yaw_deg: -35.0,
@@ -561,6 +636,8 @@ void main() {
             pitch_deg: 0.0,
             walk_phase: time * 0.8,
             walk_amount: 0.0,
+            move_forward: 0.0,
+            move_side: 0.0,
             crouch: 0.0,
             slide: 0.0,
             first_person: false,
@@ -588,6 +665,7 @@ void main() {
         height: u32,
         rect: (f32, f32, f32, f32),
         time: f32,
+        orbit: (f32, f32),
     ) {
         let (rx, ry, rw, rh) = rect;
         if rw < 4.0 || rh < 4.0 || width == 0 || height == 0 {
@@ -616,8 +694,8 @@ void main() {
         let radius = base_offset.length();
         let base_azimuth = base_offset.x.atan2(-base_offset.z);
         let base_elevation = (base_offset.y / radius).asin();
-        let azimuth = base_azimuth + self.preview_orbit.0;
-        let elevation = (base_elevation + self.preview_orbit.1).clamp(-0.12, 0.85);
+        let azimuth = base_azimuth + orbit.0;
+        let elevation = (base_elevation + orbit.1).clamp(-0.55, 0.85);
         let camera_pos = target
             + glam::Vec3::new(
                 radius * elevation.cos() * azimuth.sin(),
@@ -638,76 +716,84 @@ void main() {
             gl.disable(glow::CULL_FACE);
         }
 
-        // Plataforma: disco oscuro con borde más claro, sin textura.
-        let mut verts: Vec<f32> = Vec::new();
-        const SEGMENTS: usize = 28;
-        let center = [0.0_f32, 0.0, 0.0];
-        let center_color = [0.075, 0.09, 0.12];
-        let edge_color = [0.22, 0.27, 0.35];
-        for i in 0..SEGMENTS {
-            let a = i as f32 / SEGMENTS as f32 * std::f32::consts::TAU;
-            let b = (i + 1) as f32 / SEGMENTS as f32 * std::f32::consts::TAU;
-            let pa = [a.cos() * 0.66, 0.0, a.sin() * 0.66];
-            let pb = [b.cos() * 0.66, 0.0, b.sin() * 0.66];
-            for (v, c) in [(center, center_color), (pa, edge_color), (pb, edge_color)] {
-                verts.extend_from_slice(&v);
-                verts.extend_from_slice(&c);
+        // Plataforma: disco oscuro con borde más claro, sin textura. Si la
+        // cámara está por debajo del plano no se dibuja nada: antes el disco
+        // se veía como un círculo flotando bajo el personaje.
+        if camera.position.y >= 0.0 {
+            let mut verts: Vec<f32> = Vec::new();
+            const SEGMENTS: usize = 28;
+            let center = [0.0_f32, 0.0, 0.0];
+            let center_color = [0.075, 0.09, 0.12];
+            let edge_color = [0.22, 0.27, 0.35];
+            for i in 0..SEGMENTS {
+                let a = i as f32 / SEGMENTS as f32 * std::f32::consts::TAU;
+                let b = (i + 1) as f32 / SEGMENTS as f32 * std::f32::consts::TAU;
+                let pa = [a.cos() * 0.66, 0.0, a.sin() * 0.66];
+                let pb = [b.cos() * 0.66, 0.0, b.sin() * 0.66];
+                // Orden inverso al antiguo: la cara superior debe mirar a +Y
+                // para ser visible desde arriba y quedar culled desde abajo.
+                for (v, c) in [(center, center_color), (pb, edge_color), (pa, edge_color)] {
+                    verts.extend_from_slice(&v);
+                    verts.extend_from_slice(&[c[0], c[1], c[2], 1.0]);
+                }
             }
-        }
-        // Canto de la plataforma, para que no parezca una pegatina.
-        let side_color = [0.05, 0.06, 0.09];
-        for i in 0..SEGMENTS {
-            let a = i as f32 / SEGMENTS as f32 * std::f32::consts::TAU;
-            let b = (i + 1) as f32 / SEGMENTS as f32 * std::f32::consts::TAU;
-            let (ca, sa) = (a.cos() * 0.66, a.sin() * 0.66);
-            let (cb, sb) = (b.cos() * 0.66, b.sin() * 0.66);
-            let top_a = [ca, 0.0, sa];
-            let top_b = [cb, 0.0, sb];
-            let bot_a = [ca, -0.07, sa];
-            let bot_b = [cb, -0.07, sb];
-            for (v, c) in [
-                (top_a, edge_color),
-                (bot_a, side_color),
-                (top_b, edge_color),
-                (top_b, edge_color),
-                (bot_a, side_color),
-                (bot_b, side_color),
-            ] {
-                verts.extend_from_slice(&v);
-                verts.extend_from_slice(&c);
+            // Canto de la plataforma, para que no parezca una pegatina.
+            let side_color = [0.05, 0.06, 0.09];
+            for i in 0..SEGMENTS {
+                let a = i as f32 / SEGMENTS as f32 * std::f32::consts::TAU;
+                let b = (i + 1) as f32 / SEGMENTS as f32 * std::f32::consts::TAU;
+                let (ca, sa) = (a.cos() * 0.66, a.sin() * 0.66);
+                let (cb, sb) = (b.cos() * 0.66, b.sin() * 0.66);
+                let top_a = [ca, 0.0, sa];
+                let top_b = [cb, 0.0, sb];
+                let bot_a = [ca, -0.07, sa];
+                let bot_b = [cb, -0.07, sb];
+                for (v, c) in [
+                    (top_a, edge_color),
+                    (top_b, edge_color),
+                    (bot_a, side_color),
+                    (top_b, edge_color),
+                    (bot_b, side_color),
+                    (bot_a, side_color),
+                ] {
+                    verts.extend_from_slice(&v);
+                    verts.extend_from_slice(&[c[0], c[1], c[2], 1.0]);
+                }
             }
-        }
-        unsafe {
-            self.grenade_shader.bind(gl);
-            gl.uniform_matrix_4_f32_slice(
-                Some(&self.u_vp_grenade),
-                false,
-                &view_projection.to_cols_array(),
-            );
-            gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.grenade_vbo));
-            gl.buffer_data_u8_slice(
-                glow::ARRAY_BUFFER,
-                bytemuck::cast_slice(&verts),
-                glow::DYNAMIC_DRAW,
-            );
-            let stride = 6 * 4;
-            gl.enable_vertex_attrib_array(0);
-            gl.vertex_attrib_pointer_f32(0, 3, glow::FLOAT, false, stride, 0);
-            gl.enable_vertex_attrib_array(1);
-            gl.vertex_attrib_pointer_f32(1, 3, glow::FLOAT, false, stride, 12);
-            gl.draw_arrays(glow::TRIANGLES, 0, (verts.len() / 6) as i32);
-            gl.disable_vertex_attrib_array(0);
-            gl.disable_vertex_attrib_array(1);
-            gl.bind_buffer(glow::ARRAY_BUFFER, None);
+            unsafe {
+                self.grenade_shader.bind(gl);
+                gl.uniform_matrix_4_f32_slice(
+                    Some(&self.u_vp_grenade),
+                    false,
+                    &view_projection.to_cols_array(),
+                );
+                gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.grenade_vbo));
+                gl.buffer_data_u8_slice(
+                    glow::ARRAY_BUFFER,
+                    bytemuck::cast_slice(&verts),
+                    glow::DYNAMIC_DRAW,
+                );
+                let stride = 7 * 4;
+                gl.enable_vertex_attrib_array(0);
+                gl.vertex_attrib_pointer_f32(0, 3, glow::FLOAT, false, stride, 0);
+                gl.enable_vertex_attrib_array(1);
+                gl.vertex_attrib_pointer_f32(1, 4, glow::FLOAT, false, stride, 12);
+                gl.draw_arrays(glow::TRIANGLES, 0, (verts.len() / 7) as i32);
+                gl.disable_vertex_attrib_array(0);
+                gl.disable_vertex_attrib_array(1);
+                gl.bind_buffer(glow::ARRAY_BUFFER, None);
+            }
         }
 
         let model = PlayerView {
             feet: glam::Vec3::new(0.0, 0.01, 0.0),
-            yaw_deg: 16.0,
-            body_yaw_deg: 16.0,
+            yaw_deg: PREVIEW_PLAYER_YAW_DEG,
+            body_yaw_deg: PREVIEW_PLAYER_YAW_DEG,
             pitch_deg: 0.0,
             walk_phase: 0.0,
             walk_amount: 0.0,
+            move_forward: 0.0,
+            move_side: 0.0,
             crouch: 0.0,
             slide: 0.0,
             first_person: false,
@@ -718,7 +804,8 @@ void main() {
             ragdoll: None,
             mod_pose: self.preview_pose,
         };
-        self.player.draw(gl, &view_projection, &model, time);
+        let player = self.preview_player.as_ref().unwrap_or(&self.player);
+        player.draw(gl, &view_projection, &model, time);
 
         unsafe {
             gl.disable(glow::DEPTH_TEST);
@@ -728,34 +815,38 @@ void main() {
         }
     }
 
-    /// Actualiza la órbita de la vista previa al arrastrar sobre el modelo.
-    /// El marco no se mueve: solo cambia el ángulo desde el que se mira.
+    /// Actualiza la órbita de una vista previa al arrastrar sobre el modelo.
+    /// El marco no se mueve: solo cambia el ángulo desde el que se mira. Cada
+    /// pantalla pasa su propio estado de arrastre y órbita.
     fn update_preview_orbit(
-        &mut self,
         rect: (f32, f32, f32, f32),
         mouse: (f32, f32),
         clicked: bool,
         mouse_down: bool,
+        drag: &mut Option<(f32, f32)>,
+        orbit: &mut (f32, f32),
     ) {
         let inside = mouse.0 >= rect.0
             && mouse.0 <= rect.0 + rect.2
             && mouse.1 >= rect.1
             && mouse.1 <= rect.1 + rect.3;
         if clicked && inside {
-            self.preview_drag = Some(mouse);
+            *drag = Some(mouse);
         }
-        let Some(last) = self.preview_drag else {
+        let Some(last) = *drag else {
             return;
         };
         if !mouse_down {
-            self.preview_drag = None;
+            *drag = None;
             return;
         }
         let dx = mouse.0 - last.0;
         let dy = mouse.1 - last.1;
-        self.preview_orbit.0 -= dx * 0.012;
-        self.preview_orbit.1 = (self.preview_orbit.1 - dy * 0.008).clamp(-0.22, 0.74);
-        self.preview_drag = Some(mouse);
+        // El modelo sigue al ratón: arrastrar a la derecha gira la vista a la
+        // derecha, y hacia abajo la inclina en el mismo sentido.
+        orbit.0 += dx * 0.012;
+        orbit.1 = (orbit.1 + dy * 0.008).clamp(-0.65, 0.74);
+        *drag = Some(mouse);
     }
 
     /// Vista previa fija del jugador en el menú principal. El modelo se puede
@@ -772,8 +863,15 @@ void main() {
         mouse_down: bool,
     ) {
         let rect = menu_preview_rect(width, height);
-        self.update_preview_orbit(rect, mouse, clicked, mouse_down);
-        self.draw_preview_panel(gl, width, height, rect, time);
+        Self::update_preview_orbit(
+            rect,
+            mouse,
+            clicked,
+            mouse_down,
+            &mut self.preview_menu_drag,
+            &mut self.preview_menu_orbit,
+        );
+        self.draw_preview_panel(gl, width, height, rect, time, self.preview_menu_orbit);
     }
 
     /// Vista previa grande de APARIENCIA. Usa el mismo panel que el menú y
@@ -790,8 +888,15 @@ void main() {
         mouse_down: bool,
     ) {
         let rect = appearance_preview_rect(width, height);
-        self.update_preview_orbit(rect, mouse, clicked, mouse_down);
-        self.draw_preview_panel(gl, width, height, rect, time);
+        Self::update_preview_orbit(
+            rect,
+            mouse,
+            clicked,
+            mouse_down,
+            &mut self.preview_appearance_drag,
+            &mut self.preview_appearance_orbit,
+        );
+        self.draw_preview_panel(gl, width, height, rect, time, self.preview_appearance_orbit);
     }
 
     /// Limpia la pantalla con un fondo oscuro. Ajustes lo usa en vez de la
@@ -903,8 +1008,8 @@ void main() {
         }
 
         let title = match screen {
-            MenuScreen::Settings => "AJUSTES",
-            _ => "STRIKE FIRE",
+            MenuScreen::Settings => "Ajustes",
+            _ => "Strike Fire",
         };
         // En ventanas bajas el menú principal se compacta: título más pequeño
         // y bloques medidos desde arriba, en vez de porcentajes que se pisan.
@@ -957,7 +1062,7 @@ void main() {
                 [0.95, 0.93, 0.82, 1.0],
                 title,
             );
-            let subtitle = "UN SHOOTER DE BLOQUES";
+            let subtitle = "Un shooter de bloques";
             let sub_px = hud
                 .text_pixel_to_fit((panel_w - panel_pad * 2.0).max(1.0), subtitle)
                 .min(px);
@@ -997,7 +1102,7 @@ void main() {
 
         if screen == MenuScreen::Main {
             let shown_empty = text_fields.get(TextFieldId::Nickname).is_empty();
-            let label = "NOMBRE";
+            let label = "Nombre:";
             let label_px =
                 mpx.min(hud.text_pixel_to_fit((panel_w - panel_pad * 2.0).max(1.0), label));
             let field_y = main_field_y;
@@ -1008,7 +1113,7 @@ void main() {
                 [0.72, 0.76, 0.84, 1.0],
                 label,
             );
-            let field_x = title_x + hud.text_width(label_px, "NOMBRE ");
+            let field_x = title_x + hud.text_width(label_px, "Nombre: ");
             let field_w = (panel_w - panel_pad - field_x).max(40.0);
             let focused = text_fields.focused() == Some(TextFieldId::Nickname);
             let input = text_fields.get_mut(TextFieldId::Nickname);
@@ -1021,7 +1126,7 @@ void main() {
                 mpx,
                 focused,
                 [1.0, 0.9, 0.55, 1.0],
-                if shown_empty { "JUGADOR" } else { "" },
+                if shown_empty { "Jugador" } else { "" },
             );
             hud.rect(
                 title_x.round(),
@@ -1030,7 +1135,7 @@ void main() {
                 px.max(1.0),
                 [0.85, 0.78, 0.58, 0.7],
             );
-            let hint = "ESCRIBE PARA CAMBIAR TU NOMBRE";
+            let hint = "Escribe para cambiar tu nombre";
             let hint_px = hud
                 .text_pixel_to_fit((panel_w - panel_pad * 2.0).max(1.0), hint)
                 .min(px);
@@ -1188,7 +1293,7 @@ void main() {
                         bind.label(),
                     );
                     let key = if waiting {
-                        "PULSA UNA TECLA...".to_string()
+                        "Pulsa una tecla...".to_string()
                     } else {
                         key_label(bind.key(&settings.keys))
                     };
@@ -1349,7 +1454,7 @@ void main() {
                             mpx,
                             focused,
                             [1.0, 0.9, 0.55, 1.0],
-                            "JUGADOR",
+                            "Jugador",
                         );
                     } else if matches!(id.kind(), SettingKind::Action) {
                         let button_w = value_w;
@@ -1366,7 +1471,7 @@ void main() {
                                 [0.18, 0.24, 0.36, 0.96]
                             },
                         );
-                        let label = "CONFIGURAR";
+                        let label = "Configurar";
                         let label_px = mpx.min(hud.text_pixel_to_fit(button_w - 10.0 * px, label));
                         let label_x =
                             val_x + (button_w - hud.text_width(label_px, label)).max(0.0) * 0.5;
@@ -1394,26 +1499,27 @@ void main() {
                         let track_w = (val_x - track_x - 8.0 * px).max(40.0);
                         let track_y = (ry + row_h - 8.0 * px).round();
                         let frac = settings.fraction(*id);
-                        hud.rect(
-                            track_x,
-                            track_y,
-                            track_w,
-                            3.0 * px.max(2.0),
-                            [0.06, 0.08, 0.12, 0.98],
-                        );
+                        let track_h = (3.0 * px).max(6.0);
+                        hud.rect(track_x, track_y, track_w, track_h, [0.06, 0.08, 0.12, 0.98]);
                         hud.rect(
                             track_x,
                             track_y,
                             track_w * frac,
-                            3.0 * px.max(2.0),
+                            track_h,
                             [0.35, 0.65, 0.95, 1.0],
                         );
-                        let knob_x = track_x + track_w * frac;
+                        // El tirador se centra en el carril: antes su altura
+                        // usaba `px.max(4.0)`, que a 2x lo estiraba a 28 px y
+                        // lo dejaba colgando por debajo de la barra.
+                        let knob_w = (4.0 * px).max(6.0);
+                        let knob_h = (7.0 * px).max(10.0);
+                        let knob_center = (track_x + track_w * frac)
+                            .clamp(track_x + knob_w * 0.5, track_x + track_w - knob_w * 0.5);
                         hud.rect(
-                            (knob_x - 2.0 * px).round(),
-                            (track_y - 2.0 * px).round(),
-                            4.0 * px.max(3.0),
-                            7.0 * px.max(4.0),
+                            (knob_center - knob_w * 0.5).round(),
+                            (track_y + track_h * 0.5 - knob_h * 0.5).round(),
+                            knob_w,
+                            knob_h,
                             [0.92, 0.96, 1.0, 1.0],
                         );
                         let track_hover = mouse.0 >= track_x - 4.0 * px
@@ -1483,10 +1589,10 @@ void main() {
 
             if ui.category == SettingsCategory::Voice {
                 let status_y = list_bottom + 2.0 * px;
-                let status = format!("ESTADO: {voice_status}");
+                let status = format!("Estado: {voice_status}");
                 let status_px = px.min(hud.text_pixel_to_fit(list_w * 0.62, &status));
                 hud.text_shadow(list_x, status_y, status_px, [0.72, 0.86, 1.0, 1.0], &status);
-                let bar_label = "NIVEL";
+                let bar_label = "Nivel";
                 let label_px = px.min(hud.text_pixel_to_fit(44.0 * px, bar_label));
                 let bar_x = list_x + 46.0 * px;
                 let bar_w = (list_w - 50.0 * px).max(30.0);
@@ -1530,14 +1636,14 @@ void main() {
                     [0.15, 0.2, 0.3, 0.8]
                 },
             );
-            let label_px = hud.text_pixel_to_fit(btn_w - 16.0 * px, "VOLVER").min(mpx);
+            let label_px = hud.text_pixel_to_fit(btn_w - 16.0 * px, "Volver").min(mpx);
             centered_shadow(
                 hud,
                 cx,
                 back_y + btn_h * 0.5 - 3.5 * label_px,
                 label_px,
                 [1.0, 1.0, 1.0, 1.0],
-                "VOLVER",
+                "Volver",
             );
             if clicked && hover {
                 action = MenuAction::Back;
@@ -1546,16 +1652,16 @@ void main() {
             let mut buttons: Vec<(&str, MenuAction, f32)> = Vec::new();
             match screen {
                 MenuScreen::Main => {
-                    buttons.push(("JUGAR (offline)", MenuAction::Play, 0.0));
-                    buttons.push(("MULTIJUGADOR", MenuAction::OpenPlay, 1.0));
-                    buttons.push(("MODS", MenuAction::OpenMods, 2.0));
-                    buttons.push(("AJUSTES", MenuAction::OpenSettings, 3.0));
-                    buttons.push(("SALIR", MenuAction::Quit, 4.0));
+                    buttons.push(("Jugar (offline)", MenuAction::Play, 0.0));
+                    buttons.push(("Multijugador", MenuAction::OpenPlay, 1.0));
+                    buttons.push(("Mods", MenuAction::OpenMods, 2.0));
+                    buttons.push(("Ajustes", MenuAction::OpenSettings, 3.0));
+                    buttons.push(("Salir", MenuAction::Quit, 4.0));
                 }
                 MenuScreen::Play => {
-                    buttons.push(("CREAR SERVIDOR", MenuAction::CreateServer, 0.0));
-                    buttons.push(("BUSCAR SERVIDOR", MenuAction::FindServer, 1.0));
-                    buttons.push(("VOLVER", MenuAction::Back, 2.0));
+                    buttons.push(("Crear servidor", MenuAction::CreateServer, 0.0));
+                    buttons.push(("Buscar servidor", MenuAction::FindServer, 1.0));
+                    buttons.push(("Volver", MenuAction::Back, 2.0));
                 }
                 _ => {}
             }
@@ -1644,7 +1750,7 @@ void main() {
                 (preview.1 + 5.0 * px).round(),
                 px.min(mpx),
                 [0.62, 0.72, 0.88, 1.0],
-                "TU ASPECTO",
+                "Tu aspecto",
             );
 
             let aspect_w = (190.0 * px).min(preview.2 + 40.0 * px).max(120.0 * px);
@@ -1661,7 +1767,7 @@ void main() {
                 aspect_y,
                 aspect_w,
                 aspect_h,
-                "CAMBIAR ASPECTO",
+                "Cambiar aspecto",
                 true,
                 hover,
                 px,
@@ -1720,7 +1826,7 @@ void main() {
         let cx = (w * 0.5).round();
         hud.rect(0.0, 0.0, w, h, [0.02, 0.03, 0.06, 0.78]);
 
-        let title = "CREAR SERVIDOR";
+        let title = "Crear servidor";
         let title_px = mpx * 2.0;
         let title_y = (h * 0.12).round().max(8.0 * px);
         centered_shadow(hud, cx, title_y, title_px, [0.9, 0.95, 1.0, 1.0], title);
@@ -1745,9 +1851,9 @@ void main() {
         let row_gap = (12.0 * px * row_scale).max(3.0 * px);
 
         let labels = [
-            "Nombre servidor",
-            "Max jugadores",
-            "Nombre mapa",
+            "Nombre del servidor",
+            "Máx. jugadores",
+            "Nombre del mapa",
             "Modo de juego",
         ];
         for (i, label) in labels.iter().enumerate() {
@@ -1926,7 +2032,7 @@ void main() {
                 [0.18, 0.35, 0.25, 0.9]
             },
         );
-        let lbl = "INICIAR";
+        let lbl = "Iniciar";
         let lbl_px = mpx.min(hud.text_pixel_to_fit(btn_w - 16.0 * px, lbl));
         centered_shadow(
             hud,
@@ -1958,7 +2064,7 @@ void main() {
                 [0.15, 0.2, 0.3, 0.8]
             },
         );
-        let bl = "VOLVER";
+        let bl = "Volver";
         let bl_px = mpx.min(hud.text_pixel_to_fit(btn_w - 16.0 * px, bl));
         centered_shadow(
             hud,
@@ -1998,7 +2104,7 @@ void main() {
         let mpx = px.max(2.0);
         let (w, h) = (width as f32, height as f32);
         let cx = (w * 0.5).round();
-        let title = "CARGANDO...";
+        let title = "Cargando...";
         let title_px = mpx * 2.0;
         centered_shadow(
             &mut self.hud,
@@ -2056,7 +2162,7 @@ void main() {
         }
         self.hud.rect(0.0, 0.0, w, h, [0.05, 0.08, 0.12, 0.85]);
 
-        let title = "MENU DEL JUEGO";
+        let title = "Menú del juego";
         let title_px = mpx * 2.0;
         centered_shadow(
             &mut self.hud,
@@ -2073,9 +2179,9 @@ void main() {
         let btn_h = 40.0 * px;
         let gap = 16.0 * px;
         let buttons = [
-            ("CONTINUAR CON EL JUEGO", MenuAction::Play, 0.0f32),
-            ("AJUSTES", MenuAction::OpenSettings, 1.0),
-            ("DESCONECTARSE / MENU PRINCIPAL", MenuAction::Back, 2.0),
+            ("Continuar con el juego", MenuAction::Play, 0.0f32),
+            ("Ajustes", MenuAction::OpenSettings, 1.0),
+            ("Desconectarse / menú principal", MenuAction::Back, 2.0),
         ];
         let start_y = (h * 0.4).round();
         for (label, act, idx) in &buttons {
@@ -2154,12 +2260,12 @@ void main() {
 
         let title_px = mpx * 2.0;
         let title_y = (h * 0.055).round();
-        let title = if appearance { "APARIENCIA" } else { "MODS" };
+        let title = if appearance { "Apariencia" } else { "Mods" };
         centered_shadow(hud, cx, title_y, title_px, [0.9, 0.95, 1.0, 1.0], title);
         let subtitle = if appearance {
-            "ELIGE TU PIEL O ADDON"
+            "Elige tu piel o addon"
         } else {
-            "PIELES Y ADDONS"
+            "Pieles y addons"
         };
         let subtitle_y = (title_y + title_px * 8.5).round();
         centered_shadow(hud, cx, subtitle_y, mpx, [0.62, 0.70, 0.82, 1.0], subtitle);
@@ -2252,7 +2358,7 @@ void main() {
             header_y,
             mpx,
             [0.62, 0.72, 0.88, 1.0],
-            if appearance { "ASPECTOS" } else { "MODS" },
+            if appearance { "Aspectos" } else { "Mods" },
         );
         if let Some(layout) = &appearance_layout {
             hud.text_shadow(
@@ -2260,14 +2366,14 @@ void main() {
                 header_y,
                 mpx,
                 [0.62, 0.72, 0.88, 1.0],
-                "VISTA PREVIA",
+                "Vista previa",
             );
             hud.text_shadow(
                 layout.detail_text_x.round(),
                 header_y,
                 mpx,
                 [0.62, 0.72, 0.88, 1.0],
-                "DETALLE",
+                "Detalle",
             );
         } else {
             hud.text_shadow(
@@ -2275,7 +2381,7 @@ void main() {
                 header_y,
                 mpx,
                 [0.62, 0.72, 0.88, 1.0],
-                "DETALLE",
+                "Detalle",
             );
         }
 
@@ -2336,17 +2442,22 @@ void main() {
             hud.rect(px0 + pw0, py0, px, ph0, border);
         }
 
-        // En MODS solo se listan mods instalados. La piel predeterminada es
-        // parte del motor y solo aparece en APARIENCIA, donde sí es una opción
-        // de aspecto seleccionable.
+        // MODS lista todos los mods instalados. APARIENCIA solo muestra la piel
+        // predeterminada y el mod que está activo: los mods apagados no deben
+        // seguir apareciendo como aspectos disponibles.
+        let visible_mods: Vec<&skin::loader::ModEntry> = if appearance {
+            catalog.appearance_entries(active_id)
+        } else {
+            catalog.mods.iter().collect()
+        };
         let show_default = appearance;
-        let total_rows = catalog.mods.len() + usize::from(show_default);
+        let total_rows = visible_mods.len() + usize::from(show_default);
         if show_default {
             *selected = (*selected).min(total_rows.saturating_sub(1));
-        } else if catalog.mods.is_empty() {
+        } else if visible_mods.is_empty() {
             *selected = 0;
         } else {
-            *selected = (*selected).clamp(1, catalog.mods.len());
+            *selected = (*selected).clamp(1, visible_mods.len());
         }
         let selected_row = if show_default {
             *selected
@@ -2378,9 +2489,9 @@ void main() {
                 px,
                 [0.55, 0.6, 0.7, 1.0],
                 if appearance {
-                    "SOLO PIEL PREDETERMINADA"
+                    "Solo piel predeterminada"
                 } else {
-                    "NO HAY MODS EN MODS/"
+                    "No hay mods en mods/"
                 },
             );
         }
@@ -2404,10 +2515,10 @@ void main() {
                 if index == 0 {
                     None
                 } else {
-                    catalog.mods.get(index - 1)
+                    visible_mods.get(index - 1).copied()
                 }
             } else {
-                catalog.mods.get(index)
+                visible_mods.get(index).copied()
             };
             let valid = entry.is_none_or(|entry| entry.is_valid());
             let is_active = match entry {
@@ -2444,11 +2555,11 @@ void main() {
 
             let name = entry
                 .map(|entry| entry.name())
-                .unwrap_or("PIEL PREDETERMINADA");
+                .unwrap_or("Piel predeterminada");
             let status = if is_active {
-                Some(("ACTIVA", [0.95, 0.82, 0.45, 1.0]))
+                Some(("Activa", [0.95, 0.82, 0.45, 1.0]))
             } else if !valid {
-                Some(("ERROR", [1.0, 0.45, 0.40, 1.0]))
+                Some(("Error", [1.0, 0.45, 0.40, 1.0]))
             } else {
                 None
             };
@@ -2466,7 +2577,7 @@ void main() {
                 name,
             );
             let meta = match entry {
-                None => "MODELO PROCEDURAL DEL JUEGO".to_string(),
+                None => "Modelo procedural del juego".to_string(),
                 Some(entry) => {
                     if let Some(error) = &entry.error {
                         error.clone()
@@ -2522,11 +2633,11 @@ void main() {
 
         // Panel de detalle de la fila seleccionada. En MODS sin mods no se
         // muestra la piel predeterminada: no es un mod instalado.
-        let no_mods = !appearance && catalog.mods.is_empty();
+        let no_mods = !appearance && visible_mods.is_empty();
         let detail_entry = if *selected == 0 {
             None
         } else {
-            catalog.mods.get(*selected - 1)
+            visible_mods.get(*selected - 1).copied()
         };
         let detail_pad = 14.0 * px;
         let (detail_x, detail_w) = appearance_layout.as_ref().map_or_else(
@@ -2545,11 +2656,11 @@ void main() {
         let mut cursor_y = (detail_top + detail_pad * 0.5).round();
 
         let detail_name = if no_mods {
-            "SIN MODS"
+            "Sin mods"
         } else {
             detail_entry
                 .map(|entry| entry.name())
-                .unwrap_or("PIEL PREDETERMINADA")
+                .unwrap_or("Piel predeterminada")
         };
         let detail_title_px = (mpx * 2.0)
             .min(hud.text_pixel_to_fit(detail_w, detail_name))
@@ -2567,20 +2678,20 @@ void main() {
         match detail_entry {
             None if no_mods => {
                 lines.push((
-                    "NO HAY MODS INSTALADOS.".to_string(),
+                    "No hay mods instalados.".to_string(),
                     [0.82, 0.88, 0.96, 1.0],
                 ));
                 lines.push((
-                    "AÑADE UNA CARPETA CON MOD.LUA EN MODS/.".to_string(),
+                    "Añade una carpeta con mod.lua en mods/.".to_string(),
                     [0.68, 0.74, 0.84, 1.0],
                 ));
             }
             None => {
                 lines.push((
                     if active_id.is_none() {
-                        "ESTADO: ACTIVA".to_string()
+                        "Estado: activa".to_string()
                     } else {
-                        "ESTADO: DISPONIBLE".to_string()
+                        "Estado: disponible".to_string()
                     },
                     if active_id.is_none() {
                         [0.95, 0.82, 0.45, 1.0]
@@ -2589,7 +2700,7 @@ void main() {
                     },
                 ));
                 lines.push((
-                    "MODELO PROCEDURAL DEL JUEGO".to_string(),
+                    "Modelo procedural del juego".to_string(),
                     [0.82, 0.88, 0.96, 1.0],
                 ));
                 lines.push((
@@ -2603,9 +2714,9 @@ void main() {
             }
             Some(entry) => {
                 if let Some(error) = &entry.error {
-                    lines.push(("ESTADO: ERROR".to_string(), [1.0, 0.45, 0.4, 1.0]));
+                    lines.push(("Estado: error".to_string(), [1.0, 0.45, 0.4, 1.0]));
                     lines.push((
-                        format!("CARPETA: {}", entry.folder),
+                        format!("Carpeta: {}", entry.folder),
                         [0.68, 0.74, 0.84, 1.0],
                     ));
                     for line in wrap_words(error, detail_chars).into_iter().take(5) {
@@ -2615,9 +2726,9 @@ void main() {
                     let is_active = active_id == Some(lua.id.as_str());
                     lines.push((
                         if is_active {
-                            "ESTADO: ACTIVA".to_string()
+                            "Estado: activa".to_string()
                         } else {
-                            "ESTADO: LISTA PARA APLICAR".to_string()
+                            "Estado: lista para aplicar".to_string()
                         },
                         if is_active {
                             [0.95, 0.82, 0.45, 1.0]
@@ -2627,17 +2738,17 @@ void main() {
                     ));
                     lines.push((format!("ID: {}", lua.id), [0.68, 0.74, 0.84, 1.0]));
                     lines.push((
-                        format!("TIPO: {}", lua.kind.label()),
+                        format!("Tipo: {}", lua.kind.label()),
                         [0.68, 0.74, 0.84, 1.0],
                     ));
-                    lines.push((format!("VERSION: {}", lua.version), [0.68, 0.74, 0.84, 1.0]));
+                    lines.push((format!("Versión: {}", lua.version), [0.68, 0.74, 0.84, 1.0]));
                     lines.push((
-                        format!("AUTOR: {}", lua.author.as_deref().unwrap_or("sin autor")),
+                        format!("Autor: {}", lua.author.as_deref().unwrap_or("sin autor")),
                         [0.68, 0.74, 0.84, 1.0],
                     ));
                     lines.push((
                         format!(
-                            "LICENCIA: {}",
+                            "Licencia: {}",
                             lua.license.as_deref().unwrap_or("sin licencia")
                         ),
                         [0.68, 0.74, 0.84, 1.0],
@@ -2654,7 +2765,7 @@ void main() {
                         .collect();
                     lines.push((
                         format!(
-                            "HOOKS: {}",
+                            "Hooks: {}",
                             if active_hooks.is_empty() {
                                 "ninguno".to_string()
                             } else {
@@ -2676,9 +2787,9 @@ void main() {
                     let is_active = active_id == Some(manifest.id.as_str());
                     lines.push((
                         if is_active {
-                            "ESTADO: ACTIVA".to_string()
+                            "Estado: activa".to_string()
                         } else {
-                            "ESTADO: LISTA PARA APLICAR".to_string()
+                            "Estado: lista para aplicar".to_string()
                         },
                         if is_active {
                             [0.95, 0.82, 0.45, 1.0]
@@ -2688,19 +2799,19 @@ void main() {
                     ));
                     lines.push((format!("ID: {}", manifest.id), [0.68, 0.74, 0.84, 1.0]));
                     lines.push((
-                        format!("VERSION: {}", manifest.version),
+                        format!("Versión: {}", manifest.version),
                         [0.68, 0.74, 0.84, 1.0],
                     ));
                     lines.push((
                         format!(
-                            "AUTOR: {}",
+                            "Autor: {}",
                             manifest.author.as_deref().unwrap_or("sin autor")
                         ),
                         [0.68, 0.74, 0.84, 1.0],
                     ));
                     lines.push((
                         format!(
-                            "LICENCIA: {}",
+                            "Licencia: {}",
                             manifest.license.as_deref().unwrap_or("sin licencia")
                         ),
                         [0.68, 0.74, 0.84, 1.0],
@@ -2728,12 +2839,15 @@ void main() {
             cursor_y += line_h;
         }
 
-        // Aplicar la fila activa vuelve a leer sus archivos: útil mientras se
-        // edita un mod. Los mods inválidos nunca se pueden aplicar.
+        // En MODS, aplicar la fila que ya está activa la apaga; en el resto de
+        // casos vuelve a leer sus archivos. Los mods inválidos no se aplican.
+        let selected_active = detail_entry
+            .and_then(|entry| entry.id())
+            .is_some_and(|id| active_id == Some(id));
         let can_apply = if appearance {
             detail_entry.is_none_or(|entry| entry.is_valid())
         } else {
-            !catalog.mods.is_empty() && detail_entry.is_some_and(|entry| entry.is_valid())
+            !visible_mods.is_empty() && detail_entry.is_some_and(|entry| entry.is_valid())
         };
         let apply_hover = can_apply
             && mouse.0 >= apply_x
@@ -2746,7 +2860,11 @@ void main() {
             back_y,
             apply_w,
             button_h,
-            "APLICAR",
+            if !appearance && selected_active {
+                "Desactivar"
+            } else {
+                "Aplicar"
+            },
             can_apply,
             apply_hover,
             px,
@@ -2762,7 +2880,7 @@ void main() {
             back_y,
             refresh_w,
             button_h,
-            "RECARGAR LISTA",
+            "Recargar lista",
             true,
             refresh_hover,
             px,
@@ -2773,12 +2891,16 @@ void main() {
             && mouse.1 >= back_y
             && mouse.1 <= back_y + button_h;
         draw_menu_button(
-            hud, back_x, back_y, back_w, button_h, "VOLVER", true, back_hover, px, mpx,
+            hud, back_x, back_y, back_w, button_h, "Volver", true, back_hover, px, mpx,
         );
 
         // La ayuda de teclas solo se dibuja si cabe entre el borde izquierdo y
         // los botones; en ventanas estrechas se omite para no invadirlos.
-        let hint = "FLECHAS: ELEGIR · ENTER: APLICAR · R: RECARGAR · ESC: VOLVER";
+        let hint = if !appearance && selected_active {
+            "Flechas: elegir · Enter: desactivar · R: recargar · Esc: volver"
+        } else {
+            "Flechas: elegir · Enter: aplicar · R: recargar · Esc: volver"
+        };
         let hint_room = (apply_x - content_x - 8.0 * px).max(0.0);
         if hud.text_width(px, hint) <= hint_room {
             hud.text_shadow(
@@ -3035,7 +3157,7 @@ void main() {
             (hotbar_y - 10.0 * px).round(),
             px,
             [0.62, 0.72, 0.88, 1.0],
-            "SLOTS DE EJEMPLO",
+            "Slots de ejemplo",
         );
         if let Err(err) = self.hud.draw(gl) {
             log::error!("editor minimapa fondo: {err}");
@@ -3048,6 +3170,8 @@ void main() {
             pitch_deg: 0.0,
             walk_phase: 0.0,
             walk_amount: 0.0,
+            move_forward: 0.0,
+            move_side: 0.0,
             crouch: 0.0,
             slide: 0.0,
             first_person: true,
@@ -3085,7 +3209,7 @@ void main() {
             px,
         );
         self.hud.crosshair(crosshair);
-        let title = "POSICIÓN DEL MINIMAPA";
+        let title = "Posición del minimapa";
         let title_px = mpx * 1.5;
         let title_x = ((w - self.hud.text_width(title_px, title)) * 0.5).round();
         self.hud.text_shadow(
@@ -3095,7 +3219,7 @@ void main() {
             [0.96, 0.98, 1.0, 1.0],
             title,
         );
-        let help = "ARRASTRA EL MINIMAPA PARA COLOCARLO. EL ORIGEN 0,0 ESTÁ EN EL CENTRO.";
+        let help = "Arrastra el minimapa para colocarlo. El origen 0,0 está en el centro.";
         let help_px = px.min(self.hud.text_pixel_to_fit((w - 32.0 * px).max(1.0), help));
         let help_x = ((w - self.hud.text_width(help_px, help)) * 0.5).round();
         self.hud.text_shadow(
@@ -3110,7 +3234,7 @@ void main() {
             (hotbar_y - 40.0 * px).round(),
             px,
             [0.55, 0.68, 0.86, 1.0],
-            &format!("POSICIÓN {:.2}, {:.2}", editor.draft_x, editor.draft_y),
+            &format!("Posición {:.2}, {:.2}", editor.draft_x, editor.draft_y),
         );
 
         if editor.toast_timer > 0.0 {
@@ -3190,6 +3314,7 @@ void main() {
         melee_flash: f32,
         notices: &[(String, f32)],
         show_fps: bool,
+        debug: Option<&DebugInfo>,
     ) {
         let (w, h) = (width as f32, height as f32);
         self.hud.begin(w, h);
@@ -3211,7 +3336,7 @@ void main() {
         let health = view.health;
 
         let (x, y) = (16.0 * pixel, 16.0 * pixel);
-        if show_fps {
+        if show_fps || debug.is_some() {
             let text = match stats.fps {
                 0 => "FPS --".to_string(),
                 fps => format!("FPS {fps}"),
@@ -3223,19 +3348,132 @@ void main() {
             self.hud.text(x, y, pixel, [0.96, 0.98, 1.0, 1.0], &text);
         }
 
+        let mut info_y = y;
+        if show_fps || debug.is_some() {
+            info_y += 9.0 * pixel;
+        }
         if stats.connection != ConnectionStatus::Offline {
-            let mut label = stats.connection.label().to_string();
-            if stats.connection == ConnectionStatus::Connected && stats.ping_ms > 0 {
-                label = format!("{}  {} MS", label, stats.ping_ms);
-            }
-            let py = y + 9.0 * pixel;
-            self.hud
-                .text(x + pixel, py + pixel, pixel, [0.0, 0.0, 0.0, 0.55], &label);
-            self.hud
-                .text(x, py, pixel, stats.connection.color(), &label);
+            // La latencia se muestra sola, en milisegundos y por colores,
+            // sin el prefijo «Conectado». En reconexión se indica el intento.
+            let label = match stats.connection {
+                ConnectionStatus::Connected => format!("{} ms", stats.ping_ms),
+                ConnectionStatus::Reconnecting => {
+                    format!(
+                        "Reconectando... (Intento {})",
+                        stats.reconnect_attempt.max(1)
+                    )
+                }
+                other => other.label().to_string(),
+            };
+            let color = match stats.connection {
+                ConnectionStatus::Connected if stats.ping_ms > 150 => [1.0, 0.32, 0.30, 1.0],
+                ConnectionStatus::Connected if stats.ping_ms > 80 => [1.0, 0.85, 0.35, 1.0],
+                other => other.color(),
+            };
+            self.hud.text(
+                x + pixel,
+                info_y + pixel,
+                pixel,
+                [0.0, 0.0, 0.0, 0.55],
+                &label,
+            );
+            self.hud.text(x, info_y, pixel, color, &label);
+            info_y += 9.0 * pixel;
         }
 
-        // Barra de vida esquina inferior izquierda.
+        if let Some(dbg) = debug {
+            let line_h = 9.0 * pixel;
+            let coord = format!("XYZ {:.1} / {:.1} / {:.1}", dbg.pos.x, dbg.pos.y, dbg.pos.z);
+            let mem = format!("RAM {:.1} / {:.1} GB", dbg.mem_used_gb, dbg.mem_total_gb);
+            let gpu = match dbg.gpu_percent {
+                Some(percent) => format!("GPU: {:.0}%", percent.clamp(0.0, 100.0)),
+                None => "GPU: N/D".to_string(),
+            };
+            let cpu = format!("CPU {:.0}%", dbg.cpu_percent.clamp(0.0, 100.0));
+            let left = [coord, mem, gpu, cpu];
+
+            let mut right: Vec<String> = Vec::new();
+            if !dbg.opengl_version.is_empty() {
+                right.push(format!("OpenGL {}", dbg.opengl_version));
+            }
+            let renderer_name = if dbg.opengl_renderer.is_empty() {
+                &dbg.gpu_name
+            } else {
+                &dbg.opengl_renderer
+            };
+            if !renderer_name.is_empty() {
+                right.push(format!("GPU: {renderer_name}"));
+            }
+            if !dbg.opengl_vendor.is_empty() {
+                right.push(format!("Fabricante: {}", dbg.opengl_vendor));
+            }
+            let os = if dbg.arch.is_empty() {
+                dbg.os.clone()
+            } else {
+                format!("{} ({})", dbg.os, dbg.arch)
+            };
+            if !os.is_empty() {
+                right.push(format!("SO: {os}"));
+            }
+
+            let left_w = left
+                .iter()
+                .map(|line| self.hud.text_width(pixel, line))
+                .fold(0.0f32, f32::max);
+            // La columna derecha se alinea al borde derecho. Si el texto no
+            // cabe junto a la izquierda, se reduce el tamaño de letra.
+            let right_room = (w - x * 2.0 - left_w - 16.0 * pixel).max(40.0);
+            let right_pixel = right
+                .iter()
+                .map(|line| self.hud.text_pixel_to_fit(right_room, line))
+                .fold(pixel, f32::min)
+                .max(1.0);
+            let right_w = right
+                .iter()
+                .map(|line| self.hud.text_width(right_pixel, line))
+                .fold(0.0f32, f32::max);
+            let rx = (w - x - right_w).max(x);
+
+            let bg_top = (info_y - 3.0 * pixel).max(0.0);
+            let rows = left.len().max(right.len()) as f32;
+            let bg_h = rows * line_h + 6.0 * pixel;
+            self.hud.rect(
+                x - 4.0 * pixel,
+                bg_top,
+                left_w + 8.0 * pixel,
+                bg_h,
+                [0.0, 0.0, 0.0, 0.45],
+            );
+            self.hud.rect(
+                rx - 4.0 * right_pixel,
+                bg_top,
+                right_w + 8.0 * right_pixel,
+                bg_h,
+                [0.0, 0.0, 0.0, 0.45],
+            );
+
+            for (i, line) in left.iter().enumerate() {
+                let ly = info_y + i as f32 * line_h;
+                self.hud
+                    .text(x + pixel, ly + pixel, pixel, [0.0, 0.0, 0.0, 0.6], line);
+                self.hud.text(x, ly, pixel, [0.92, 0.96, 1.0, 1.0], line);
+            }
+            for (i, line) in right.iter().enumerate() {
+                let ly = info_y + i as f32 * line_h;
+                self.hud.text(
+                    rx + right_pixel,
+                    ly + right_pixel,
+                    right_pixel,
+                    [0.0, 0.0, 0.0, 0.6],
+                    line,
+                );
+                self.hud
+                    .text(rx, ly, right_pixel, [0.82, 0.90, 1.0, 1.0], line);
+            }
+            info_y += rows * line_h;
+        }
+
+        // La barra de vida esquina inferior izquierda.
         let px = self.hud.scale();
         let bar_w = 160.0 * px;
         let bar_h = 14.0 * px;
@@ -3265,11 +3503,16 @@ void main() {
         // debajo de FPS y del estado de conexión. Así no compite con el chat
         // ni con la barra de vida, que viven en la parte inferior.
         if !notices.is_empty() {
+            let notices_y = if debug.is_some() {
+                (info_y + 4.0 * pixel).max(y + 20.0 * px)
+            } else {
+                y + 20.0 * px
+            };
             let shown: Vec<&(String, f32)> = notices.iter().rev().take(5).collect();
             let line_h = 9.0 * px;
             for (i, (text, ttl)) in shown.iter().rev().enumerate() {
                 let alpha = (ttl / 0.6).clamp(0.0, 1.0);
-                let ny = (y + 20.0 * px + i as f32 * line_h).round();
+                let ny = (notices_y + i as f32 * line_h).round();
                 let color = [0.92, 0.95, 1.0, alpha];
                 let shadow = [0.0, 0.0, 0.0, 0.65 * alpha];
                 self.hud.text(x + px, ny + px, px, shadow, text);
@@ -3304,7 +3547,10 @@ void main() {
             .rect(0.0, h - bar_h, w, bar_h, [0.0, 0.0, 0.0, 1.0]);
 
         if revive_allowed {
-            let text = format!("PULSA CUALQUIER TECLA PARA REVIVIR ({}s) - AUTO", countdown);
+            let text = format!(
+                "Pulsa cualquier tecla para revivir ({} s) - Auto",
+                countdown
+            );
             let text_px = mpx.min(self.hud.text_pixel_to_fit((w - 32.0).max(1.0), &text));
             let text_w = self.hud.text_width(text_px, &text);
             let x = ((w - text_w) * 0.5).round();
@@ -3336,7 +3582,7 @@ void main() {
         view: &PlayerView,
         settings: &Settings,
         server_mode: GameMode,
-        mirror: bool,
+        reverse: bool,
     ) {
         self.draw_minimap_at(
             gl,
@@ -3346,7 +3592,7 @@ void main() {
             settings.minimap_x,
             settings.minimap_y,
             server_mode,
-            mirror,
+            reverse,
         );
     }
 
@@ -3360,7 +3606,7 @@ void main() {
         minimap_x: f32,
         minimap_y: f32,
         server_mode: GameMode,
-        mirror: bool,
+        reverse: bool,
     ) {
         let (w, h) = (width as f32, height as f32);
         let scale = self.hud.scale();
@@ -3384,9 +3630,9 @@ void main() {
             log::error!("minimapa marco: {e}");
         }
 
-        // Contenido rotado y recortado al cuadrado interior. La flecha queda
-        // fija en el centro apuntando arriba; el mundo se traslada por la
-        // posición del jugador y gira por su yaw.
+        // Contenido rotado y recortado al cuadrado interior. En la vista
+        // "cara" (cámara inversa) el mundo gira 180° y la flecha apunta hacia
+        // abajo: es una rotación coherente, no un espejo.
         let inset = b.max(1.0);
         let sx = (mx + inset).round() as i32;
         let sy = (h - my - size + inset).round() as i32;
@@ -3402,14 +3648,13 @@ void main() {
         // bloques del mapa de prueba queden como motas.
         let blocks_wide = 26.0;
         let world_scale = size / blocks_wide;
-        let yaw = view.yaw_deg.to_radians();
+        let yaw = view.yaw_deg.to_radians() + if reverse { std::f32::consts::PI } else { 0.0 };
         let (sin_yaw, cos_yaw) = yaw.sin_cos();
-        let mirror_x = if mirror { -1.0 } else { 1.0 };
         let map_point = |x: f32, z: f32| -> [f32; 2] {
             let rx = x - view.feet.x;
             let rz = z - view.feet.z;
             [
-                cx + (rx * cos_yaw - rz * sin_yaw) * world_scale * mirror_x,
+                cx + (rx * cos_yaw - rz * sin_yaw) * world_scale,
                 cy + (rx * sin_yaw + rz * cos_yaw) * world_scale,
             ]
         };
@@ -3448,11 +3693,12 @@ void main() {
             );
         }
 
-        // Flecha del jugador: siempre centrada y apuntando hacia arriba. Usa
-        // la misma geometría que la flecha del mapa completo.
+        // Flecha del jugador: centrada y hacia arriba, salvo en la vista
+        // inversa, donde el mundo gira 180° y la flecha también.
         let len = (size * 0.17).max(12.0 * scale);
+        let arrow_yaw = if reverse { 180.0 } else { 0.0 };
         self.hud
-            .player_arrow(cx, cy, 0.0, len, [1.0, 0.9, 0.3, 1.0]);
+            .player_arrow(cx, cy, arrow_yaw, len, [1.0, 0.9, 0.3, 1.0]);
 
         // Indicadores de equipo (placeholder) dentro del área recortada.
         if server_mode == GameMode::Teams {
@@ -3531,6 +3777,9 @@ void main() {
                 yaw: 0.0,
                 pitch: 0.0,
                 movement: Default::default(),
+                move_dir: glam::Vec2::ZERO,
+                knockback: glam::Vec3::ZERO,
+                push_vel: glam::Vec3::ZERO,
                 eye_height: 1.62,
                 health: data.my_health,
                 death: None,
@@ -3551,9 +3800,9 @@ void main() {
             .rect(bx, by, panel_w, 2.0 * px.max(1.0), [0.55, 0.62, 0.75, 0.9]);
 
         let title = if truncated {
-            format!("JUGADORES  ({total_rows}, TAB)")
+            format!("Jugadores  ({total_rows}, Tab)")
         } else {
-            format!("JUGADORES  ({total_rows})")
+            format!("Jugadores  ({total_rows})")
         };
         let tw = self.hud.text_width(mpx, &title);
         self.hud.text_shadow(
@@ -3565,29 +3814,33 @@ void main() {
         );
 
         let inner = (panel_w - 28.0 * px).max(20.0);
-        let name_w = inner * 0.42;
-        let team_w = inner * 0.11;
-        let kd_w = inner * 0.15;
-        let state_w = inner * 0.18;
-        let ping_w = (inner - name_w - team_w - kd_w - state_w).max(20.0);
+        let name_w = inner * 0.38;
+        let team_w = inner * 0.10;
+        let kills_w = inner * 0.09;
+        let deaths_w = inner * 0.10;
+        let state_w = inner * 0.16;
+        let ping_w = (inner - name_w - team_w - kills_w - deaths_w - state_w).max(20.0);
         let name_x = bx + 14.0 * px;
         let team_x = name_x + name_w;
-        let kd_x = team_x + team_w;
-        let state_x = kd_x + kd_w;
+        let kills_x = team_x + team_w;
+        let deaths_x = kills_x + kills_w;
+        let state_x = deaths_x + deaths_w;
         let ping_x = state_x + state_w;
 
         let header_y = (by + 34.0 * px).round();
         let head_col = [0.65, 0.72, 0.85, 1.0];
         self.hud
-            .text_shadow(name_x, header_y, row_px, head_col, "NOMBRE");
+            .text_shadow(name_x, header_y, row_px, head_col, "Nombre");
         self.hud
-            .text_shadow(team_x, header_y, row_px, head_col, "EQ");
+            .text_shadow(team_x, header_y, row_px, head_col, "Equipo");
         self.hud
-            .text_shadow(kd_x, header_y, row_px, head_col, "K/D");
+            .text_shadow(kills_x, header_y, row_px, head_col, "Bajas");
         self.hud
-            .text_shadow(state_x, header_y, row_px, head_col, "ESTADO");
+            .text_shadow(deaths_x, header_y, row_px, head_col, "Muertes");
         self.hud
-            .text_shadow(ping_x, header_y, row_px, head_col, "PING");
+            .text_shadow(state_x, header_y, row_px, head_col, "Estado");
+        self.hud
+            .text_shadow(ping_x, header_y, row_px, head_col, "Ping");
 
         let rows_y = (by + 48.0 * px).round();
         for (i, p) in rows.iter().enumerate() {
@@ -3630,15 +3883,38 @@ void main() {
             self.hud
                 .text_shadow(team_x, text_y, row_px, p.team.color(), p.team.label());
 
-            let kd = format!("{}/{}", p.kills, p.deaths);
-            let kd_px = self.hud.text_pixel_to_fit(kd_w - 4.0 * px, &kd).min(row_px);
-            self.hud
-                .text_shadow(kd_x, text_y, kd_px, [0.9, 0.92, 1.0, 1.0], &kd);
+            let kills = p.kills.to_string();
+            let kills_px = self
+                .hud
+                .text_pixel_to_fit(kills_w - 4.0 * px, &kills)
+                .min(row_px);
+            let kills_text_w = self.hud.text_width(kills_px, &kills);
+            self.hud.text_shadow(
+                (kills_x + kills_w - kills_text_w - 2.0 * px).round(),
+                text_y,
+                kills_px,
+                [0.9, 0.92, 1.0, 1.0],
+                &kills,
+            );
+
+            let deaths = p.deaths.to_string();
+            let deaths_px = self
+                .hud
+                .text_pixel_to_fit(deaths_w - 4.0 * px, &deaths)
+                .min(row_px);
+            let deaths_text_w = self.hud.text_width(deaths_px, &deaths);
+            self.hud.text_shadow(
+                (deaths_x + deaths_w - deaths_text_w - 2.0 * px).round(),
+                text_y,
+                deaths_px,
+                [0.82, 0.85, 0.92, 1.0],
+                &deaths,
+            );
 
             let (state, state_col) = if p.health > 0.0 {
-                ("VIVO", [0.5, 0.95, 0.6, 1.0])
+                ("Vivo", [0.5, 0.95, 0.6, 1.0])
             } else {
-                ("MUERTO", [1.0, 0.5, 0.45, 1.0])
+                ("Muerto", [1.0, 0.5, 0.45, 1.0])
             };
             self.hud
                 .text_shadow(state_x, text_y, row_px, state_col, state);
@@ -3651,7 +3927,7 @@ void main() {
             let ping_text = if ping == 0 {
                 "--".to_string()
             } else {
-                format!("{ping} MS")
+                format!("{ping} ms")
             };
             let ping_px = self
                 .hud
@@ -3693,7 +3969,7 @@ void main() {
         mouse: (f32, f32),
         clicked: bool,
         mouse_down: bool,
-        mirror: bool,
+        reverse: bool,
     ) -> MapAction {
         let (w, h) = (width as f32, height as f32);
         self.hud.begin(w, h);
@@ -3736,7 +4012,7 @@ void main() {
         self.hud
             .rect(map_x, map_y, map_w, map_h, [0.035, 0.06, 0.09, 1.0]);
 
-        let title = format!("MAPA COMPLETO   X{zoom:.1}   ARRASTRA PARA MOVER");
+        let title = format!("Mapa completo   X{zoom:.1}   Arrastra para mover");
         let title_px = mpx.min(self.hud.text_pixel_to_fit(w - margin * 2.0, &title));
         let tw = self.hud.text_width(title_px, &title);
         self.hud.text_shadow(
@@ -3752,7 +4028,7 @@ void main() {
         let row_w = btn_w * 3.0 + gap * 2.0;
         let row_x = ((w - row_w) * 0.5).round();
         let row_y = (map_y + map_h + gap).round();
-        let labels = ["ACERCAR +", "ALEJAR -", "SALIR (M)"];
+        let labels = ["Acercar +", "Alejar -", "Salir (M)"];
         let mut action = MapAction::None;
         for (i, label) in labels.iter().enumerate() {
             let bx = row_x + i as f32 * (btn_w + gap);
@@ -3819,8 +4095,11 @@ void main() {
         if !mouse_down {
             self.map_drag_last = None;
         } else if let Some(last) = self.map_drag_last {
-            pan.x -= (mouse.0 - last.0) / world_scale;
-            pan.y -= (mouse.1 - last.1) / world_scale;
+            // Con el mapa girado 180° el desplazamiento visual se invierte;
+            // así el terreno sigue al ratón en ambos sentidos.
+            let sign = if reverse { -1.0 } else { 1.0 };
+            pan.x -= sign * (mouse.0 - last.0) / world_scale;
+            pan.y -= sign * (mouse.1 - last.1) / world_scale;
             self.map_drag_last = Some(mouse);
         }
         pan.x = pan.x.clamp(-limit.x, limit.x);
@@ -3839,11 +4118,16 @@ void main() {
         self.hud.begin(w, h);
         let map_cx = map_x + map_w * 0.5;
         let map_cy = map_y + map_h * 0.5;
-        let mirror_x = if mirror { -1.0 } else { 1.0 };
+        // Rotación de 180° alrededor del centro del mapa en la vista inversa;
+        // no se refleja ningún eje.
+        let map_angle = if reverse { std::f32::consts::PI } else { 0.0 };
+        let (sin_map, cos_map) = map_angle.sin_cos();
         let map_point = |x: f32, z: f32| -> [f32; 2] {
+            let dx = (x - world_center.x) * world_scale;
+            let dz = (z - world_center.y) * world_scale;
             [
-                map_cx + (x - world_center.x) * world_scale * mirror_x,
-                map_cy + (z - world_center.y) * world_scale,
+                map_cx + dx * cos_map - dz * sin_map,
+                map_cy + dx * sin_map + dz * cos_map,
             ]
         };
 
@@ -3897,7 +4181,7 @@ void main() {
             self.hud.rect(mxp - d * 0.5, myp - d * 0.5, d, d, color);
         }
         let [mxp, myp] = map_point(view.feet.x, view.feet.z);
-        let arrow_yaw = if mirror { -view.yaw_deg } else { view.yaw_deg };
+        let arrow_yaw = view.yaw_deg + if reverse { 180.0 } else { 0.0 };
         self.hud
             .player_arrow(mxp, myp, arrow_yaw, len, [1.0, 0.9, 0.3, 1.0]);
 
@@ -3938,7 +4222,7 @@ void main() {
         let cx = (w * 0.5).round();
         hud.rect(0.0, 0.0, w, h, [0.02, 0.03, 0.06, 0.78]);
 
-        let title = "BUSCAR SERVIDOR";
+        let title = "Buscar servidor";
         let title_px = mpx * 2.0;
         let title_y = (h * 0.08).round().max(8.0 * px);
         centered_shadow(hud, cx, title_y, title_px, [0.9, 0.95, 1.0, 1.0], title);
@@ -3991,7 +4275,7 @@ void main() {
             let message = if scanning {
                 "Buscando servidores en la LAN..."
             } else {
-                "Sin servidores. Pulsa BUSCAR LAN."
+                "Sin servidores. Pulsa Buscar LAN."
             };
             hud.text_shadow(lx, start_y, mpx, [0.7, 0.7, 0.7, 1.0], message);
         }
@@ -4046,7 +4330,7 @@ void main() {
             [0.12, 0.16, 0.22, 0.85]
         };
         hud.rect(lx, direct_y, list_w, direct_row_h, dbg);
-        let dlabel = "IP:PUERTO";
+        let dlabel = "IP:puerto";
         let dlabel_px = px.min(hud.text_pixel_to_fit(84.0 * px, dlabel));
         hud.text_shadow(
             lx + 10.0 * px,
@@ -4088,9 +4372,9 @@ void main() {
             },
         );
         let sl = if scanning {
-            "BUSCANDO..."
+            "Buscando..."
         } else {
-            "BUSCAR LAN"
+            "Buscar LAN"
         };
         let sl_px = hud.text_pixel_to_fit(btn_w - 16.0 * px, sl).min(mpx);
         hud.text_shadow(
@@ -4124,7 +4408,7 @@ void main() {
                 [0.18, 0.35, 0.25, 0.9]
             },
         );
-        let cl = "CONECTAR";
+        let cl = "Conectar";
         let cl_px = hud.text_pixel_to_fit(btn_w - 16.0 * px, cl).min(mpx);
         hud.text_shadow(
             (conn_x + (btn_w - hud.text_width(cl_px, cl)) * 0.5).round(),
@@ -4153,7 +4437,7 @@ void main() {
                 [0.15, 0.2, 0.3, 0.8]
             },
         );
-        let bl = "VOLVER";
+        let bl = "Volver";
         let bl_px = hud.text_pixel_to_fit(btn_w - 16.0 * px, bl).min(mpx);
         hud.text_shadow(
             (bx + (btn_w - hud.text_width(bl_px, bl)) * 0.5).round(),
@@ -4264,7 +4548,7 @@ void main() {
                 [0.96, 0.98, 1.0, 1.0],
                 "Escribe un mensaje o /comando",
             );
-            let hint = "TAB AUTOCOMPLETA   ENTER ENVIA   ESC CIERRA";
+            let hint = "Tab autocompleta · Enter envía · Esc cierra";
             let hint_px = px.min(hud.text_pixel_to_fit(box_w - 16.0 * px, hint));
             hud.text_shadow(
                 box_x + 8.0 * px,
@@ -4289,7 +4573,7 @@ void main() {
                 y += line_h;
             }
             if !connected {
-                let msg = "SIN CONEXION: MODO LOCAL";
+                let msg = "Sin conexión: modo local";
                 let msg_px = px.min(hud.text_pixel_to_fit(box_w - 16.0 * px, msg));
                 hud.text_shadow(
                     box_x + 8.0 * px,
@@ -4322,25 +4606,6 @@ void main() {
             gl.disable(glow::BLEND);
         }
     }
-}
-
-/// Punto donde se dibuja la sombra blob de un jugador. Si está en ragdoll,
-/// sigue al torso en horizontal y se apoya en el suelo real (incluida la fosa).
-fn shadow_anchor(
-    world: &World,
-    feet: glam::Vec3,
-    ragdoll: Option<&player::RagdollPose>,
-) -> glam::Vec3 {
-    let Some(ragdoll) = ragdoll else {
-        return feet + glam::Vec3::Y * 0.02;
-    };
-    let torso = ragdoll.parts[1].w_axis.truncate();
-    let floor_y = if world.is_hole(glam::Vec2::new(torso.x, torso.z)) {
-        -2.86
-    } else {
-        0.02
-    };
-    glam::Vec3::new(torso.x, floor_y, torso.z)
 }
 
 /// Parte una línea de chat en trozos que caben en el ancho del panel. Respeta

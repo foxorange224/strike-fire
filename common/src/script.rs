@@ -21,9 +21,9 @@ pub enum ScriptLogLevel {
 impl ScriptLogLevel {
     pub fn label(self) -> &'static str {
         match self {
-            ScriptLogLevel::Info => "INFO",
-            ScriptLogLevel::Warn => "AVISO",
-            ScriptLogLevel::Error => "ERROR",
+            ScriptLogLevel::Info => "Info",
+            ScriptLogLevel::Warn => "Aviso",
+            ScriptLogLevel::Error => "Error",
         }
     }
 }
@@ -68,9 +68,9 @@ impl ScriptLog {
     pub fn to_chat(&self) -> ChatLine {
         let text = format!("{}: {}", self.source, self.message);
         match self.level {
-            ScriptLogLevel::Error => ChatLine::error("LUA", text),
+            ScriptLogLevel::Error => ChatLine::error("Lua", text),
             ScriptLogLevel::Warn | ScriptLogLevel::Info => {
-                ChatLine::system(format!("LUA {} — {}", self.level.label(), text))
+                ChatLine::system(format!("Lua {} — {}", self.level.label(), text))
             }
         }
     }

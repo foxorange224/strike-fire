@@ -25,7 +25,8 @@ abierto a OpenGL ES 2.0 / Android.
 
 ## Requisitos
 
-- Rust 1.87+ (edición 2024).
+- Rust 1.95+ (edición 2024). Es la MSRV real: `sysinfo 0.40` exige 1.95,
+  `mlua 0.12` exige 1.88 y el código usa `let` chains de 1.88.
 - Linux/Windows con OpenGL 2.1+ y GLSL 1.20 (Mesa sirve). En Linux:
   `libxkbcommon`, `libwayland` o X11 y driver GL instalados por el sistema.
 - Para compilar el cliente en Linux, GTK3 (`libgtk-3-dev`) y ALSA
@@ -55,11 +56,11 @@ Windows lo lanza sin ventana de consola. La búsqueda LAN escucha anuncios UDP
 en el puerto 27016 y el juego usa el 27015.
 
 Antes de conectar, escribe tu nombre directamente en el menú principal
-(campo **NOMBRE**). Se guarda en `settings.json` y viaja en el handshake. El
+(campo **Nombre**). Se guarda en `settings.json` y viaja en el handshake. El
 servidor lo limpia, limita a 16 caracteres y, si está ocupado, añade un sufijo
-(`Jugador2`); el nombre final se anuncia al conectar. Las entradas y salidas de
-jugadores se avisan en el HUD y la lista de `Tab` se actualiza en vivo con el
-nombre, ping, K/D, estado y equipo de cada uno.
+(`Jugador2`); el nombre final se usa en el chat y en la lista de `Tab`, que se
+actualiza en vivo con el
+nombre, ping, bajas, muertes, estado y equipo de cada uno.
 
 ### Build Windows
 
@@ -153,7 +154,7 @@ entrada; `Enter` envía, `Esc` lo cierra y vuelve a capturar el ratón.
 - Los mensajes de jugadores se envían al servidor, que los difunde a todos.
 - Los avisos de conexión/desconexión se muestran en la esquina superior
   izquierda del HUD, no en el chat. El chat solo conserva lo útil: mensajes,
-  resultados de comandos y errores en rojo con `[ERROR]`; los avisos del
+  resultados de comandos y errores en rojo con `[Error]`; los avisos del
   sistema y los comandos no llevan etiqueta.
 - Los errores de comandos y excepciones de scripts Lua aparecen en rojo.
 
@@ -215,9 +216,9 @@ categoría.
   Derecha, Saltar, Agacharse / deslizar, Esprintar, Granada, Cambiar cámara,
   Pulsar para hablar).
 - Los ajustes (FOV, posición del minimapa, volúmenes, dispositivos de voz,
-  umbral, posición de audio, nombre, sensibilidad, pantalla completa) se
-  guardan en `settings.json`.
-- **VOLUMEN DE MÚSICA** (Ajustes → Audio) es independiente del volumen
+  umbral, posición de audio, nombre, sensibilidad, pantalla completa y VSync)
+  se guardan en `settings.json`.
+- **Volumen de música** (Ajustes → Audio) es independiente del volumen
   general y del de voz. El bus de música aplica `volumen general × volumen de
   música` a la música base y a cualquier pista que añadan scripts o mods. Si
   no hay pistas instaladas, el bus queda silencioso y no abre el dispositivo
@@ -247,7 +248,7 @@ pista que reproducir.
 - Pistas base: coloca `assets/music/base.ogg`, `base.wav`, `menu.ogg` o
   `menu.wav` en `assets/music/` (junto al ejecutable si se arranca desde su
   carpeta). Se reproduce en bucle al arrancar y respeta
-  `volumen general × VOLUMEN DE MÚSICA`.
+  `volumen general × volumen de música`.
 - API preparada para el futuro puente cliente→scripts/mods:
   `MusicPlayer::play_file(ruta, bucle)` y `MusicPlayer::stop()`. La ganancia se
   aplica en un único punto, así que cualquier pista nueva hereda el ajuste.
@@ -294,16 +295,19 @@ Dentro de `client/src`:
 - `view/camera.rs` — cámara (look de ratón, matrices, vista invertida para la
   mano).
 - `app.rs` — bucle de `winit`, acumulador de ticks fijos, entrada → `InputCommand`,
-  vista (F5), pantalla completa (F11), modo cine (F1), mapa (M), nombre,
-  avisos de conexión, *bobbing* y estadísticas.
+  vista (F5), pantalla completa (F11), modo cine (F1), panel de depuración
+  (F3), mapa (M), nombre, avisos de conexión, *bobbing* y estadísticas.
+- `system.rs` — CPU, memoria y GPU para el panel F3; si el driver no expone el
+  uso de la GPU se muestra `GPU: N/D`.
 - `ui/text.rs` — campos de texto reutilizables (cursor, selección, portapapeles).
 - `chat.rs` — estado del chat (historial, desvanecimiento, scroll, autocompletado).
 - `voice.rs` — captura, remuestreo, PTT/umbral y mezcla de audio.
 - `music.rs` — bus de música con salida perezosa, volumen general × música y
   API `play_file`/`stop` para pistas base y futuras pistas de scripts/mods.
 - `ragdoll.rs` — simulación Verlet del cuerpo al morir (siete partículas con
-  masa, restricciones de distancia, gravedad, colisión con el mapa y colisión
-  entre las propias partes).
+  masa, restricciones de distancia, gravedad amortiguada, colisión con el mapa,
+  colisión entre las propias partes, límites angulares de cuello/hombros/caderas
+  e impulsos radiales para explosiones).
 
 Dentro de `common/src`:
 
@@ -311,8 +315,9 @@ Dentro de `common/src`:
   (`PlayerState::step`: integración exacta y colisiones por ejes).
 - `world.rs` — mapa y sólidos; `tuning.rs` — constantes de movimiento;
   `tick.rs` — acumulador de paso fijo.
-- `combat.rs` — zonas de impacto (`HitZone`), multiplicadores de daño, cajas
-  locales del jugador y raycast rayo-AABB para melee y explosiones.
+- `combat.rs` — zonas de impacto (`HitZone`) para el ragdoll, cajas locales
+  del jugador y raycast rayo-AABB para melee y explosiones. El daño es fijo:
+  10 en el suelo y 20 si el atacante está en el aire.
 - `input.rs` — teclado/ratón.
 - `chat.rs`, `script.rs`, `voice.rs`, `lua.rs` — chat compartido, puente de
   logs Lua, constantes de voz y runtime Lua.
@@ -332,7 +337,8 @@ mods/<nombre-del-mod>/
   mod.lua            # manifiesto + comportamiento (recomendado)
   modelo.mimodel     # geometría del modelo (Modelbench, solo pieles)
   textura.png        # atlas de texturas del cuerpo
-  ojos.png           # textura de ojos (opcional)
+  ojos.png           # textura de ojos abiertos (opcional)
+  ojos_cerrado.png   # variante de ojos cerrados (opcional)
   boca.png           # textura de boca (opcional)
   nariz.png          # textura de nariz (opcional)
   cejas.png          # textura de cejas (opcional)
@@ -352,7 +358,10 @@ mod = {
     model = "modelo.mimodel",
     texture = "textura.png",
     texture_size = { 128, 128 },
-    face_textures = { ["ojos.png"] = "ojos" },
+    face_textures = {
+        ["ojos.png"] = "ojos",
+        ["ojos_cerrado.png"] = "ojos_cerrado",
+    },
     permissions = { "skin.animate", "skin.blink", "camera", "player.read" },
     client = true,
     server = false,
@@ -381,8 +390,10 @@ disponibles son:
 - `on_animate(state)` y `on_camera(state)` → devuelven una tabla con `bones`,
   `offset`, `scale`, `blink` y/o `camera`.
 - `on_blink(state)` → número 0..1 (0 = ojos abiertos, 1 = cerrados). El
-  parpadeo comprime verticalmente la geometría de las texturas cuyo nombre
-  contiene `ojo`/`eye`.
+  renderer alterna entre dos estados discretos, sin deformar la geometría: si
+  la textura de ojos se llama `ojos.png` (o contiene `ojo`/`eye`), busca la
+  variante `ojos_cerrado.png` y dibuja una u otra según el umbral 0,5. Las
+  texturas sin variante cerrada no cambian.
 - `on_server_start(state)` y `on_server_tick(state)` → solo se ejecutan en el
   servidor. El estado incluye `player` (id, nombre, posición, velocidad,
   guiñada, pitch, vida) y `world` (tiempo, jugadores y bloques).
@@ -412,6 +423,7 @@ sin hooks. Si existe `mod.lua`, tiene prioridad.
   "texture_size": [128, 128],
   "face_textures": {
     "ojos.png": "ojos",
+    "ojos_cerrado.png": "ojos_cerrado",
     "boca.png": "boca",
     "nariz.png": "nariz",
     "cejas.png": "cejas"
@@ -437,10 +449,14 @@ sin hooks. Si existe `mod.lua`, tiene prioridad.
    - **MODS** lista solo los mods instalados. La piel predeterminada forma
      parte del motor y no aparece como si fuera un mod.
    - **APARIENCIA** incluye la **PIEL PREDETERMINADA** como primer aspecto,
-     además de los mods, y muestra una vista previa 3D grande con el aspecto
-     aplicado. En el menú principal también hay una vista previa del jugador.
+     además de los mods, y muestra una vista previa 3D grande. La vista previa
+     cambia en vivo al seleccionar una fila, antes de pulsar **APLICAR**; así
+     se puede comparar sin cambiar la piel del juego. En el menú principal
+     también hay una vista previa del jugador.
    - El marco de las vistas previas es fijo. Arrastra dentro del marco para
-     girar el modelo 3D y verlo desde otro ángulo.
+     girar el modelo 3D: el modelo sigue al ratón, sin invertir el movimiento.
+     El menú principal y APARIENCIA tienen órbita propia, y APARIENCIA vuelve a
+     la vista de tres cuartos cada vez que se abre.
    - La lista incluye los mods inválidos con el motivo del fallo. Solo los
      válidos se pueden aplicar. La piel activa se marca `ACTIVA`; la fila
      seleccionada se confirma con **APLICAR** o `Enter` (un clic solo
@@ -457,19 +473,31 @@ sin hooks. Si existe `mod.lua`, tiene prioridad.
    (piel gris 64×64 generada en código).
 5. El modelo `.mimodel` se parsea y sus formas (bloques y planos) se hornean
    en geometría de vértices con UVs mapeados a un atlas combinado.
-6. El modelo se anima con el mismo rig de seis partes (cabeza, torso, brazos,
-   piernas) que la piel por defecto: marcha, agachado, deslizamiento y muerte
-   funcionan igual. Los hooks de `mod.lua` suman rotaciones y aplican
-   desplazamiento, escala, cámara y parpadeo encima de esa animación.
-7. Las áreas transparentes (orejas, ojos, etc.) se descartan con `alpha test`
-   (`discard` si alpha < 0.5).
+6. El modelo se anima con el mismo rig de seis articulaciones (cuerpo, cabeza,
+   brazos y piernas) que la piel por defecto: marcha, agachado, deslizamiento,
+   golpes y muerte funcionan igual. El rig **no tiene cuello**: la cabeza se
+   une al cuerpo directamente, y una futura importación de skins PNG de
+   Minecraft reutilizará estas seis articulaciones sin geometría de cuello.
+   Los hooks de `mod.lua` suman rotaciones y aplican desplazamiento, escala,
+   cámara y parpadeo encima de esa animación.
+7. Al morir, cualquier piel (procedimental o custom) pasa al ragdoll: cada
+   parte sigue su articulación, cae con gravedad y colisiona con el mundo y
+   con las demás partes.
+8. Las áreas transparentes (orejas, ojos, etc.) se descartan con `alpha test`
+   (`discard` si alpha < 0.5). Los planos de un modelo de cartulinas comparten
+   el mismo brillo frontal para que las mejillas y el peto blancos no
+   destaquen como un halo sobre el cuerpo.
 
 ### Piel incluida: `boykisser`
 
 El repositorio incluye el mod `mods/boykisser/` con el modelo de gato
 (boykisser) de Modelbench. Para usarlo, coloca la carpeta `mods/` junto al
 ejecutable o en el directorio de trabajo al lanzar el cliente: aparecerá en
-la pantalla **MODS**; selecciónalo y pulsa **APLICAR** (o `Enter`).
+la pantalla **MODS**; selecciónalo y pulsa **APLICAR** (o `Enter`). El
+parpadeo usa `ojos.png` para los ojos abiertos y `ojos_cerrado.png` para los
+cerrados; no comprime ni desplaza los píxeles de la cara. En primera persona
+el brazo custom usa la misma ancla, longitud y orientación que la mano
+predeterminada.
 
 ### Empaquetado para distribución
 
@@ -499,8 +527,9 @@ descubre mods en tiempo de ejecución.
   unidad.
 - **Iluminación barata** (`client/src/render/world.rs`): oclusión ambiental
   horneada a esquina, sombreado por orientación de cara, niebla de distancia
-  y sombras blob sobre jugadores y granadas. Todo compatible con OpenGL 2.1,
-  sin shadow maps ni FBO.
+  y sombras blob sobre las granadas. Los jugadores no llevan sombra circular:
+  el manchón bajo sus pies se veía pegado al suelo. Todo compatible con
+  OpenGL 2.1, sin shadow maps ni FBO.
 - **Postprocesado** (`client/src/render/post.rs`): tinte cálido muy suave y
   viñeta radial en un shader de pantalla completa; no necesita framebuffer.
 - **Estado de movimiento en red** (`common/src/physics/movement.rs`): cada
@@ -517,7 +546,19 @@ descubre mods en tiempo de ejecución.
   terreno sin deformar, paneo arrastrando con el botón izquierdo (limitado a
   los bordes del suelo), zoom con la rueda entre 1× y 4× y botones de
   acercar/alejar/salir. La flecha del jugador comparte geometría con la del
-  minimapa.
+  minimapa. En la vista de tercera persona inversa (cara) el terreno gira
+  180° —no se refleja— y la flecha apunta hacia abajo, de modo que la
+  orientación sigue siendo coherente con lo que se ve.
+- **Cámara** (`client/src/view/camera.rs` y `common/src/math.rs`): el pitch
+  llega hasta ±90°, sin límite artificial en el rig de la cabeza. En la
+  vertical exacta se usa la dirección horizontal del yaw como referencia de
+  giro para que la matriz de vista no degenere ni produzca NaN.
+- **Vista previa** (`client/src/render/mod.rs`): el marco es fijo y el modelo
+  gira con el arrastre; cada pantalla tiene su propia órbita y APARIENCIA la
+  reinicia al entrar. La plataforma solo se dibuja si la cámara está por
+  encima del plano, así que no se ve desde abajo. En partida los jugadores ya
+  no llevan sombra blob; solo las granadas conservan su círculo para indicar
+  dónde van a caer.
 - **Menú y cine**: el menú dibuja el mundo de prueba en vivo con una cámara que
   orbita y un panel lateral estilo Minecraft; el nombre se edita ahí mismo.
   El mismo fondo animado se usa en Multijugador y en Crear/Buscar servidor,
@@ -533,12 +574,17 @@ descubre mods en tiempo de ejecución.
   restricción, así que los brazos no se funden con el torso. El impulso de
   muerte nace en la zona impactada y arrastra al resto. La muerte y el respawn
   siguen siendo autoritativos del servidor: esto es solo presentación.
-- **Combate por zonas**: el servidor lanza el rayo de melee contra cajas
-  locales de cabeza, torso, brazos y piernas. La cabeza hace `2×` de daño, el
-  torso `1×`, los brazos `0,5×` y las piernas `0,6×`; el cooldown de `0,35 s`
-  se valida también en el servidor para que no se pueda golpear a 400 Hz.
-  Las granadas mantienen su daño por radio y usan la zona más cercana solo
-  para el impulso del ragdoll.
+- **Combate cuerpo a cuerpo**: el servidor lanza el rayo contra cajas locales
+  de cabeza, torso, brazos y piernas, pero la zona solo decide el impulso del
+  ragdoll. El daño es fijo: `10` normal y `20` si el atacante está en el aire.
+  Cada golpe imprime al objetivo un retroceso suave que decae en ~0,35 s
+  (≈`1` bloque horizontal y `0,2` de elevación) y difunde `MeleeSwing` aunque
+  falle, para que el resto vea la animación. Los jugadores también se empujan
+  al caminar unos contra otros: solo el que avanza imprime velocidad, sin
+  teletransportes, y las posiciones avanzan en ticks posteriores. El cooldown de
+  `0,35 s` se valida también en el servidor para que no se pueda golpear a
+  400 Hz. Las granadas mantienen su daño por radio; su collider aproxima un
+  cilindro orientado y la malla gira y rueda con la velocidad angular.
 - **Texturas**: 16×16 procedurales, `MAG = NEAREST` y
   `MIN = NEAREST_MIPMAP_LINEAR` (nítidas de cerca, sin *aliasing*). Una
   textura por bloque (la rejilla mide 1 bloque y tiene subdivisión en 0,5), con

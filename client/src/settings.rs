@@ -243,7 +243,7 @@ impl SettingsCategory {
             SettingsCategory::General => "General",
             SettingsCategory::Video => "Video",
             SettingsCategory::Audio => "Audio",
-            SettingsCategory::Voice => "Chat de Voz",
+            SettingsCategory::Voice => "Chat de voz",
             SettingsCategory::Controls => "Controles",
         }
     }
@@ -252,12 +252,10 @@ impl SettingsCategory {
     /// aparte porque sus filas son reasignaciones de teclas.
     pub fn settings(self) -> &'static [SettingId] {
         match self {
-            SettingsCategory::General => &[
-                SettingId::PlayerName,
-                SettingId::MouseSensitivity,
-                SettingId::Fullscreen,
-            ],
+            SettingsCategory::General => &[SettingId::PlayerName, SettingId::MouseSensitivity],
             SettingsCategory::Video => &[
+                SettingId::Fullscreen,
+                SettingId::Vsync,
                 SettingId::Fov,
                 SettingId::ShowFps,
                 SettingId::MinimapPosition,
@@ -289,6 +287,7 @@ pub enum SettingId {
     PlayerName,
     MouseSensitivity,
     Fullscreen,
+    Vsync,
     Fov,
     ShowFps,
     MinimapPosition,
@@ -325,11 +324,12 @@ impl SettingId {
             SettingId::PlayerName => "Nombre",
             SettingId::MouseSensitivity => "Sensibilidad",
             SettingId::Fullscreen => "Pantalla completa",
+            SettingId::Vsync => "Activar VSync",
             SettingId::Fov => "Campo de visión",
             SettingId::ShowFps => "Mostrar FPS",
-            SettingId::MinimapPosition => "CONFIGURAR POSICIÓN DE MINIMAPA",
+            SettingId::MinimapPosition => "Configurar posición de minimapa",
             SettingId::MasterVolume => "Volumen general",
-            SettingId::MusicVolume => "VOLUMEN DE MÚSICA",
+            SettingId::MusicVolume => "Volumen de música",
             SettingId::VoiceVolume => "Volumen de voz recibida",
             SettingId::VoiceEnabled => "Activar chat de voz",
             SettingId::VoiceMode => "Modo de activación",
@@ -347,10 +347,11 @@ impl SettingId {
             SettingId::PlayerName => "Nombre que se envía al conectar",
             SettingId::MouseSensitivity => "Velocidad del ratón",
             SettingId::Fullscreen => "Sin bordes (F11)",
+            SettingId::Vsync => "Reduce tirones y cortes de pantalla (Recomendado)",
             SettingId::Fov => "Campo de visión vertical",
             SettingId::ShowFps => "Contador de FPS arriba a la izquierda",
             SettingId::MinimapPosition => {
-                "MUEVE EL MINIMAPA EN EL LUGAR QUE MAS TE RESULTE CÓMODO."
+                "Mueve el minimapa en el lugar que más te resulte cómodo."
             }
             SettingId::MasterVolume => "Volumen de todos los sonidos",
             SettingId::MusicVolume => "Música base y pistas de scripts/mods",
@@ -377,6 +378,7 @@ impl SettingId {
             | SettingId::VoiceThreshold
             | SettingId::MicVolume => SettingKind::Slider,
             SettingId::Fullscreen
+            | SettingId::Vsync
             | SettingId::ShowFps
             | SettingId::VoiceEnabled
             | SettingId::VoicePositional => SettingKind::Toggle,
@@ -432,6 +434,9 @@ pub struct Settings {
     /// Pantalla completa sin bordes. Se aplica al cambiar el ajuste y al
     /// arrancar; F11 sigue funcionando como atajo.
     pub fullscreen: bool,
+    /// Sincronización vertical. Activada reduce tirones y cortes; se puede
+    /// desactivar para priorizar la latencia.
+    pub vsync: bool,
     /// Teclas de movimiento/combate reasignables.
     pub keys: KeyBindings,
 }
@@ -458,6 +463,7 @@ impl Default for Settings {
             recent_server: String::new(),
             skin_mod: None,
             fullscreen: false,
+            vsync: true,
             keys: KeyBindings::default(),
         }
     }
@@ -526,6 +532,7 @@ impl Settings {
                 self.voice_threshold = (self.voice_threshold + sign * 0.05).clamp(0.0, 1.0);
             }
             SettingId::Fullscreen => self.fullscreen = !self.fullscreen,
+            SettingId::Vsync => self.vsync = !self.vsync,
             SettingId::ShowFps => self.show_fps = !self.show_fps,
             SettingId::VoiceEnabled => self.voice_enabled = !self.voice_enabled,
             SettingId::VoicePositional => self.voice_positional = !self.voice_positional,
@@ -586,6 +593,7 @@ impl Settings {
             SettingId::MicVolume => format!("{:.0}%", self.mic_volume * 100.0),
             SettingId::VoiceThreshold => format!("{:.0}%", self.voice_threshold * 100.0),
             SettingId::Fullscreen => yes_no(self.fullscreen),
+            SettingId::Vsync => yes_no(self.vsync),
             SettingId::ShowFps => yes_no(self.show_fps),
             SettingId::VoiceEnabled => yes_no(self.voice_enabled),
             SettingId::VoicePositional => yes_no(self.voice_positional),
@@ -857,6 +865,45 @@ mod tests {
             SettingsCategory::Audio
                 .settings()
                 .contains(&SettingId::MusicVolume)
+        );
+    }
+
+    #[test]
+    fn vsync_por_defecto_y_persistencia() {
+        let s = Settings::default();
+        assert!(s.vsync, "VSync debe venir activado de fábrica");
+        let json = serde_json::to_string(&s).expect("serializa");
+        let back: Settings = serde_json::from_str(&json).expect("deserializa");
+        assert!(back.vsync);
+
+        // Los settings.json antiguos no tienen el campo: deben recibir el
+        // valor por defecto (activado), no desactivarse.
+        let antiguo = r#"{"player_name":"Viejo"}"#;
+        let back: Settings = serde_json::from_str(antiguo).expect("deserializa antiguo");
+        assert!(back.vsync);
+
+        let s = Settings {
+            vsync: false,
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&s).expect("serializa");
+        let back: Settings = serde_json::from_str(&json).expect("deserializa");
+        assert!(!back.vsync);
+    }
+
+    #[test]
+    fn pantalla_completa_y_vsync_estan_en_video() {
+        let video = SettingsCategory::Video.settings();
+        assert!(video.contains(&SettingId::Fullscreen));
+        assert!(video.contains(&SettingId::Vsync));
+        assert!(
+            !SettingsCategory::General
+                .settings()
+                .contains(&SettingId::Fullscreen)
+        );
+        assert_eq!(
+            SettingId::Vsync.description(),
+            "Reduce tirones y cortes de pantalla (Recomendado)"
         );
     }
 

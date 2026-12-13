@@ -8,7 +8,7 @@ mod = {
     id = "boykisser",
     name = "Boykisser",
     description = "Piel de gato (boykisser) con respiración y parpadeo controlados por Lua.",
-    version = "1.1.0",
+    version = "1.2.0",
     author = "foxorange224",
     license = "MIT",
     kind = "both",
@@ -17,6 +17,7 @@ mod = {
     texture_size = { 128, 128 },
     face_textures = {
         ["ojos.png"] = "ojos",
+        ["ojos_cerrado.png"] = "ojos_cerrado",
         ["boca.png"] = "boca",
         ["nariz.png"] = "nariz",
         ["cejas.png"] = "cejas",
@@ -42,8 +43,8 @@ function mod.on_animate(state)
     }
 end
 
--- Parpadeo periódico: 0 = ojos abiertos, 1 = cerrados. La geometría de los
--- ojos se comprime verticalmente con este valor.
+-- Parpadeo periódico: 0 = ojos abiertos, 1 = cerrados. El renderer alterna
+-- entre las texturas `ojos.png` y `ojos_cerrado.png`; no deforma la geometría.
 function mod.on_blink(state)
     local period = 4.2
     local t = state.time % period

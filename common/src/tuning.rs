@@ -54,8 +54,35 @@ pub const SPRINT_SPEED: f32 = 6.6;
 /// servidor para que la animación y el daño coincidan.
 pub const MELEE_RANGE: f32 = 4.0;
 
-/// Daño de un golpe de melee.
-pub const MELEE_DAMAGE: f32 = 25.0;
+/// Daño de un golpe de melee con los pies en el suelo.
+pub const MELEE_DAMAGE: f32 = 10.0;
+
+/// Daño de un golpe de melee mientras el atacante está en el aire.
+pub const MELEE_JUMP_DAMAGE: f32 = 20.0;
+
+/// Velocidad horizontal inicial del retroceso de melee, en bloques/s. Con
+/// `KNOCKBACK_DAMPING` el desplazamiento total es `v/k = 1` bloque, pero
+/// repartido en ~0.35 s para que no sea un teletransporte.
+pub const MELEE_KNOCKBACK_SPEED: f32 = 9.0;
+
+/// Componente vertical inicial del retroceso de melee, en bloques/s. Con la
+/// gravedad del jugador produce un salto de ~0.20 bloques.
+pub const MELEE_KNOCKBACK_LIFT: f32 = 3.6;
+
+/// Amortiguación del retroceso de melee (1/s). Un valor menor haría que el
+/// jugador siguiera deslizando demasiado tiempo.
+pub const KNOCKBACK_DAMPING: f32 = 9.0;
+
+/// Amortiguación del empuje entre jugadores (1/s). Es más alta que la del
+/// melee para que sea un codazo corto y no un deslizamiento largo.
+pub const PLAYER_PUSH_DAMPING: f32 = 25.0;
+
+/// Velocidad máxima que puede imprimir un jugador a otro al empujarlo.
+pub const PLAYER_PUSH_MAX_SPEED: f32 = 12.0;
+
+/// Holgura del contacto entre jugadores, en bloques. Evita que dos jugadores
+/// pegados se empujen mutuamente en cada tick por error de coma flotante.
+pub const PLAYER_CONTACT_SLOP: f32 = 0.01;
 
 /// Cadencia mínima entre golpes, compartida por cliente y servidor. El cliente
 /// la usa para no encadenar animaciones ni paquetes; el servidor la vuelve a

@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use glam::Vec3;
 use sf_common::consts::PROTOCOL_VERSION;
 use sf_common::physics::InputCommand;
+use sf_common::physics::movement::MovementFlags;
 use sf_common::protocol::{ClientMsg, PlayerState, ServerMsg, Snapshot};
 
 struct ServerGuard(Child);
@@ -29,6 +30,7 @@ struct Probe {
     latest: Option<Snapshot>,
     spawn_events: u32,
     explosion_events: u32,
+    swings: u32,
 }
 
 impl Probe {
@@ -42,6 +44,7 @@ impl Probe {
             latest: None,
             spawn_events: 0,
             explosion_events: 0,
+            swings: 0,
         }
     }
 
@@ -64,6 +67,7 @@ impl Probe {
                     Ok(ServerMsg::GrenadeSpawn { .. }) => self.spawn_events += 1,
                     Ok(ServerMsg::GrenadeExplode { .. })
                     | Ok(ServerMsg::GrenadeExplosion { .. }) => self.explosion_events += 1,
+                    Ok(ServerMsg::MeleeSwing { .. }) => self.swings += 1,
                     _ => {}
                 },
                 Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
@@ -187,43 +191,94 @@ fn mecanicas_autoritativas_por_udp() {
         }),
         "los dos jugadores no aparecen en los snapshots"
     );
+    // A nace 0,05 por encima del suelo: hay que dejar que aterrice antes de
+    // medir el daño normal. Si aún estuviera cayendo, el golpe sería de 20.
+    assert!(
+        wait_until(&mut a, &mut b, Duration::from_secs(2), |a, b| {
+            a.me().movement.has(MovementFlags::ON_GROUND)
+                && b.me().movement.has(MovementFlags::ON_GROUND)
+        }),
+        "los jugadores no aterrizaron en el spawn"
+    );
     let spawn_b = b.me().pos;
 
-    // 1) El origen del cliente se ignora y el golpe entra.
+    // 1) El origen del cliente se ignora, el golpe hace 10 y empuja ~1 bloque.
     melee(&a, &b);
     assert!(
         wait_until(&mut a, &mut b, Duration::from_millis(700), |_, b| {
-            (b.health() - 75.0).abs() < 0.01
+            (b.health() - 90.0).abs() < 0.01
         }),
         "el melee con origen falso no dañó al objetivo: {}",
         b.health()
     );
+    // El retroceso es una velocidad que decae: la posición final tarda unos
+    // 350 ms en llegar, no es un teletransporte de un bloque en un tick.
+    assert!(
+        wait_until(&mut a, &mut b, Duration::from_millis(700), |_, b| {
+            let pushed = b.me().pos - spawn_b;
+            (pushed.x * pushed.x + pushed.z * pushed.z).sqrt() > 0.7
+        }),
+        "el golpe no empujó al objetivo lo suficiente"
+    );
+    let pushed = b.me().pos - spawn_b;
+    let pushed_distance = (pushed.x * pushed.x + pushed.z * pushed.z).sqrt();
+    assert!(
+        (0.7..1.3).contains(&pushed_distance),
+        "el retroceso se salió de rango: {pushed_distance:.3}"
+    );
+    assert!(b.swings > 0, "el ataque no se replicó a los demás clientes");
 
     // 2) Ráfaga inmediata: el cooldown del servidor la descarta.
     melee(&a, &b);
     std::thread::sleep(Duration::from_millis(120));
     pump_both(&mut a, &mut b);
     assert!(
-        (b.health() - 75.0).abs() < 0.01,
+        (b.health() - 90.0).abs() < 0.01,
         "el cooldown permitió dos golpes seguidos: {}",
         b.health()
     );
 
-    // 3) Tres golpes más con pausa matan a B.
-    for expected in [50.0, 25.0, 0.0] {
-        std::thread::sleep(Duration::from_millis(380));
-        melee(&a, &b);
-        assert!(
-            wait_until(&mut a, &mut b, Duration::from_millis(600), |_, b| {
-                (b.health() - expected).abs() < 0.01
-            }),
-            "vida inesperada, se esperaba {expected}: {}",
-            b.health()
-        );
+    // 3) Golpe en salto: el atacante está en el aire, así que hace 20.
+    // Hay que respetar el cooldown del servidor y mantener el salto en cada
+    // paquete: `wait_until` manda entradas neutras cada 250 ms y lo pisaría.
+    std::thread::sleep(Duration::from_millis(380));
+    let mut airborne = false;
+    let jump_deadline = Instant::now() + Duration::from_millis(700);
+    while Instant::now() < jump_deadline {
+        pump_both(&mut a, &mut b);
+        if !a.me().movement.has(MovementFlags::ON_GROUND) {
+            airborne = true;
+            break;
+        }
+        a.send(&ClientMsg::Input(InputCommand {
+            jump: true,
+            ..Default::default()
+        }));
+        std::thread::sleep(Duration::from_millis(10));
     }
+    assert!(
+        airborne,
+        "A no llegó a estar en el aire para probar el golpe en salto"
+    );
+    melee(&a, &b);
+    a.send(&ClientMsg::Input(InputCommand::default()));
+    assert!(
+        wait_until(&mut a, &mut b, Duration::from_millis(700), |_, b| {
+            (b.health() - 70.0).abs() < 0.01
+        }),
+        "el golpe en salto no hizo 20 de daño: {}",
+        b.health()
+    );
 
-    // 4) Respawn manual tras el margen anti-teleport y posición del spawn.
+    // 4) Muerte autoritativa y respawn manual tras el margen anti-teleport.
     // El servidor exige 500 ms desde la muerte para aceptar `Respawn`.
+    b.send(&ClientMsg::Kill);
+    assert!(
+        wait_until(&mut a, &mut b, Duration::from_millis(700), |_, b| {
+            b.health() <= 0.0
+        }),
+        "B no murió para probar el respawn manual"
+    );
     std::thread::sleep(Duration::from_millis(550));
     b.send(&ClientMsg::Respawn);
     assert!(
@@ -272,13 +327,7 @@ fn mecanicas_autoritativas_por_udp() {
 
     // 6) Auto-respawn del servidor a los 3 s.
     assert!(b.health() > 1.0, "B ya estaba muerto antes de la prueba");
-    for _ in 0..4 {
-        if b.health() <= 0.0 {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(380));
-        melee(&a, &b);
-    }
+    b.send(&ClientMsg::Kill);
     assert!(
         wait_until(&mut a, &mut b, Duration::from_millis(1000), |_, b| {
             b.health() <= 0.0

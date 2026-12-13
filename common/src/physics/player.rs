@@ -39,6 +39,10 @@ use super::input::InputCommand;
 /// Distancia que se sondea bajo los pies para decidir si hay suelo al agacharse.
 const SUPPORT_PROBE: f32 = 0.05;
 
+/// Radio horizontal del jugador para contactos entre jugadores. Coincide con
+/// media caja (`PLAYER_WIDTH / 2`) y mantiene la escala tipo Minecraft.
+pub const PLAYER_RADIUS: f32 = PLAYER_WIDTH * 0.5;
+
 /// Altura bajo la que se considera que el jugador ha caído fuera del mapa.
 pub const VOID_Y: f32 = -24.0;
 
@@ -66,6 +70,12 @@ pub struct PlayerState {
     /// Posición de los **pies** (centro de la caja en XZ).
     pub position: Vec3,
     pub velocity: Vec3,
+    /// Retroceso de melee, independiente del input. Se integra como
+    /// desplazamiento y decae exponencialmente.
+    pub knockback: Vec3,
+    /// Empuje de otro jugador. Decae más rápido que el knockback para que no
+    /// se convierta en un deslizamiento largo.
+    pub push_vel: Vec3,
     pub on_ground: bool,
     pub sneaking: bool,
     /// Altura actual de los ojos; se interpola al agacharse.
@@ -86,6 +96,8 @@ impl PlayerState {
         Self {
             position: feet,
             velocity: Vec3::ZERO,
+            knockback: Vec3::ZERO,
+            push_vel: Vec3::ZERO,
             on_ground: false,
             sneaking: false,
             eye_height: PLAYER_EYE_HEIGHT,
@@ -118,6 +130,53 @@ impl PlayerState {
         Vec3::new(self.velocity.x, 0.0, self.velocity.z).length()
     }
 
+    /// Velocidad horizontal que incluye input, retroceso y empuje. Se usa para
+    /// decidir quién avanza hacia quién en un contacto entre jugadores.
+    pub fn effective_velocity(&self) -> Vec3 {
+        Vec3::new(
+            self.velocity.x + self.knockback.x + self.push_vel.x,
+            0.0,
+            self.velocity.z + self.knockback.z + self.push_vel.z,
+        )
+    }
+
+    /// Aplica el retroceso de un golpe. `impulse.x/z` es velocidad horizontal
+    /// inicial y `impulse.y` la velocidad vertical que levanta los pies.
+    pub fn apply_knockback(&mut self, impulse: Vec3) {
+        if !impulse.is_finite() {
+            return;
+        }
+        self.knockback += Vec3::new(impulse.x, 0.0, impulse.z);
+        if impulse.y > 0.0 {
+            self.velocity.y = self.velocity.y.max(impulse.y);
+            self.on_ground = false;
+        }
+    }
+
+    /// Empuja al jugador en `dir` con al menos `speed` bloques/s. Si ya había
+    /// un empuje más fuerte en esa dirección, se conserva; si venía de otra
+    /// dirección, se sustituye para no acumular energía sin control.
+    pub fn apply_push(&mut self, dir: Vec3, speed: f32) {
+        let dir = Vec3::new(dir.x, 0.0, dir.z);
+        if !dir.is_finite() || !speed.is_finite() {
+            return;
+        }
+        let len = dir.length();
+        if len < 1e-5 || speed <= 0.0 {
+            return;
+        }
+        let dir = dir / len;
+        let current = self.push_vel.dot(dir);
+        if current < speed {
+            self.push_vel += dir * (speed - current);
+        }
+        // Tope de seguridad para que un contacto no lance al jugador.
+        let max = tuning::PLAYER_PUSH_MAX_SPEED;
+        if self.push_vel.length_squared() > max * max {
+            self.push_vel = self.push_vel.normalize_or_zero() * max;
+        }
+    }
+
     /// Avanza la simulación un paso fijo de `dt` segundos.
     pub fn step(&mut self, world: &World, input: &InputCommand, dt: f32) -> StepEvents {
         if !dt.is_finite() || dt <= 0.0 {
@@ -146,6 +205,21 @@ impl PlayerState {
         let wish = if self.sliding { Vec3::ZERO } else { wish };
         let (displacement, velocity) = self.integrate(wish, dt);
         self.velocity = velocity;
+
+        // Retroceso y empujes externos: se integran aparte del input para que
+        // la fricción del suelo no los cancele de golpe. La integral exacta de
+        // `v·e^(-k·t)` reparte el desplazamiento en varios ticks.
+        let (knockback_step, knockback_left) =
+            decay_displacement(self.knockback, tuning::KNOCKBACK_DAMPING, dt);
+        self.knockback = knockback_left;
+        let (push_step, push_left) =
+            decay_displacement(self.push_vel, tuning::PLAYER_PUSH_DAMPING, dt);
+        self.push_vel = push_left;
+        let displacement = displacement + knockback_step + push_step;
+        if knockback_step.y + push_step.y > 0.0 {
+            // Un empuje vertical levanta los pies aunque el input no salte.
+            self.on_ground = false;
+        }
 
         let start = self.aabb();
         let swept = start.union(start.translated(displacement));
@@ -264,6 +338,33 @@ impl PlayerState {
         *self = Self::new(feet);
     }
 
+    /// Aplica un empuje horizontal con colisión. Se usa para el melee: el
+    /// desplazamiento es exacto (un bloque) tanto en el suelo como en el aire,
+    /// y se recorta contra paredes igual que el movimiento normal.
+    pub fn push(&mut self, world: &World, delta: Vec3) {
+        let delta = Vec3::new(delta.x, 0.0, delta.z);
+        if delta.length_squared() < 1e-8 {
+            return;
+        }
+        let start = self.aabb();
+        let swept = start.union(start.translated(delta));
+        let mut solids = Vec::with_capacity(32);
+        collect_solids(world, swept, &mut solids);
+
+        let (dx, hit_x) = resolve_axis(start, delta.x, 0, &solids, true);
+        self.position.x += dx;
+        if hit_x {
+            self.velocity.x = 0.0;
+        }
+
+        let aabb = self.aabb();
+        let (dz, hit_z) = resolve_axis(aabb, delta.z, 2, &solids, true);
+        self.position.z += dz;
+        if hit_z {
+            self.velocity.z = 0.0;
+        }
+    }
+
     /// Controla el deslizamiento: se inicia al agacharse con impulso y dura
     /// más cuanto más rápido se iba al agacharse.
     fn update_slide(&mut self, input: &InputCommand, dt: f32) {
@@ -367,6 +468,114 @@ fn has_support(world: &World, aabb: Aabb) -> bool {
     let mut solids = Vec::with_capacity(16);
     collect_solids(world, probe, &mut solids);
     solids.iter().any(|solid| solid.intersects(probe))
+}
+
+/// Integral exacta de una velocidad que decae como `v·e^(-k·t)` durante `dt`.
+/// Devuelve `(desplazamiento, velocidad restante)`.
+fn decay_displacement(velocity: Vec3, damping: f32, dt: f32) -> (Vec3, Vec3) {
+    if !dt.is_finite() || dt <= 0.0 || !velocity.is_finite() {
+        return (Vec3::ZERO, velocity);
+    }
+    let damping = damping.max(1e-4);
+    let decay = (-damping * dt).exp();
+    (velocity * ((1.0 - decay) / damping), velocity * decay)
+}
+
+/// ¿Cabe la caja al desplazarse `distance` en `dir` sin chocar con el mundo?
+/// Se usa para no acumular empuje contra una pared: el jugador empujado se
+/// queda quieto y el empujador conserva su propia colisión.
+fn has_room(world: &World, aabb: Aabb, dir: Vec3, distance: f32) -> bool {
+    let target = aabb.translated(dir * distance.max(0.01));
+    let swept = aabb.union(target);
+    let mut solids = Vec::with_capacity(16);
+    collect_solids(world, swept, &mut solids);
+    !solids.iter().any(|solid| solid.intersects(target))
+}
+
+/// Resuelve los contactos entre jugadores vivos. Cada jugador es un cilindro
+/// de radio `PLAYER_RADIUS`; solo el que avanza hacia el otro le imprime
+/// velocidad de empuje. No se mueve ninguna posición a mano: el desplazamiento
+/// ocurre en los ticks siguientes, así que no hay teletransportes.
+///
+/// `wishes` es la dirección deseada por el input de cada jugador (puede ser
+/// cero). Devuelve cuántos empujes se aplicaron, para tests y depuración.
+pub fn resolve_player_contacts(
+    world: &World,
+    players: &mut [PlayerState],
+    wishes: &[Vec3],
+    dt: f32,
+) -> usize {
+    if players.len() < 2 || !dt.is_finite() || dt <= 0.0 {
+        return 0;
+    }
+    let mut pushes = 0;
+    for i in 0..players.len() {
+        if players[i].health <= 0.0 {
+            continue;
+        }
+        for j in (i + 1)..players.len() {
+            if players[j].health <= 0.0 {
+                continue;
+            }
+            let aabb_a = players[i].aabb();
+            let aabb_b = players[j].aabb();
+            if aabb_a.max.y <= aabb_b.min.y + 1e-4 || aabb_b.max.y <= aabb_a.min.y + 1e-4 {
+                continue;
+            }
+
+            let delta = Vec3::new(
+                players[j].position.x - players[i].position.x,
+                0.0,
+                players[j].position.z - players[i].position.z,
+            );
+            let distance = delta.length();
+            let min_distance = PLAYER_RADIUS * 2.0;
+            if distance >= min_distance - tuning::PLAYER_CONTACT_SLOP {
+                continue;
+            }
+            let normal = if distance > 1e-5 {
+                delta / distance
+            } else {
+                Vec3::X
+            };
+            let overlap = min_distance - distance;
+
+            let wish_i = wishes.get(i).copied().unwrap_or(Vec3::ZERO);
+            let wish_j = wishes.get(j).copied().unwrap_or(Vec3::ZERO);
+            let approach_i = players[i].effective_velocity().dot(normal).max(0.0)
+                + wish_i.dot(normal).max(0.0) * 0.5;
+            let approach_j = players[j].effective_velocity().dot(-normal).max(0.0)
+                + wish_j.dot(-normal).max(0.0) * 0.5;
+
+            if approach_i > 0.05 && approach_i >= approach_j {
+                let speed = (approach_i + overlap / dt).min(tuning::PLAYER_PUSH_MAX_SPEED);
+                let room = has_room(world, players[j].aabb(), normal, speed * dt);
+                if room {
+                    players[j].apply_push(normal, speed);
+                    pushes += 1;
+                }
+            } else if approach_j > 0.05 {
+                let speed = (approach_j + overlap / dt).min(tuning::PLAYER_PUSH_MAX_SPEED);
+                let room = has_room(world, players[i].aabb(), -normal, speed * dt);
+                if room {
+                    players[i].apply_push(-normal, speed);
+                    pushes += 1;
+                }
+            } else {
+                // Nadie avanza (por ejemplo, dos spawns solapados): separación
+                // lenta y simétrica, sin cambiar la posición de golpe.
+                if has_room(world, players[j].aabb(), normal, 2.0 * dt) {
+                    players[j].apply_push(normal, 2.0);
+                    pushes += 1;
+                }
+                if has_room(world, players[i].aabb(), -normal, 2.0 * dt) {
+                    players[i].apply_push(-normal, 2.0);
+                    pushes += 1;
+                }
+            }
+        }
+    }
+    pushes
 }
 
 #[cfg(test)]
@@ -764,5 +973,99 @@ mod tests {
             "no avanzó sobre el escalón: z={:.3}",
             player.position.z
         );
+    }
+
+    #[test]
+    fn el_retroceso_es_suave_y_levanta_unos_veinte_centimetros() {
+        let world = flat_world();
+        let mut player = grounded(&world);
+        let start = player.position;
+        player.apply_knockback(Vec3::new(
+            tuning::MELEE_KNOCKBACK_SPEED,
+            tuning::MELEE_KNOCKBACK_LIFT,
+            0.0,
+        ));
+
+        let mut apex: f32 = 0.0;
+        let mut max_step: f32 = 0.0;
+        for _ in 0..120 {
+            let before = player.position;
+            player.step(&world, &idle(), TICK_DT);
+            apex = apex.max(player.position.y);
+            max_step = max_step.max((player.position - before).length());
+        }
+
+        assert!((apex - 0.20).abs() < 0.04, "ápice del retroceso: {apex:.3}");
+        let dx = player.position.x - start.x;
+        assert!((dx - 1.0).abs() < 0.08, "desplazamiento: {dx:.3}");
+        assert!(max_step < 0.25, "salto por tick: {max_step:.3}");
+        assert!(player.on_ground, "no aterrizó tras el retroceso");
+    }
+
+    #[test]
+    fn solo_el_jugador_que_avanza_empuja_al_otro() {
+        let world = flat_world();
+        let mut a = grounded(&world);
+        let mut b = grounded(&world);
+        a.position = Vec3::ZERO;
+        b.position = Vec3::new(0.5, 0.0, 0.0);
+        a.velocity = Vec3::new(WALK_SPEED, 0.0, 0.0);
+
+        let mut players = [a, b];
+        let wishes = [Vec3::X, Vec3::ZERO];
+        let pushes = resolve_player_contacts(&world, &mut players, &wishes, TICK_DT);
+        assert_eq!(pushes, 1, "debería aplicarse un solo empuje");
+        assert!(players[1].push_vel.x > 0.0, "el objetivo no recibió empuje");
+        assert!(
+            players[0].push_vel.length() < 1e-4,
+            "el empujador no debe empujarse a sí mismo"
+        );
+
+        let mut max_step: f32 = 0.0;
+        for _ in 0..60 {
+            players[0].velocity = Vec3::new(WALK_SPEED, 0.0, 0.0);
+            let before = players[1].position;
+            players[0].step(&world, &idle(), TICK_DT);
+            players[1].step(&world, &idle(), TICK_DT);
+            resolve_player_contacts(&world, &mut players, &wishes, TICK_DT);
+            max_step = max_step.max((players[1].position - before).length());
+        }
+
+        let separation = Vec3::new(
+            players[1].position.x - players[0].position.x,
+            0.0,
+            players[1].position.z - players[0].position.z,
+        )
+        .length();
+        assert!(separation > 0.58, "separación final: {separation:.3}");
+        assert!(max_step < 0.30, "empuje demasiado brusco: {max_step:.3}");
+    }
+
+    #[test]
+    fn dos_jugadores_quietos_solapados_se_separan_sin_saltos() {
+        let world = flat_world();
+        let mut a = grounded(&world);
+        let mut b = grounded(&world);
+        a.position = Vec3::ZERO;
+        b.position = Vec3::new(0.4, 0.0, 0.0);
+        let mut players = [a, b];
+        let wishes = [Vec3::ZERO, Vec3::ZERO];
+
+        let before = players[1].position;
+        resolve_player_contacts(&world, &mut players, &wishes, TICK_DT);
+        assert_eq!(
+            players[1].position, before,
+            "el contacto no debe teletransportar"
+        );
+        assert!(players[0].push_vel.x < 0.0);
+        assert!(players[1].push_vel.x > 0.0);
+
+        for _ in 0..120 {
+            players[0].step(&world, &idle(), TICK_DT);
+            players[1].step(&world, &idle(), TICK_DT);
+            resolve_player_contacts(&world, &mut players, &wishes, TICK_DT);
+        }
+        let separation = (players[1].position.x - players[0].position.x).abs();
+        assert!(separation > 0.55, "no se separaron: {separation:.3}");
     }
 }

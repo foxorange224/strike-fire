@@ -1,4 +1,4 @@
-use glam::Vec3;
+use glam::{Quat, Vec3};
 use serde::{Deserialize, Serialize};
 
 use crate::physics::Aabb;
@@ -10,6 +10,11 @@ pub struct Grenade {
     pub id: u32,
     pub pos: Vec3,
     pub vel: Vec3,
+    /// Orientación del cilindro. Se integra con `ang_vel` y solo afecta a la
+    /// colisión (extensión orientada) y al render.
+    pub rot: Quat,
+    /// Velocidad angular en radianes/s, en espacio de mundo.
+    pub ang_vel: Vec3,
     pub fuse: f32,
     pub exploded: bool,
     /// Solo lo usa el cliente para el destello de la explosión. El servidor lo
@@ -22,30 +27,62 @@ impl Grenade {
     pub const GRAVITY: f32 = 20.0;
     pub const FUSE: f32 = 3.0;
     pub const EXPLOSION_RADIUS: f32 = 5.0;
-    /// Radio de colisión. La granada es una caja pequeña, no un punto: así no
-    /// atraviesa paredes al rebotar.
+    /// Radio del cilindro. La granada es un cilindro pequeño, no un punto: así
+    /// no atraviesa paredes al rebotar.
     pub const RADIUS: f32 = 0.14;
+    /// Altura total del cilindro. El render dibuja esta misma altura para que
+    /// el modelo y el collider coincidan.
+    pub const HEIGHT: f32 = 0.40;
+    /// Mitad del segmento de la cápsula que aproxima el cilindro. Los extremos
+    /// de la cápsula quedan a `HEIGHT/2 - RADIUS` del centro.
+    const CAPSULE_HALF: f32 = Self::HEIGHT * 0.5 - Self::RADIUS;
     pub const RESTITUTION: f32 = 0.42;
     pub const BOUNCE_FRICTION: f32 = 0.78;
+    /// Amortiguación angular en el aire (1/s). Baja: la granada conserva el
+    /// giro que traía al salir de la mano.
+    const ANGULAR_DAMPING: f32 = 0.7;
+    /// Amortiguación angular extra al tocar una superficie.
+    const CONTACT_ANGULAR_DAMPING: f32 = 6.0;
     /// Si cae por debajo de esta altura se considera fuera del mapa y se
     /// elimina sin explotar.
     pub const VOID_Y: f32 = -32.0;
 
     pub fn new(id: u32, origin: Vec3, dir: Vec3) -> Self {
+        // Giro inicial determinista a partir del id y de la dirección: el
+        // servidor y los clientes simulan la misma rotación sin enviarla.
+        let seed = id as f32 * 0.37;
+        let mut axis = dir.cross(Vec3::Y) + Vec3::new(seed.sin(), 0.65, seed.cos()) * 0.45;
+        if axis.length_squared() < 1e-6 {
+            axis = Vec3::X;
+        }
+        let axis = axis.normalize();
+        let spin = 5.0 + (id % 7) as f32 * 1.7;
+        let rot = Quat::from_scaled_axis(axis * (seed.cos() * 1.5));
         Self {
             id,
             pos: origin,
             vel: dir * 12.0 + Vec3::Y * 4.0,
+            rot,
+            ang_vel: axis * spin,
             fuse: Self::FUSE,
             exploded: false,
             flash: 0.0,
         }
     }
 
+    /// Extremos del segmento de la cápsula orientada, en espacio de mundo.
+    fn capsule(&self) -> (Vec3, Vec3) {
+        let half = self.rot * Vec3::Y * Self::CAPSULE_HALF;
+        (self.pos - half, self.pos + half)
+    }
+
+    /// Caja envolvente de la cápsula orientada. Se recalcula con la rotación:
+    /// así el cilindro tumbado ocupa más a lo ancho y menos a lo alto.
     pub fn aabb(&self) -> Aabb {
+        let (a, b) = self.capsule();
         Aabb::new(
-            self.pos - Vec3::splat(Self::RADIUS),
-            self.pos + Vec3::splat(Self::RADIUS),
+            a.min(b) - Vec3::splat(Self::RADIUS),
+            a.max(b) + Vec3::splat(Self::RADIUS),
         )
     }
 
@@ -69,9 +106,10 @@ impl Grenade {
         self.vel.y -= Self::GRAVITY * dt;
 
         // Subpasos: con 60 Hz una granada rápida puede recorrer más de un
-        // bloque por tick; sin esto atravesaría paredes finas.
+        // bloque por tick; sin esto atravesaría paredes finas. El límite baja a
+        // 0.12 bloques porque el collider ahora es más pequeño.
         let travel = self.vel.length() * dt;
-        let steps = ((travel / 0.20).ceil() as u32).clamp(1, 16);
+        let steps = ((travel / 0.12).ceil() as u32).clamp(1, 16);
         let sub_dt = dt / steps as f32;
         for _ in 0..steps {
             self.move_substep(world, sub_dt);
@@ -88,6 +126,10 @@ impl Grenade {
     }
 
     fn move_substep(&mut self, world: &World, dt: f32) {
+        // Rotación primero: la caja envolvente de este subpaso ya corresponde a
+        // la orientación nueva.
+        self.integrate_rotation(dt);
+
         let displacement = self.vel * dt;
         let start = self.aabb();
         let swept = start.union(start.translated(displacement));
@@ -99,6 +141,7 @@ impl Grenade {
         let (dy, hit_y) = resolve_axis(start, displacement.y, 1, &solids, true);
         self.pos.y += dy;
         if hit_y {
+            let landing = displacement.y < 0.0;
             if self.vel.y < -1.0 {
                 self.vel.y = -self.vel.y * Self::RESTITUTION;
             } else {
@@ -106,12 +149,25 @@ impl Grenade {
             }
             self.vel.x *= Self::BOUNCE_FRICTION;
             self.vel.z *= Self::BOUNCE_FRICTION;
+            self.contact_spin(if landing { Vec3::Y } else { Vec3::NEG_Y }, dt);
+            if landing {
+                // Rodadura: la velocidad angular se acopla al avance horizontal
+                // mientras toca el suelo. Es lo que hace que ruede en vez de
+                // deslizarse como una caja.
+                let rolling = self.vel.cross(Vec3::Y) / Self::RADIUS;
+                self.ang_vel = self.ang_vel.lerp(rolling, 0.55);
+            }
         }
 
         let aabb = self.aabb();
         let (dx, hit_x) = resolve_axis(aabb, displacement.x, 0, &solids, true);
         self.pos.x += dx;
         if hit_x {
+            let normal = if displacement.x > 0.0 {
+                Vec3::NEG_X
+            } else {
+                Vec3::X
+            };
             self.vel.x = if self.vel.x.abs() > 1.0 {
                 -self.vel.x * Self::RESTITUTION
             } else {
@@ -119,12 +175,18 @@ impl Grenade {
             };
             self.vel.y *= Self::BOUNCE_FRICTION;
             self.vel.z *= Self::BOUNCE_FRICTION;
+            self.contact_spin(normal, dt);
         }
 
         let aabb = self.aabb();
         let (dz, hit_z) = resolve_axis(aabb, displacement.z, 2, &solids, true);
         self.pos.z += dz;
         if hit_z {
+            let normal = if displacement.z > 0.0 {
+                Vec3::NEG_Z
+            } else {
+                Vec3::Z
+            };
             self.vel.z = if self.vel.z.abs() > 1.0 {
                 -self.vel.z * Self::RESTITUTION
             } else {
@@ -132,6 +194,33 @@ impl Grenade {
             };
             self.vel.x *= Self::BOUNCE_FRICTION;
             self.vel.y *= Self::BOUNCE_FRICTION;
+            self.contact_spin(normal, dt);
+        }
+    }
+
+    fn integrate_rotation(&mut self, dt: f32) {
+        if !self.ang_vel.is_finite() {
+            self.ang_vel = Vec3::ZERO;
+        }
+        let speed = self.ang_vel.length();
+        if speed > 1e-5 {
+            let delta = self.ang_vel * dt;
+            self.rot = (Quat::from_scaled_axis(delta) * self.rot).normalize();
+        }
+        self.ang_vel *= (-Self::ANGULAR_DAMPING * dt).exp();
+    }
+
+    /// Convierte parte del movimiento del impacto en giro. Se usa la normal de
+    /// la superficie y la velocidad tangente: el resultado es estable y no
+    /// necesita el punto exacto de contacto.
+    fn contact_spin(&mut self, normal: Vec3, dt: f32) {
+        let tangent = self.vel - normal * self.vel.dot(normal);
+        let spin = normal.cross(tangent) / Self::RADIUS * 0.35;
+        self.ang_vel = self.ang_vel * 0.75 + spin;
+        self.ang_vel *= (-Self::CONTACT_ANGULAR_DAMPING * dt).exp();
+        let max = 40.0;
+        if self.ang_vel.length_squared() > max * max {
+            self.ang_vel = self.ang_vel.normalize() * max;
         }
     }
 }
@@ -186,5 +275,40 @@ mod tests {
         }
         assert_eq!(explosions, 1);
         assert!(grenade.exploded);
+    }
+
+    #[test]
+    fn la_granada_gira_en_el_aire_sin_perder_la_normalizacion() {
+        let world = World::test_map();
+        let mut grenade = Grenade::new(4, Vec3::new(0.0, 4.0, 8.0), Vec3::Z);
+        let before = grenade.rot;
+        for _ in 0..20 {
+            grenade.step(&world, 1.0 / 60.0);
+        }
+        assert!(
+            before.angle_between(grenade.rot) > 0.05,
+            "la granada no giró"
+        );
+        assert!(
+            (grenade.rot.length() - 1.0).abs() < 1e-4,
+            "la rotación dejó de ser un cuaternión unitario"
+        );
+    }
+
+    #[test]
+    fn el_collider_sigue_la_orientacion_del_cilindro() {
+        let mut grenade = Grenade::new(5, Vec3::ZERO, Vec3::Z);
+        grenade.rot = Quat::IDENTITY;
+        let upright = grenade.aabb();
+        grenade.rot = Quat::from_rotation_z(std::f32::consts::FRAC_PI_2);
+        let lying = grenade.aabb();
+        assert!(
+            lying.max.x - lying.min.x > upright.max.x - upright.min.x + 0.05,
+            "el cilindro tumbado debería ser más ancho"
+        );
+        assert!(
+            lying.max.y - lying.min.y < upright.max.y - upright.min.y,
+            "el cilindro tumbado debería ser más bajo"
+        );
     }
 }

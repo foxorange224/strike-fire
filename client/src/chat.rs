@@ -66,7 +66,7 @@ impl ChatState {
     }
 
     pub fn error(&mut self, text: impl Into<String>) {
-        self.push(ChatLine::error("CHAT", text));
+        self.push(ChatLine::error("", text));
     }
 
     pub fn tick(&mut self, dt: f32) {

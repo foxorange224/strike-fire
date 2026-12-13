@@ -23,6 +23,12 @@ glow = { workspace = true }
 bytemuck = { workspace = true }
 arboard = { workspace = true }
 
+# F3: CPU, memoria y GPU. Si el sistema no expone la GPU, se muestra N/D.
+sysinfo = { version = "0.40", default-features = false, features = [
+    "system",
+    "gpu",
+] }
+
 # Audio: cpal/WASAPI exige Windows 8 o superior. Windows 8.1 es el mínimo
 # soportado, así que voz y música van siempre habilitadas.
 cpal = { workspace = true }

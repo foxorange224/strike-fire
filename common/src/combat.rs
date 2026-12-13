@@ -13,6 +13,7 @@ use glam::Vec3;
 use serde::{Deserialize, Serialize};
 
 use crate::consts::PLAYER_EYE_HEIGHT;
+use crate::tuning;
 
 /// Parte del cuerpo alcanzada por un golpe.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -34,16 +35,6 @@ impl HitZone {
         HitZone::LeftLeg,
         HitZone::RightLeg,
     ];
-
-    /// Multiplicador de daño. La cabeza castiga, las extremidades perdonan.
-    pub fn multiplier(self) -> f32 {
-        match self {
-            HitZone::Head => 2.0,
-            HitZone::Torso => 1.0,
-            HitZone::LeftArm | HitZone::RightArm => 0.5,
-            HitZone::LeftLeg | HitZone::RightLeg => 0.6,
-        }
-    }
 
     pub fn label(self) -> &'static str {
         match self {
@@ -68,6 +59,16 @@ impl HitZone {
             HitZone::RightLeg => 4,
             HitZone::LeftLeg => 5,
         }
+    }
+}
+
+/// Daño autoritativo de un golpe cuerpo a cuerpo. La zona no modifica el
+/// daño: solo cambia el 10 normal por el 20 de un ataque en el aire.
+pub fn melee_damage(attacker_airborne: bool) -> f32 {
+    if attacker_airborne {
+        tuning::MELEE_JUMP_DAMAGE
+    } else {
+        tuning::MELEE_DAMAGE
     }
 }
 
@@ -192,7 +193,7 @@ pub fn closest_zone(feet: Vec3, yaw_deg: f32, eye_height: f32, point: Vec3) -> (
 
 /// Intersección rayo-AABB por el método de las losas. Devuelve la distancia de
 /// entrada o `None` si el rayo no toca la caja.
-fn ray_aabb(origin: Vec3, dir: Vec3, min: Vec3, max: Vec3) -> Option<f32> {
+pub(crate) fn ray_aabb(origin: Vec3, dir: Vec3, min: Vec3, max: Vec3) -> Option<f32> {
     let mut t_min = 0.0_f32;
     let mut t_max = f32::INFINITY;
     for axis in 0..3 {
@@ -228,12 +229,9 @@ mod tests {
     const EYE: f32 = 1.62;
 
     #[test]
-    fn los_multiplicadores_priorizan_cabeza_y_torso() {
-        assert_eq!(HitZone::Head.multiplier(), 2.0);
-        assert_eq!(HitZone::Torso.multiplier(), 1.0);
-        assert!(HitZone::LeftArm.multiplier() < HitZone::Torso.multiplier());
-        assert!(HitZone::RightLeg.multiplier() < HitZone::Torso.multiplier());
-        assert!(HitZone::Head.multiplier() > HitZone::Torso.multiplier());
+    fn el_dano_depende_solo_de_estar_en_el_aire() {
+        assert_eq!(melee_damage(false), 10.0);
+        assert_eq!(melee_damage(true), 20.0);
     }
 
     #[test]

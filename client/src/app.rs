@@ -14,6 +14,7 @@ use crate::ui::{TextFieldId, TextFields};
 use crate::voice::{VoiceChat, VoiceDevices, enumerate_devices};
 use glam::{Vec2, Vec3};
 use sf_common::chat::{COMMANDS, ChatCommand, ChatLine, parse_command};
+use sf_common::combat::raycast_player;
 use sf_common::consts::{
     MAX_CATCHUP_STEPS, PLAYER_EYE_HEIGHT, PLAYER_SNEAK_EYE_HEIGHT, TICK_DT, TICK_HZ,
 };
@@ -54,6 +55,9 @@ const DOUBLE_TAP_WINDOW: Duration = Duration::from_millis(320);
 
 /// Distancia a la que se coloca la cámara en tercera persona (F5).
 const THIRD_PERSON_DISTANCE: f32 = 3.4;
+/// Alcance máximo con el que se busca el punto bajo la mira en tercera
+/// persona. Si no hay nada delante se apunta a esa distancia.
+const AIM_MAX_DISTANCE: f32 = 200.0;
 
 /// Duración del colapso visual al morir. Solo afecta a la cámara, la mano y el
 /// modelo; el respawn sigue dependiendo del servidor (3 s).
@@ -81,6 +85,32 @@ fn body_target_yaw(camera_yaw: f32, horizontal_velocity: Vec3, speed: f32) -> f3
     // Con `ahead` acotado, caminar hacia atrás no gira el cuerpo de espaldas.
     let offset = (-side).atan2(ahead.max(0.25)) * BODY_TURN_FACTOR;
     wrap_yaw(camera_yaw + offset.to_degrees())
+}
+
+/// Componentes del vector de movimiento deseado respecto a la mirada:
+/// `(adelante, derecha)`. Un valor negativo en el primero es retroceso.
+fn movement_axes(move_dir: Vec2, yaw: f32) -> (f32, f32) {
+    let forward = look_dir(yaw, 0.0);
+    let right = forward.cross(Vec3::Y);
+    (
+        (move_dir.x * forward.x + move_dir.y * forward.z).clamp(-1.0, 1.0),
+        (move_dir.x * right.x + move_dir.y * right.z).clamp(-1.0, 1.0),
+    )
+}
+
+/// Amplitud del ciclo de caminar de un remoto, a partir de su velocidad real y
+/// de los flags autoritativos. Se usa como objetivo del suavizado.
+fn remote_walk_target(p: &NetPlayerState) -> f32 {
+    if !p.movement.moving() || !p.movement.on_ground() {
+        return 0.0;
+    }
+    let speed = Vec3::new(p.vel.x, 0.0, p.vel.z).length();
+    let base = (speed / WALK_SPEED).clamp(0.0, 1.0);
+    if p.movement.sprinting() {
+        base.max(1.2)
+    } else {
+        base
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -180,6 +210,8 @@ pub enum ConnectionStatus {
     Offline,
     Connecting,
     Connected,
+    Reconnecting,
+    Disconnecting,
     Lost,
     Error,
 }
@@ -187,11 +219,13 @@ pub enum ConnectionStatus {
 impl ConnectionStatus {
     pub fn label(self) -> &'static str {
         match self {
-            ConnectionStatus::Offline => "OFFLINE",
-            ConnectionStatus::Connecting => "CONECTANDO...",
-            ConnectionStatus::Connected => "CONECTADO",
-            ConnectionStatus::Lost => "SIN CONEXION",
-            ConnectionStatus::Error => "ERROR DE CONEXION",
+            ConnectionStatus::Offline => "Sin conexión",
+            ConnectionStatus::Connecting => "Conectando...",
+            ConnectionStatus::Connected => "Conectado",
+            ConnectionStatus::Reconnecting => "Reconectando...",
+            ConnectionStatus::Disconnecting => "Desconectando...",
+            ConnectionStatus::Lost => "Sin conexión",
+            ConnectionStatus::Error => "Error de conexión",
         }
     }
 
@@ -200,10 +234,29 @@ impl ConnectionStatus {
             ConnectionStatus::Offline => [0.65, 0.7, 0.75, 1.0],
             ConnectionStatus::Connecting => [1.0, 0.85, 0.35, 1.0],
             ConnectionStatus::Connected => [0.45, 0.95, 0.55, 1.0],
-            ConnectionStatus::Lost => [1.0, 0.55, 0.35, 1.0],
+            ConnectionStatus::Reconnecting | ConnectionStatus::Disconnecting => {
+                [1.0, 0.32, 0.30, 1.0]
+            }
+            ConnectionStatus::Lost => [1.0, 0.35, 0.30, 1.0],
             ConnectionStatus::Error => [1.0, 0.35, 0.35, 1.0],
         }
     }
+}
+
+/// Datos del panel F3. La app los rellena solo cuando el panel está abierto.
+#[derive(Debug, Clone, Default)]
+pub struct DebugInfo {
+    pub pos: Vec3,
+    pub mem_used_gb: f32,
+    pub mem_total_gb: f32,
+    pub cpu_percent: f32,
+    pub gpu_percent: Option<f32>,
+    pub gpu_name: String,
+    pub os: String,
+    pub arch: String,
+    pub opengl_version: String,
+    pub opengl_renderer: String,
+    pub opengl_vendor: String,
 }
 
 /// Estadísticas que consume el HUD.
@@ -214,6 +267,8 @@ pub struct FrameStats {
     pub ticks: u64,
     /// RTT del keepalive, 0 si no hay conexión.
     pub ping_ms: u32,
+    /// Intentos de Hello desde el último Welcome.
+    pub reconnect_attempt: u32,
     pub connection: ConnectionStatus,
     window_time: f32,
     window_frames: u32,
@@ -240,7 +295,17 @@ impl FrameStats {
 struct RemotePose {
     pos: Vec3,
     yaw: f32,
+    /// Guiñada suavizada del cuerpo; se desvía hacia el movimiento lateral.
+    body_yaw: f32,
     walk_phase: f32,
+    /// Amplitud del ciclo de caminar suavizada, para que parar no corte el
+    /// balanceo de golpe.
+    walk_amount: f32,
+    /// Componentes del movimiento deseadas respecto a la mirada: adelante (+)
+    /// o atrás (-) y derecha (+) o izquierda (-). Permiten animar el strafe y
+    /// el retroceso sin depender del signo de la velocidad.
+    move_forward: f32,
+    move_side: f32,
     /// Agachado y deslizándose suavizados, para que los flags del snapshot no
     /// hagan que el modelo salte de golpe entre ticks.
     crouch: f32,
@@ -284,6 +349,12 @@ pub struct App {
     mods_selected: usize,
     /// Desplazamiento vertical de la lista de mods, en píxeles.
     mods_scroll: f32,
+    /// Generación del catálogo: cambia al recargar para invalidar la vista
+    /// previa aunque el índice seleccionado siga igual.
+    mods_catalog_serial: u64,
+    /// `(generación del catálogo, fila)` del modelo temporal ya cargado en
+    /// APARIENCIA. `None` fuerza la recarga.
+    preview_loaded: Option<(u64, usize)>,
     /// `id` de la piel de mod realmente cargada. `None` = procedimental.
     active_skin: Option<String>,
     /// Intérprete del `mod.lua` activo (addon o piel con hooks). El servidor
@@ -308,6 +379,19 @@ pub struct App {
     /// Último estado de pantalla completa aplicado a la ventana. Si el ajuste
     /// cambia con +/- o con F11, se sincroniza sin llamar a winit cada frame.
     applied_fullscreen: bool,
+    /// Último estado de VSync aplicado a la superficie.
+    applied_vsync: bool,
+    /// Panel de depuración F3.
+    show_debug: bool,
+    /// CPU, RAM y GPU refrescadas una vez por segundo.
+    system_stats: crate::system::SystemStats,
+    system_timer: f32,
+    /// Información del driver OpenGL capturada al crear el contexto.
+    gl_info: Option<crate::platform::graphics::GlInfo>,
+    /// Cuenta atrás del aviso «Desconectando...» antes de volver al menú.
+    disconnecting_timer: f32,
+    /// Temporizadores de la animación de golpe de cada jugador remoto.
+    remote_melee: HashMap<u32, f32>,
     /// Índice de la acción que espera una tecla nueva en Ajustes → Controles.
     rebinding: Option<usize>,
     pub server_max_players: u32,
@@ -340,6 +424,10 @@ pub struct App {
     walk_amount: f32,
     /// Guiñada del cuerpo, suavizada: se desvía hacia el movimiento de lado.
     body_yaw: f32,
+    /// Componentes del input local respecto a la mirada, suavizadas para que
+    /// cambiar de adelante a atrás o a strafe no invierta el balanceo de golpe.
+    move_forward: f32,
+    move_side: f32,
     /// 0 quieto, 1 deslizándose (para la pose del modelo).
     slide_amount: f32,
     /// Esprint activado por doble toque de `W`; se suelta al soltar `W`.
@@ -382,7 +470,7 @@ pub struct App {
     pub shake_timer: f32,
     pub net: Option<crate::net::NetClient>,
     /// Todos los jugadores del último snapshot, incluido el local. Es la base
-    /// de la tabla de TAB (nombre, ping, K/D, estado y equipo).
+    /// de la tabla de TAB (nombre, ping, bajas, muertes, estado y equipo).
     net_players: Vec<NetPlayerState>,
     /// Último snapshot de los demás jugadores. El jugador local se sigue
     /// simulando en cliente (predicción); los remotos se dibujan tal cual.
@@ -472,6 +560,8 @@ impl App {
             mod_catalog: loader::scan_mods(),
             mods_selected: 0,
             mods_scroll: 0.0,
+            mods_catalog_serial: 0,
+            preview_loaded: None,
             active_skin: None,
             mod_runtime: None,
             mod_pose: ModPose::default(),
@@ -482,6 +572,13 @@ impl App {
             voice_devices: VoiceDevices::default(),
             voice_devices_loaded: false,
             applied_fullscreen: false,
+            applied_vsync: true,
+            show_debug: false,
+            system_stats: crate::system::SystemStats::new(),
+            system_timer: 1.0,
+            gl_info: None,
+            disconnecting_timer: 0.0,
+            remote_melee: HashMap::new(),
             rebinding: None,
             server_max_players: 10,
             server_mode: GameMode::Ffa,
@@ -502,6 +599,8 @@ impl App {
             walk_phase: 0.0,
             walk_amount: 0.0,
             body_yaw: 0.0,
+            move_forward: 0.0,
+            move_side: 0.0,
             slide_amount: 0.0,
             sprint_latched: false,
             cam_y_smooth: None,
@@ -678,8 +777,13 @@ impl App {
             return;
         }
         self.chat.remember(&text);
+        // /help deja el chat abierto para que la ayuda se pueda leer; el
+        // resto de comandos y mensajes lo cierran como siempre.
+        let keep_open = matches!(parse_command(&text), Some(ChatCommand::Help));
         self.handle_chat_text(&text);
-        self.close_chat();
+        if !keep_open {
+            self.close_chat();
+        }
     }
 
     fn handle_chat_text(&mut self, text: &str) {
@@ -697,7 +801,7 @@ impl App {
                     }
                 }
             }
-            Some(ChatCommand::Disconnect) => self.disconnect_to_menu(),
+            Some(ChatCommand::Disconnect) => self.request_disconnect(),
             Some(ChatCommand::Server(action)) => {
                 if let Some(net) = &self.net {
                     net.send_server_command(action);
@@ -733,13 +837,36 @@ impl App {
         }
     }
 
-    /// Desconecta y vuelve al menú principal. Si el servidor era local, se
-    /// cierra el proceso hijo para no dejarlo ocupando el puerto.
+    /// Inicia una desconexión visible: envía el mensaje limpio al servidor y
+    /// deja «Desconectando...» en el HUD durante un instante antes de volver
+    /// al menú. Así el cierre no depende del timeout del servidor.
+    fn request_disconnect(&mut self) {
+        if let Some(net) = self.net.take() {
+            net.disconnect();
+        }
+        self.disconnecting_timer = 0.8;
+        self.stats.connection = ConnectionStatus::Disconnecting;
+        self.chat.close();
+        self.text_fields.blur();
+    }
+
+    /// Desconecta y vuelve al menú principal inmediatamente. Si el servidor
+    /// era local, se cierra el proceso hijo para no dejarlo ocupando el
+    /// puerto.
     fn disconnect_to_menu(&mut self) {
+        if let Some(net) = self.net.take() {
+            net.disconnect();
+        }
+        self.finish_disconnect();
+    }
+
+    fn finish_disconnect(&mut self) {
+        self.disconnecting_timer = 0.0;
         self.net = None;
         self.net_players.clear();
         self.remote_players.clear();
         self.remote_poses.clear();
+        self.remote_melee.clear();
         self.remote_ragdolls.clear();
         self.notices.clear();
         self.grenades.clear();
@@ -818,6 +945,7 @@ impl App {
     fn open_mods(&mut self) {
         self.rebinding = None;
         self.text_fields.blur();
+        self.release_appearance_preview();
         self.menu_screen = MenuScreen::Mods;
         self.refresh_mods();
         self.menu_clicked = false;
@@ -825,30 +953,76 @@ impl App {
         self.mods_scroll = 0.0;
     }
 
+    /// Entrada del catálogo correspondiente a la fila seleccionada en la
+    /// pantalla actual. En APARIENCIA la lista solo contiene el mod activo.
+    fn selected_mod_entry(&self) -> Option<&loader::ModEntry> {
+        if self.mods_selected == 0 {
+            return None;
+        }
+        if self.menu_screen == MenuScreen::Appearance {
+            self.mod_catalog
+                .appearance_entries(self.active_skin.as_deref())
+                .get(self.mods_selected - 1)
+                .copied()
+        } else {
+            self.mod_catalog.mods.get(self.mods_selected - 1)
+        }
+    }
+
+    /// Número de mods visibles en la pantalla actual, sin contar la fila de
+    /// piel predeterminada de APARIENCIA.
+    fn visible_mod_count(&self) -> usize {
+        if self.menu_screen == MenuScreen::Appearance {
+            self.mod_catalog
+                .appearance_entries(self.active_skin.as_deref())
+                .len()
+        } else {
+            self.mod_catalog.mods.len()
+        }
+    }
+
+    /// Índice de fila (1-based) de un mod dentro de la lista visible; `None`
+    /// si ese mod no se muestra en la pantalla actual.
+    fn visible_index_of(&self, id: &str) -> Option<usize> {
+        if self.menu_screen == MenuScreen::Appearance {
+            self.mod_catalog
+                .appearance_entries(self.active_skin.as_deref())
+                .iter()
+                .position(|entry| entry.id() == Some(id))
+                .map(|index| index + 1)
+        } else {
+            self.mod_catalog.index_of(id).map(|index| index + 1)
+        }
+    }
+
     /// Vuelve a escanear `mods/`. Conserva la fila seleccionada por `id` si
     /// sigue existiendo; si no, intenta seleccionar la piel activa.
     fn refresh_mods(&mut self) {
-        let selected_id = if self.mods_selected == 0 {
-            None
-        } else {
-            self.mod_catalog
-                .mods
-                .get(self.mods_selected - 1)
-                .and_then(|entry| entry.id())
-                .map(str::to_string)
-        };
+        let selected_id = self
+            .selected_mod_entry()
+            .and_then(|entry| entry.id())
+            .map(str::to_string);
 
         self.mod_catalog = loader::scan_mods();
+        self.mods_catalog_serial = self.mods_catalog_serial.wrapping_add(1);
+        self.preview_loaded = None;
+        let active_fallback = if self.menu_screen == MenuScreen::Appearance {
+            // En apariencia el mod activo es la única fila de mod (índice 1).
+            (!self
+                .mod_catalog
+                .appearance_entries(self.active_skin.as_deref())
+                .is_empty())
+            .then_some(1)
+        } else {
+            self.active_skin
+                .as_deref()
+                .and_then(|id| self.mod_catalog.index_of(id))
+                .map(|index| index + 1)
+        };
         self.mods_selected = selected_id
             .as_deref()
-            .and_then(|id| self.mod_catalog.index_of(id))
-            .map(|index| index + 1)
-            .or_else(|| {
-                self.active_skin
-                    .as_deref()
-                    .and_then(|id| self.mod_catalog.index_of(id))
-                    .map(|index| index + 1)
-            })
+            .and_then(|id| self.visible_index_of(id))
+            .or(active_fallback)
             .unwrap_or(0);
 
         self.mods_notice = match self.settings.skin_mod.as_deref() {
@@ -880,7 +1054,7 @@ impl App {
     /// predeterminada, así que su índice válido empieza en 1; APARIENCIA sí la
     /// incluye como primer aspecto.
     fn normalize_mods_selection(&mut self) {
-        let count = self.mod_catalog.mods.len();
+        let count = self.visible_mod_count();
         self.mods_selected = if self.menu_screen == MenuScreen::Appearance {
             self.mods_selected.min(count)
         } else if self.menu_screen == MenuScreen::Mods {
@@ -898,7 +1072,7 @@ impl App {
     /// actual y la selección guardada no cambian.
     fn apply_selected_mod(&mut self) {
         let selected = self.mods_selected;
-        if selected > self.mod_catalog.mods.len() {
+        if selected > self.visible_mod_count() {
             return;
         }
         // En MODS la fila 0 no existe: aplicar la predeterminada solo tiene
@@ -906,13 +1080,9 @@ impl App {
         if self.menu_screen == MenuScreen::Mods && selected == 0 {
             return;
         }
-        let selected_entry = if selected == 0 {
-            None
-        } else {
-            self.mod_catalog.mods.get(selected - 1)
-        };
+        let selected_entry = self.selected_mod_entry().cloned();
 
-        if let Some(entry) = selected_entry
+        if let Some(entry) = &selected_entry
             && let Some(error) = &entry.error
         {
             self.mods_toast = Some((
@@ -924,8 +1094,17 @@ impl App {
         }
 
         let selected_name = selected_entry
+            .as_ref()
             .map(|entry| entry.name().to_string())
             .unwrap_or_else(|| "Piel predeterminada".to_string());
+        // Aplicar en MODS la fila que ya está activa la desactiva. Así el mod
+        // puede apagarse sin tener que recurrir a la fila predeterminada.
+        let deactivating = self.menu_screen == MenuScreen::Mods
+            && selected_entry.as_ref().is_some_and(|entry| {
+                entry
+                    .id()
+                    .is_some_and(|id| self.active_skin.as_deref() == Some(id))
+            });
 
         let Some(gl_window) = self.gl_window.as_ref() else {
             self.mods_toast = Some(("El renderer todavía no está listo.".to_string(), 4.0, false));
@@ -940,22 +1119,23 @@ impl App {
         // Un mod puede aportar piel, comportamiento o ambas cosas. El runtime
         // se reemplaza junto con la geometría para que la recarga en caliente
         // no deje hooks del mod anterior.
-        let outcome: Result<(Option<String>, Option<ModRuntime>), String> =
-            if let Some(entry) = selected_entry {
-                loader::load_entry(gl, entry).and_then(
-                    |loader::LoadedSkin {
-                         skin,
-                         runtime,
-                         active_id,
-                         ..
-                     }| {
-                        renderer.replace_skin(gl, skin)?;
-                        Ok((active_id, runtime))
-                    },
-                )
-            } else {
-                renderer.replace_skin(gl, None).map(|_| (None, None))
-            };
+        let outcome: Result<(Option<String>, Option<ModRuntime>), String> = if deactivating {
+            renderer.replace_skin(gl, None).map(|_| (None, None))
+        } else if let Some(entry) = &selected_entry {
+            loader::load_entry(gl, entry).and_then(
+                |loader::LoadedSkin {
+                     skin,
+                     runtime,
+                     active_id,
+                     ..
+                 }| {
+                    renderer.replace_skin(gl, skin)?;
+                    Ok((active_id, runtime))
+                },
+            )
+        } else {
+            renderer.replace_skin(gl, None).map(|_| (None, None))
+        };
 
         match outcome {
             Ok((active, runtime)) => {
@@ -966,15 +1146,24 @@ impl App {
                 let save_error = self.settings.save().err();
                 let ok = save_error.is_none();
                 self.mods_notice = None;
-                let kind = selected_entry
-                    .map(|entry| entry.kind().label())
-                    .unwrap_or("Piel");
-                let mut message = format!("{kind} aplicado: {selected_name}");
+                let mut message = if deactivating {
+                    format!("Mod desactivado: {selected_name}")
+                } else {
+                    let kind = selected_entry
+                        .as_ref()
+                        .map(|entry| entry.kind().label())
+                        .unwrap_or("Piel");
+                    format!("{kind} aplicado: {selected_name}")
+                };
                 if let Some(error) = save_error {
                     message.push_str(&format!(" (no se pudo guardar: {error})"));
                 }
                 self.mods_toast = Some((message, 4.0, ok));
-                log::info!("mod aplicado: {selected_name}");
+                if deactivating {
+                    log::info!("mod desactivado: {selected_name}");
+                } else {
+                    log::info!("mod aplicado: {selected_name}");
+                }
             }
             Err(error) => {
                 self.mods_toast = Some((
@@ -986,11 +1175,76 @@ impl App {
         }
     }
 
+    /// Libera el modelo temporal de APARIENCIA. Se llama al volver al menú,
+    /// para no mantener una segunda piel cargada en GPU indefinidamente.
+    fn release_appearance_preview(&mut self) {
+        self.preview_loaded = None;
+        let (Some(gl_window), Some(renderer)) = (self.gl_window.as_ref(), self.renderer.as_mut())
+        else {
+            return;
+        };
+        renderer.clear_preview_skin(&gl_window.gl);
+    }
+
+    /// Carga en el panel el aspecto seleccionado sin aplicarlo. La clave evita
+    /// recargar la misma piel cada frame; si la entrada es inválida se conserva
+    /// la vista anterior y se muestra el motivo.
+    fn sync_appearance_preview(&mut self) {
+        if self.menu_screen != MenuScreen::Appearance {
+            return;
+        }
+        let key = (self.mods_catalog_serial, self.mods_selected);
+        if self.preview_loaded == Some(key) {
+            return;
+        }
+        let entry = self.selected_mod_entry().cloned();
+        let (Some(gl_window), Some(renderer)) = (self.gl_window.as_ref(), self.renderer.as_mut())
+        else {
+            return;
+        };
+        let (result, name) = match &entry {
+            None => (
+                renderer.set_preview_skin(&gl_window.gl, None),
+                "Piel predeterminada".to_string(),
+            ),
+            Some(entry) => {
+                let name = entry.name().to_string();
+                if let Some(error) = &entry.error {
+                    (Err(error.clone()), name)
+                } else if entry.has_skin() {
+                    match loader::load_skin(&gl_window.gl, entry) {
+                        Ok(skin) => (renderer.set_preview_skin(&gl_window.gl, Some(skin)), name),
+                        Err(error) => (Err(error), name),
+                    }
+                } else {
+                    // Un addon sin geometría se previsualiza con la piel
+                    // predeterminada; al aplicarlo solo cambia su lógica.
+                    (renderer.set_preview_skin(&gl_window.gl, None), name)
+                }
+            }
+        };
+        // La clave se marca también en error para no repetir la carga y el
+        // aviso cada frame. RECARGAR LISTA cambia la generación y reintenta.
+        self.preview_loaded = Some(key);
+        if let Err(error) = result {
+            log::warn!("vista previa de '{name}' no disponible: {error}");
+            self.mods_toast = Some((
+                format!("No se pudo previsualizar '{name}': {error}"),
+                5.0,
+                false,
+            ));
+        }
+    }
+
     fn open_appearance(&mut self) {
         self.rebinding = None;
         self.text_fields.blur();
         self.menu_screen = MenuScreen::Appearance;
         self.refresh_mods();
+        if let Some(renderer) = self.renderer.as_mut() {
+            renderer.reset_appearance_preview();
+        }
+        self.sync_appearance_preview();
         self.menu_clicked = false;
         self.menu_cooldown = 0.0;
         self.mods_scroll = 0.0;
@@ -1085,7 +1339,7 @@ impl App {
                             self.close_chat();
                             return;
                         }
-                        KeyCode::Enter if !event.repeat => {
+                        KeyCode::Enter | KeyCode::NumpadEnter if !event.repeat => {
                             self.send_chat();
                             return;
                         }
@@ -1279,6 +1533,11 @@ impl App {
             KeyCode::F1 => {
                 if self.app_state == AppState::Playing {
                     self.toggle_cinematic();
+                }
+            }
+            KeyCode::F3 => {
+                if self.app_state == AppState::Playing {
+                    self.show_debug = !self.show_debug;
                 }
             }
             KeyCode::KeyM => {
@@ -1504,7 +1763,7 @@ impl App {
                         true
                     }
                     KeyCode::ArrowDown => {
-                        if self.mods_selected < self.mod_catalog.mods.len() {
+                        if self.mods_selected < self.visible_mod_count() {
                             self.mods_selected += 1;
                         }
                         true
@@ -1518,6 +1777,9 @@ impl App {
                         true
                     }
                     KeyCode::Backspace => {
+                        if appearance {
+                            self.release_appearance_preview();
+                        }
                         self.menu_screen = MenuScreen::Main;
                         true
                     }
@@ -1793,17 +2055,11 @@ impl App {
                 self.menu_clicked,
                 self.mouse_left_down,
             );
-        } else if self.menu_screen == MenuScreen::Appearance {
-            renderer.draw_appearance_preview(
-                &gl_window.gl,
-                width,
-                height,
-                self.menu_time,
-                self.mouse_pos,
-                self.menu_clicked,
-                self.mouse_left_down,
-            );
         }
+        // APARIENCIA pinta su vista previa después del HUD de la lista. Así el
+        // clic que cambia la selección se procesa antes y el modelo nuevo
+        // aparece en el mismo frame.
+        let preview_clicked = self.menu_clicked;
 
         let mut editor_action = MinimapEditorAction::None;
         let mut mods_action = ModsAction::None;
@@ -1912,7 +2168,27 @@ impl App {
                 self.mods_scroll = 0.0;
             }
             ModsAction::Back => {
+                if self.menu_screen == MenuScreen::Appearance {
+                    self.release_appearance_preview();
+                }
                 self.menu_screen = MenuScreen::Main;
+            }
+        }
+
+        if self.menu_screen == MenuScreen::Appearance {
+            self.sync_appearance_preview();
+            if let (Some(gl_window), Some(renderer)) =
+                (self.gl_window.as_ref(), self.renderer.as_mut())
+            {
+                renderer.draw_appearance_preview(
+                    &gl_window.gl,
+                    width,
+                    height,
+                    self.menu_time,
+                    self.mouse_pos,
+                    preview_clicked,
+                    self.mouse_left_down,
+                );
             }
         }
 
@@ -1986,6 +2262,11 @@ impl App {
                 self.rebinding = Some(index);
             }
             MenuAction::Quit => {
+                // process::exit no ejecuta Drop: la desconexión limpia tiene
+                // que enviarse aquí antes de terminar.
+                if let Some(net) = self.net.take() {
+                    net.disconnect();
+                }
                 self.shutdown_server();
                 std::process::exit(0);
             }
@@ -2310,6 +2591,14 @@ impl App {
                 if self.net_health_grace <= 0.0 {
                     self.player.health = me.health;
                 }
+                // El retroceso local se predice al recibir `MeleeHit`. El
+                // snapshot solo lo sube, nunca lo cancela con un paquete
+                // anterior al golpe. El empuje entre jugadores sí es 100 %
+                // autoritativo y se acepta tal cual.
+                if me.knockback.length_squared() > self.player.knockback.length_squared() {
+                    self.player.knockback = me.knockback;
+                }
+                self.player.push_vel = me.push_vel;
                 // Reconciliación ligera: el cliente predice para responder al
                 // instante, pero si el servidor y la predicción divergen mucho
                 // (pared, caída, golpe recibido) se acepta su posición.
@@ -2329,7 +2618,7 @@ impl App {
             }
         }
 
-        // Se conserva la lista completa para TAB (incluye nombre, ping, K/D y
+        // Se conserva la lista completa para TAB (incluye nombre, ping, bajas,
         // equipo del jugador local); los remotos se filtran para el render.
         self.net_players = snapshot.players.clone();
         self.remote_players = snapshot
@@ -2338,45 +2627,30 @@ impl App {
             .filter(|p| p.id != my_id)
             .collect();
 
-        // Interpolación de poses remotas: suaviza la posición para que un
-        // paquete perdido no se vea como un teleporte, sin desacoplar el
-        // render de la simulación del servidor.
-        let mut next_poses = HashMap::new();
+        // La pose de cada remoto se crea aquí y se suaviza en un solo sitio
+        // (`smooth_remotes`) para no encadenar dos interpolaciones.
         for p in &self.remote_players {
-            let prev = self.remote_poses.get(&p.id);
-            let target_crouch = if p.movement.sneaking() { 1.0 } else { 0.0 };
-            let target_slide = if p.movement.sliding() { 1.0 } else { 0.0 };
-            let target_death = if p.health <= 0.0 { 1.0 } else { 0.0 };
-            let interp = match prev {
-                Some(prev) => RemotePose {
-                    pos: prev.pos + (p.pos - prev.pos) * 0.35,
-                    yaw: wrap_yaw(prev.yaw + wrap_yaw(p.yaw - prev.yaw) * 0.35),
-                    walk_phase: prev.walk_phase + 0.5 * self.frame_dt_for_interp(),
-                    crouch: prev.crouch,
-                    slide: prev.slide,
-                    death: prev.death,
-                },
-                None => RemotePose {
+            if self.remote_poses.contains_key(&p.id) {
+                continue;
+            }
+            let speed = Vec3::new(p.vel.x, 0.0, p.vel.z).length();
+            let (move_forward, move_side) = movement_axes(p.move_dir, p.yaw);
+            self.remote_poses.insert(
+                p.id,
+                RemotePose {
                     pos: p.pos,
                     yaw: p.yaw,
+                    body_yaw: body_target_yaw(p.yaw, Vec3::new(p.vel.x, 0.0, p.vel.z), speed),
                     walk_phase: 0.0,
-                    crouch: target_crouch,
-                    slide: target_slide,
-                    death: target_death,
+                    walk_amount: remote_walk_target(p),
+                    move_forward,
+                    move_side,
+                    crouch: if p.movement.sneaking() { 1.0 } else { 0.0 },
+                    slide: if p.movement.sliding() { 1.0 } else { 0.0 },
+                    death: if p.health <= 0.0 { 1.0 } else { 0.0 },
                 },
-            };
-            next_poses.insert(p.id, interp);
+            );
         }
-        self.remote_poses = next_poses;
-    }
-
-    /// Suavizado de la fase de caminar de los remotos sin depender de dt.
-    fn frame_dt_for_interp(&self) -> f32 {
-        if self.last_frame.is_none() {
-            return 0.016_667;
-        }
-        let elapsed = self.last_frame.unwrap().elapsed().as_secs_f32();
-        elapsed.clamp(0.0, 0.1)
     }
 
     /// Procesa una sola vez por frame los eventos que el hilo de red conservó
@@ -2402,7 +2676,7 @@ impl App {
                     let text = log.message.clone();
                     self.chat.push(log.to_chat());
                     if is_error {
-                        self.push_notice(format!("LUA: {text}"));
+                        self.push_notice(format!("Lua: {text}"));
                     }
                 }
                 ServerMsg::ServerShutdown { restart } => {
@@ -2436,6 +2710,8 @@ impl App {
                             id,
                             pos,
                             vel: Vec3::ZERO,
+                            rot: glam::Quat::IDENTITY,
+                            ang_vel: Vec3::ZERO,
                             fuse: 0.0,
                             exploded: true,
                             flash: 0.5,
@@ -2446,6 +2722,7 @@ impl App {
                         self.explosion_flash = 1.0;
                         self.shake_timer = 0.5;
                         self.camera_shake = 0.5;
+                        self.apply_explosion_impulse(pos, self.dead);
                     }
                 }
                 ServerMsg::BlockChanged { min, max, material } => {
@@ -2473,14 +2750,19 @@ impl App {
                 }
                 ServerMsg::PlayerJoined { id, name, team } => {
                     if Some(id) == my_id {
-                        self.push_notice(format!("CONECTADO COMO {name}"));
+                        log::info!("conectado como {name}");
                     } else {
-                        self.push_notice(format!("{name} SE HA CONECTADO ({})", team.label()));
+                        self.push_notice(format!("{name} se ha conectado ({})", team.label()));
                     }
                 }
                 ServerMsg::PlayerLeft { id, name } => {
                     if Some(id) != my_id {
-                        self.push_notice(format!("{name} SE HA DESCONECTADO"));
+                        self.push_notice(format!("{name} se ha desconectado"));
+                    }
+                }
+                ServerMsg::MeleeSwing { attacker } => {
+                    if Some(attacker) != my_id {
+                        self.remote_melee.insert(attacker, 1.0);
                     }
                 }
                 ServerMsg::MeleeHit {
@@ -2488,6 +2770,7 @@ impl App {
                     target,
                     dmg,
                     zone,
+                    knockback,
                 } => {
                     if Some(attacker) == my_id {
                         // Pequeño golpe de cámara al acertar; el daño real
@@ -2496,10 +2779,15 @@ impl App {
                         self.shake_timer = self.shake_timer.max(0.12);
                     }
                     if Some(target) == my_id {
-                        // Golpe recibido: parpadeo del HUD y sacudida.
+                        // Golpe recibido: parpadeo del HUD, sacudida y
+                        // predicción local del retroceso. La posición sigue
+                        // siendo del servidor; esto solo suaviza la respuesta.
                         self.melee_flash = 0.35;
                         self.shake_timer = self.shake_timer.max(0.25);
                         self.camera_shake = self.camera_shake.max(0.25);
+                        if !self.dead {
+                            self.player.apply_knockback(knockback);
+                        }
                     }
                     log::debug!(
                         "melee: atacante={} objetivo={} daño={} zona={}",
@@ -2528,42 +2816,59 @@ impl App {
         let ids: Vec<u32> = self.remote_players.iter().map(|p| p.id).collect();
         self.remote_poses.retain(|id, _| ids.contains(id));
 
-        let k = 1.0 - (-22.0 * dt.clamp(0.0, 0.1)).exp();
-        let yaw_k = 1.0 - (-18.0 * dt.clamp(0.0, 0.1)).exp();
+        let dt = dt.clamp(0.0, 0.1);
+        let k = 1.0 - (-22.0 * dt).exp();
+        let yaw_k = 1.0 - (-18.0 * dt).exp();
+        let pose_k = (dt * 12.0).clamp(0.0, 1.0);
+        let anim_k = 1.0 - (-10.0 * dt).exp();
+        let body_k = 1.0 - (-12.0 * dt).exp();
         for p in &self.remote_players {
             let speed = Vec3::new(p.vel.x, 0.0, p.vel.z).length();
             let target_crouch = if p.movement.sneaking() { 1.0 } else { 0.0 };
             let target_slide = if p.movement.sliding() { 1.0 } else { 0.0 };
             let target_death = if p.health <= 0.0 { 1.0 } else { 0.0 };
-            let pose_k = (dt * 12.0).clamp(0.0, 1.0);
+            let target_walk = remote_walk_target(p);
+            let (target_forward, target_side) = movement_axes(p.move_dir, p.yaw);
             if let Some(pose) = self.remote_poses.get_mut(&p.id) {
                 if (p.pos - pose.pos).length() > 6.0 {
                     // Respawn/teleport: no se interpola a través del mapa.
                     pose.pos = p.pos;
                     pose.yaw = p.yaw;
+                    pose.body_yaw = p.yaw;
                 } else {
                     pose.pos += (p.pos - pose.pos) * k;
                     pose.yaw = wrap_yaw(pose.yaw + wrap_yaw(p.yaw - pose.yaw) * yaw_k);
                 }
+                pose.walk_amount += (target_walk - pose.walk_amount) * anim_k;
+                pose.move_forward += (target_forward - pose.move_forward) * anim_k;
+                pose.move_side += (target_side - pose.move_side) * anim_k;
+                let body_target =
+                    body_target_yaw(pose.yaw, Vec3::new(p.vel.x, 0.0, p.vel.z), speed);
+                pose.body_yaw =
+                    wrap_yaw(pose.body_yaw + wrap_yaw(body_target - pose.body_yaw) * body_k);
                 pose.crouch += (target_crouch - pose.crouch) * pose_k;
                 pose.slide += (target_slide - pose.slide) * pose_k;
                 pose.death += (target_death - pose.death) * pose_k;
-                if speed > 0.1 {
+                if speed > 0.05 && p.movement.on_ground() {
                     pose.walk_phase = (pose.walk_phase + speed * dt * 1.9) % std::f32::consts::TAU;
                 }
-            } else {
-                self.remote_poses.insert(
-                    p.id,
-                    RemotePose {
-                        pos: p.pos,
-                        yaw: p.yaw,
-                        walk_phase: 0.0,
-                        crouch: target_crouch,
-                        slide: target_slide,
-                        death: target_death,
-                    },
-                );
             }
+        }
+    }
+
+    /// Empuja los ragdolls cercanos por la onda expansiva. `include_local`
+    /// evita duplicar el impulso cuando la explosión acaba de crear el ragdoll
+    /// local con su propio `DeathInfo`.
+    fn apply_explosion_impulse(&mut self, pos: Vec3, include_local: bool) {
+        let radius = Grenade::EXPLOSION_RADIUS;
+        let strength = 7.0;
+        if include_local {
+            if let Some(ragdoll) = &mut self.local_ragdoll {
+                ragdoll.apply_radial_impulse(pos, radius, strength);
+            }
+        }
+        for ragdoll in self.remote_ragdolls.values_mut() {
+            ragdoll.apply_radial_impulse(pos, radius, strength);
         }
     }
 
@@ -2633,6 +2938,8 @@ impl App {
         self.body_yaw = 0.0;
         self.walk_phase = 0.0;
         self.walk_amount = 0.0;
+        self.move_forward = 0.0;
+        self.move_side = 0.0;
         self.slide_amount = 0.0;
         self.sprint_latched = false;
         self.cam_y_smooth = None;
@@ -2722,20 +3029,56 @@ impl App {
         }
     }
 
+    /// Punto del mundo que queda bajo el centro de la pantalla. Se lanza desde
+    /// la cámara contra el escenario y las cajas de los jugadores visibles.
+    /// En tercera persona la cámara está detrás del jugador, así que este punto
+    /// es el que hay que usar para que la mira y el golpe coincidan.
+    fn crosshair_point(&self, max_distance: f32) -> Vec3 {
+        let origin = self.camera.position;
+        let dir = self.camera.forward();
+        let mut distance = max_distance.max(0.01);
+
+        // Un impacto casi nulo significa que la cámara está dentro de una
+        // pared; no sirve como punto de mira y se conserva la distancia
+        // máxima (la dirección sigue siendo la de la cámara).
+        if let Some(hit) = self.world.raycast(origin, dir, distance) {
+            if hit > 0.1 {
+                distance = hit;
+            }
+        }
+        for p in &self.remote_players {
+            if p.health <= 0.0 {
+                continue;
+            }
+            // Se usan las poses suavizadas: son las que el jugador ve.
+            let (feet, yaw) = self
+                .remote_poses
+                .get(&p.id)
+                .map(|pose| (pose.pos, pose.yaw))
+                .unwrap_or((p.pos, p.yaw));
+            if let Some(hit) = raycast_player(feet, yaw, p.eye_height, origin, dir, distance) {
+                if hit.distance > 0.01 {
+                    distance = hit.distance;
+                }
+            }
+        }
+
+        origin + dir * distance
+    }
+
     /// Origen y dirección del rayo de puntería. En primera persona coincide
-    /// con la cámara; en tercera usa la dirección cámara → cabeza, que es
-    /// justo el centro de la pantalla. Así el melee y la mira coinciden.
+    /// con la cámara y en tercera nace en el ojo y pasa por el punto bajo la
+    /// mira: así el melee y los disparos alcanzan lo que se ve en el centro.
     fn aim_ray(&self) -> (Vec3, Vec3) {
         let origin = self.player.eye_position();
-        if self.view_mode.is_first_person() {
+        // La vista "cara" mira al jugador desde delante: se ataca hacia donde
+        // él mira de verdad, no hacia la cámara.
+        if self.view_mode.is_first_person() || self.view_mode.is_reverse() {
             return (origin, self.camera.forward());
         }
-        let dir = (origin - self.camera.position).normalize_or_zero();
-        if dir.length_squared() < 0.5 {
-            (origin, self.camera.forward())
-        } else {
-            (origin, dir)
-        }
+        let forward = self.camera.forward();
+        let point = self.crosshair_point(AIM_MAX_DISTANCE);
+        (origin, aim_direction(origin, point, forward))
     }
 
     fn do_melee(&mut self) {
@@ -2790,6 +3133,33 @@ impl App {
                     log::warn!("no se pudo aplicar el modo de pantalla: {err}");
                     // Revertir el ajuste para que no se reintente cada frame.
                     self.settings.fullscreen = self.applied_fullscreen;
+                }
+            }
+        }
+    }
+
+    /// Sincroniza VSync con la superficie. Si el driver lo rechaza, el ajuste
+    /// se revierte y se informa por log; no se reintenta cada frame.
+    fn apply_vsync_setting(&mut self) {
+        if self.settings.vsync == self.applied_vsync {
+            return;
+        }
+        if let Some(gl_window) = &self.gl_window {
+            match gl_window.set_vsync(self.settings.vsync) {
+                Ok(()) => {
+                    self.applied_vsync = self.settings.vsync;
+                    log::info!(
+                        "vsync: {}",
+                        if self.settings.vsync {
+                            "activado"
+                        } else {
+                            "desactivado"
+                        }
+                    );
+                }
+                Err(err) => {
+                    log::warn!("no se pudo cambiar vsync: {err}");
+                    self.settings.vsync = self.applied_vsync;
                 }
             }
         }
@@ -2893,6 +3263,7 @@ impl App {
         }
         self.music.apply(&self.settings);
         self.apply_fullscreen_setting();
+        self.apply_vsync_setting();
         self.net_health_grace = (self.net_health_grace - frame_dt).max(0.0);
 
         // Modo cine: la mano baja/entra suavemente y el HUD se oculta cuando
@@ -2910,16 +3281,34 @@ impl App {
         self.notices.retain(|notice| notice.1 > 0.0);
         self.stats.update(frame_dt, info.tick);
         self.stats.ping_ms = self.net.as_ref().map(|n| n.ping_ms()).unwrap_or(0);
-        self.stats.connection = match &self.net {
-            Some(net) if net.id().is_some() => ConnectionStatus::Connected,
-            Some(net) if net.elapsed() < std::time::Duration::from_secs(4) => {
-                ConnectionStatus::Connecting
+        self.stats.reconnect_attempt = self.net.as_ref().map(|n| n.attempts()).unwrap_or(0);
+        self.stats.connection = if self.disconnecting_timer > 0.0 {
+            ConnectionStatus::Disconnecting
+        } else {
+            match &self.net {
+                Some(net) if net.id().is_some() => ConnectionStatus::Connected,
+                Some(net) if net.was_connected() => ConnectionStatus::Reconnecting,
+                Some(net) if net.elapsed() < std::time::Duration::from_secs(4) => {
+                    ConnectionStatus::Connecting
+                }
+                Some(_) => ConnectionStatus::Lost,
+                None if self.find_error.is_some() => ConnectionStatus::Error,
+                None => ConnectionStatus::Offline,
             }
-            Some(_) => ConnectionStatus::Lost,
-            None if self.find_error.is_some() => ConnectionStatus::Error,
-            None => ConnectionStatus::Offline,
         };
         self.menu_cooldown = (self.menu_cooldown - frame_dt).max(0.0);
+        self.system_timer -= frame_dt;
+        if self.system_timer <= 0.0 {
+            self.system_stats.refresh();
+            self.system_timer = 1.0;
+        }
+        if self.disconnecting_timer > 0.0 {
+            self.disconnecting_timer = (self.disconnecting_timer - frame_dt).max(0.0);
+            if self.disconnecting_timer == 0.0 {
+                self.finish_disconnect();
+                return;
+            }
+        }
 
         if self.app_state == AppState::Loading {
             self.loading_timer += frame_dt;
@@ -3102,6 +3491,7 @@ impl App {
                 }
             }
             for pos in explosions {
+                let was_dead = self.dead;
                 self.explosion_flash = 1.0;
                 self.shake_timer = 0.5;
                 self.camera_shake = 0.5;
@@ -3134,12 +3524,22 @@ impl App {
                         }
                     }
                 }
+                // El impulso es puramente visual y puede aplicarse en la
+                // explosión predicha: si el evento del servidor llega después,
+                // `first` ya será falso y no se duplica. Si el servidor se
+                // adelanta, su evento aplica el impulso y la granada local deja
+                // de simularse en el mismo tick.
+                self.apply_explosion_impulse(pos, was_dead);
             }
             self.grenades.retain(|g| !(g.exploded && g.flash <= 0.0));
         }
         self.melee_flash = (self.melee_flash - frame_dt * 3.2).max(0.0);
         self.melee_cooldown = (self.melee_cooldown - frame_dt).max(0.0);
         self.melee_anim = (self.melee_anim - frame_dt / 0.40).max(0.0);
+        for timer in self.remote_melee.values_mut() {
+            *timer = (*timer - frame_dt / 0.40).max(0.0);
+        }
+        self.remote_melee.retain(|_, timer| *timer > 0.0);
         self.explosion_flash = (self.explosion_flash - frame_dt * 2.0).max(0.0);
 
         let speed = self.player.horizontal_speed();
@@ -3154,6 +3554,17 @@ impl App {
             // balanceo gana amplitud y pierde frecuencia.
             self.walk_phase = (self.walk_phase + speed * frame_dt * 1.9) % std::f32::consts::TAU;
         }
+        // Dirección relativa a la mirada para el balanceo de piernas y brazos.
+        // Se suaviza para que el cambio de adelante a atrás no invierta la pose
+        // de golpe.
+        let wish = input.wish_dir();
+        let cam_forward = look_dir(self.camera.yaw, 0.0);
+        let cam_right = cam_forward.cross(Vec3::Y);
+        let target_forward = wish.dot(cam_forward).clamp(-1.0, 1.0);
+        let target_side = wish.dot(cam_right).clamp(-1.0, 1.0);
+        let move_k = 1.0 - (-12.0 * frame_dt).exp();
+        self.move_forward += (target_forward - self.move_forward) * move_k;
+        self.move_side += (target_side - self.move_side) * move_k;
         let sprinting = speed > WALK_SPEED * 1.08 && self.player.on_ground && !self.player.sneaking;
         let target_fov = self.settings.fov + if sprinting { 5.0 } else { 0.0 };
         self.camera.fov_y_deg +=
@@ -3218,7 +3629,6 @@ impl App {
             }
         } else {
             self.camera.roll = 0.0;
-            let forward = self.camera.forward();
             match self.view_mode {
                 ViewMode::FirstPerson => {
                     let smooth_y = match self.cam_y_smooth {
@@ -3227,7 +3637,7 @@ impl App {
                     };
                     self.cam_y_smooth = Some(smooth_y);
                     let eye_smooth = Vec3::new(eye.x, smooth_y, eye.z);
-                    let right = Vec3::new(-forward.z, 0.0, forward.x).normalize_or_zero();
+                    let right = camera_right(self.camera.yaw);
                     let bob = right * (self.walk_phase.sin() * 0.035 * self.walk_amount)
                         + Vec3::Y
                             * (-(self.walk_phase * 2.0).sin().abs() * 0.05 * self.walk_amount);
@@ -3238,23 +3648,9 @@ impl App {
                     self.camera.position =
                         eye_smooth + bob + Vec3::Y * breathe - Vec3::Y * (0.1 * self.slide_amount);
                 }
-                ViewMode::ThirdPersonClassic => {
-                    let mut position = eye - forward * THIRD_PERSON_DISTANCE + Vec3::Y * 0.35;
-                    position.y = position.y.max(0.3);
-                    self.camera.position = position;
-                }
-                ViewMode::ThirdPersonOverShoulder => {
-                    let right = Vec3::new(-forward.z, 0.0, forward.x).normalize_or_zero();
-                    let mut position =
-                        eye - forward * (THIRD_PERSON_DISTANCE * 0.6) + right * 0.7 + Vec3::Y * 0.5;
-                    position.y = position.y.max(0.3);
-                    self.camera.position = position;
-                }
-                ViewMode::ThirdPersonFace => {
-                    let forward = self.camera.forward();
-                    let mut position = eye + forward * THIRD_PERSON_DISTANCE + Vec3::Y * 0.3;
-                    position.y = position.y.max(0.3);
-                    self.camera.position = position;
+                mode => {
+                    self.camera.position =
+                        third_person_camera(mode, eye, self.camera.yaw, self.camera.pitch);
                 }
             }
         }
@@ -3288,6 +3684,8 @@ impl App {
             pitch_deg: self.camera.pitch,
             walk_phase: self.walk_phase,
             walk_amount: self.walk_amount,
+            move_forward: self.move_forward,
+            move_side: self.move_side,
             crouch,
             slide: self.slide_amount,
             // En primera persona la mano sigue dibujándose durante el
@@ -3327,9 +3725,10 @@ impl App {
         if !self.dead && self.view_mode.is_reverse() {
             self.camera.yaw = wrap_yaw(self.camera.yaw + 180.0);
         }
-        // En tercera persona la mira apunta a la cabeza del jugador (igual que
-        // la vista "cara"), sin seguir el pitch de la cabeza.
-        if !self.dead && !self.view_mode.is_first_person() {
+        // Solo la vista "cara" encuadra la cabeza del jugador. En tercera
+        // persona normal la cámara mantiene la mirada del ratón para que el
+        // centro de la pantalla sea siempre la dirección de apuntado.
+        if !self.dead && self.view_mode.is_reverse() {
             let to_head = eye - self.camera.position;
             let horiz = (to_head.x * to_head.x + to_head.z * to_head.z).sqrt();
             self.camera.pitch = to_head.y.atan2(horiz).to_degrees();
@@ -3337,11 +3736,14 @@ impl App {
 
         let show_scoreboard =
             self.input.is_down(KeyCode::Tab) && !self.map_open && self.cinematic_amount < 0.05;
-        let grenade_positions: Vec<glam::Vec3> = self
+        let grenade_visuals: Vec<crate::render::GrenadeVisual> = self
             .grenades
             .iter()
             .filter(|g| !g.exploded)
-            .map(|g| g.pos)
+            .map(|g| crate::render::GrenadeVisual {
+                pos: g.pos,
+                rot: g.rot,
+            })
             .collect();
         let remote_views: Vec<PlayerView> = self
             .remote_players
@@ -3350,31 +3752,26 @@ impl App {
                 let pose = self.remote_poses.get(&p.id).copied().unwrap_or(RemotePose {
                     pos: p.pos,
                     yaw: p.yaw,
+                    body_yaw: p.yaw,
                     walk_phase: 0.0,
+                    walk_amount: remote_walk_target(p),
+                    move_forward: movement_axes(p.move_dir, p.yaw).0,
+                    move_side: movement_axes(p.move_dir, p.yaw).1,
                     crouch: if p.movement.sneaking() { 1.0 } else { 0.0 },
                     slide: if p.movement.sliding() { 1.0 } else { 0.0 },
                     death: if p.health <= 0.0 { 1.0 } else { 0.0 },
                 });
                 // El estado de movimiento viene explícito del servidor: los
                 // flags evitan deducir el slide o el agachado de la velocidad.
-                let speed = Vec3::new(p.vel.x, 0.0, p.vel.z).length();
-                let walk_amount = if p.movement.moving() && p.movement.on_ground() {
-                    let base = (speed / WALK_SPEED).clamp(0.0, 1.0);
-                    if p.movement.sprinting() {
-                        base.max(1.2)
-                    } else {
-                        base
-                    }
-                } else {
-                    0.0
-                };
                 PlayerView {
                     feet: pose.pos,
                     yaw_deg: pose.yaw,
-                    body_yaw_deg: pose.yaw,
+                    body_yaw_deg: pose.body_yaw,
                     pitch_deg: p.pitch,
                     walk_phase: pose.walk_phase,
-                    walk_amount,
+                    walk_amount: pose.walk_amount,
+                    move_forward: pose.move_forward,
+                    move_side: pose.move_side,
                     crouch: pose.crouch,
                     slide: pose.slide,
                     first_person: false,
@@ -3383,7 +3780,7 @@ impl App {
                     } else {
                         (p.vel.y / 6.0).clamp(-1.0, 1.0)
                     },
-                    melee: 0.0,
+                    melee: self.remote_melee.get(&p.id).copied().unwrap_or(0.0),
                     health: p.health,
                     death: pose.death,
                     ragdoll: self
@@ -3417,6 +3814,33 @@ impl App {
                 look_dir(render_camera.yaw, render_camera.pitch) * mod_camera.dist;
         }
         renderer.preview_pose = self.mod_pose;
+        // El panel F3 solo se construye cuando está abierto; si el driver no
+        // expone la GPU, `gpu_percent` queda en None y se muestra «GPU N/D».
+        let debug_info = self.show_debug.then(|| DebugInfo {
+            pos: self.player.position,
+            mem_used_gb: self.system_stats.mem_used_gb,
+            mem_total_gb: self.system_stats.mem_total_gb,
+            cpu_percent: self.system_stats.cpu_percent,
+            gpu_percent: self.system_stats.gpu_percent,
+            gpu_name: self.system_stats.gpu_name.clone(),
+            os: self.system_stats.os.clone(),
+            arch: self.system_stats.arch.clone(),
+            opengl_version: self
+                .gl_info
+                .as_ref()
+                .map(|info| info.version.clone())
+                .unwrap_or_default(),
+            opengl_renderer: self
+                .gl_info
+                .as_ref()
+                .map(|info| info.renderer.clone())
+                .unwrap_or_default(),
+            opengl_vendor: self
+                .gl_info
+                .as_ref()
+                .map(|info| info.vendor.clone())
+                .unwrap_or_default(),
+        });
         renderer.frame_with_combat(
             &gl_window.gl,
             width,
@@ -3428,7 +3852,7 @@ impl App {
             show_scoreboard,
             &self.settings,
             self.server_mode,
-            &grenade_positions,
+            &grenade_visuals,
             self.melee_flash,
             self.melee_anim,
             self.explosion_flash,
@@ -3438,6 +3862,7 @@ impl App {
             self.map_open,
             self.view_mode.is_reverse(),
             &self.notices,
+            debug_info.as_ref(),
         );
 
         if self.dead && self.cinematic_amount < 0.05 {
@@ -3535,25 +3960,13 @@ impl App {
                     self.settings_return_pause = true;
                 }
                 MenuAction::Back | MenuAction::Quit => {
-                    self.app_state = AppState::Menu;
-                    self.menu_screen = MenuScreen::Main;
+                    // Un único camino de salida: envía `Disconnect`, deja
+                    // «Desconectando...» en el HUD y, al terminar el margen,
+                    // limpia todo y vuelve al menú. Antes esta rama soltaba
+                    // el NetClient en el acto y no mostraba el estado.
+                    self.request_disconnect();
+                    self.app_state = AppState::Paused;
                     self.settings_return_pause = false;
-                    // Desconectar de verdad: antes el NetClient seguía vivo y
-                    // enviando/recibiendo tras volver al menú.
-                    self.net = None;
-                    self.net_players.clear();
-                    self.remote_players.clear();
-                    self.remote_poses.clear();
-                    self.remote_ragdolls.clear();
-                    self.notices.clear();
-                    self.grenades.clear();
-                    self.map_open = false;
-                    self.cinematic = false;
-                    self.cinematic_amount = 0.0;
-                    self.net_aligned = false;
-                    self.net_generation = 0;
-                    self.assigned_name = None;
-                    self.net_needs_realign = false;
                 }
                 _ => {}
             }
@@ -3566,6 +3979,42 @@ impl App {
         if close_map_after {
             self.close_map();
         }
+    }
+}
+
+/// Derecha de la cámara a partir solo de la guiñada. No se usa la dirección
+/// completa porque al mirar casi recto arriba o abajo su componente horizontal
+/// se vuelve diminuta y cambia de signo en el límite: el hombro saltaría al
+/// otro lado y el balanceo de la mano desaparecería.
+fn camera_right(yaw_deg: f32) -> Vec3 {
+    look_dir(yaw_deg, 0.0).cross(Vec3::Y)
+}
+
+/// Posición de la cámara de tercera persona para una vista. Se calcula en un
+/// solo sitio para poder comprobar que no hay saltos al llegar a la vertical.
+fn third_person_camera(view: ViewMode, eye: Vec3, yaw_deg: f32, pitch_deg: f32) -> Vec3 {
+    let forward = look_dir(yaw_deg, pitch_deg);
+    let position = match view {
+        ViewMode::ThirdPersonClassic => eye - forward * THIRD_PERSON_DISTANCE + Vec3::Y * 0.35,
+        ViewMode::ThirdPersonOverShoulder => {
+            eye - forward * (THIRD_PERSON_DISTANCE * 0.6)
+                + camera_right(yaw_deg) * 0.7
+                + Vec3::Y * 0.5
+        }
+        ViewMode::ThirdPersonFace => eye + forward * THIRD_PERSON_DISTANCE + Vec3::Y * 0.3,
+        ViewMode::FirstPerson => eye,
+    };
+    Vec3::new(position.x, position.y.max(0.3), position.z)
+}
+
+/// Dirección desde el ojo hasta el punto bajo la mira. Si el punto coincide
+/// con el ojo (dato degenerado), se conserva la dirección de la cámara.
+fn aim_direction(eye: Vec3, point: Vec3, forward: Vec3) -> Vec3 {
+    let dir = (point - eye).normalize_or_zero();
+    if dir.length_squared() < 0.5 {
+        forward
+    } else {
+        dir
     }
 }
 
@@ -3596,6 +4045,11 @@ fn cycle_voice_device(devices: &[crate::voice::VoiceDevice], current: &str, delt
 impl Drop for App {
     fn drop(&mut self) {
         self.music.stop();
+        // Si la ventana se cierra por otra vía, la desconexión limpia sigue
+        // enviándose antes de matar el servidor local.
+        if let Some(net) = self.net.take() {
+            net.disconnect();
+        }
         self.shutdown_server();
     }
 }
@@ -3606,7 +4060,13 @@ impl ApplicationHandler for App {
             return;
         }
 
-        let gl_window = match GlWindow::new(event_loop, WINDOW_TITLE, WINDOW_WIDTH, WINDOW_HEIGHT) {
+        let gl_window = match GlWindow::new(
+            event_loop,
+            WINDOW_TITLE,
+            WINDOW_WIDTH,
+            WINDOW_HEIGHT,
+            self.settings.vsync,
+        ) {
             Ok(gl_window) => gl_window,
             Err(err) => {
                 self.graphics_failure(event_loop, &err);
@@ -3631,6 +4091,7 @@ impl ApplicationHandler for App {
         if info.software_hint() {
             log::info!("renderizador software detectado");
         }
+        self.gl_info = Some(info.clone());
 
         let loader::LoadedSkin {
             skin,
@@ -3673,6 +4134,7 @@ impl ApplicationHandler for App {
             }
         }
         self.applied_fullscreen = self.settings.fullscreen;
+        self.applied_vsync = self.settings.vsync;
 
         self.gl_window = Some(gl_window);
         self.renderer = Some(renderer);
@@ -3688,6 +4150,12 @@ impl ApplicationHandler for App {
         match event {
             WindowEvent::CloseRequested => {
                 log::info!("cerrando");
+                // Aviso limpio al servidor para que elimine la sesión al
+                // instante, sin esperar el timeout, y apague si éramos host.
+                if let Some(net) = self.net.take() {
+                    net.disconnect();
+                }
+                self.shutdown_server();
                 event_loop.exit();
             }
             WindowEvent::Resized(size) => {
@@ -3829,6 +4297,65 @@ impl ApplicationHandler for App {
     fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
         if let Some(gl_window) = &self.gl_window {
             gl_window.window.request_redraw();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sf_common::tuning::MELEE_RANGE;
+
+    /// La cámara al hombro está a la derecha del ojo. Un rayo que sale de la
+    /// cámara y pasa por el centro de la pantalla no sale del ojo: hay que
+    /// converger en el punto de impacto para que el golpe alcance al objetivo
+    /// que se ve bajo la mira.
+    #[test]
+    fn la_mira_al_hombro_converge_en_el_objetivo() {
+        let eye = Vec3::new(0.0, 1.6, 8.0);
+        let camera = Vec3::new(0.7, 2.1, 10.04);
+        let feet = Vec3::new(0.7, 0.0, 6.0);
+        let forward = (Vec3::new(0.7, 1.0, 6.0) - camera).normalize();
+
+        let seen = raycast_player(feet, 0.0, PLAYER_EYE_HEIGHT, camera, forward, 20.0)
+            .expect("la cámara ve al jugador en el centro");
+        let point = camera + forward * seen.distance;
+        let dir = aim_direction(eye, point, forward);
+        let hit = raycast_player(feet, 0.0, PLAYER_EYE_HEIGHT, eye, dir, MELEE_RANGE)
+            .expect("el rayo desde el ojo alcanza al mismo jugador");
+        assert_eq!(hit.zone, seen.zone);
+    }
+
+    /// Antes se usaba la dirección cámara → cabeza; con la cámara al hombro
+    /// esa dirección pasa a la izquierda del objetivo que se ve centrado.
+    #[test]
+    fn la_direccion_camara_cabeza_falla_al_hombro() {
+        let eye = Vec3::new(0.0, 1.6, 8.0);
+        let camera = Vec3::new(0.7, 2.1, 10.04);
+        let feet = Vec3::new(0.7, 0.0, 6.0);
+        let old_dir = (eye - camera).normalize();
+        assert!(
+            raycast_player(feet, 0.0, PLAYER_EYE_HEIGHT, eye, old_dir, MELEE_RANGE).is_none(),
+            "la dirección antigua no debe alcanzar al objetivo centrado"
+        );
+    }
+
+    /// Al llegar al límite vertical, la componente horizontal de la mirada se
+    /// hace diminuta y cambiaba de signo. La cámara al hombro debe conservar
+    /// su desplazamiento lateral y no saltar al otro lado.
+    #[test]
+    fn la_camara_al_hombro_no_salta_en_la_vertical() {
+        let eye = Vec3::new(1.0, 1.6, 2.0);
+        for yaw in [0.0, 37.0, -120.0, 179.0] {
+            for (near, exact) in [(89.99, 90.0), (-89.99, -90.0)] {
+                let before = third_person_camera(ViewMode::ThirdPersonOverShoulder, eye, yaw, near);
+                let at_pole =
+                    third_person_camera(ViewMode::ThirdPersonOverShoulder, eye, yaw, exact);
+                assert!(
+                    (before - at_pole).length() < 0.01,
+                    "yaw {yaw}, pitch {near}→{exact}: {before:?} → {at_pole:?}"
+                );
+            }
         }
     }
 }

@@ -13,7 +13,7 @@ use std::process::Command;
 /// Marca que impide entrar en un bucle de relanzamientos si el modo software
 /// tampoco cumple los requisitos.
 pub const SOFTWARE_RENDER_ENV: &str = "SF_SOFTWARE_RENDER";
-pub const SOFTWARE_BUTTON: &str = "Ejecutar por Software";
+pub const SOFTWARE_BUTTON: &str = "Ejecutar por software";
 pub const CLOSE_BUTTON: &str = "Cerrar";
 pub const GRAPHICS_MESSAGE: &str = "No cumple con los requisitos minimos graficos de OpenGL para poder ejecutar este juego correctamente, si quiere de todas maneras ejecutarlo, lo podra hacer mediante software.";
 
@@ -134,7 +134,7 @@ mod tests {
             GRAPHICS_MESSAGE,
             "No cumple con los requisitos minimos graficos de OpenGL para poder ejecutar este juego correctamente, si quiere de todas maneras ejecutarlo, lo podra hacer mediante software."
         );
-        assert_eq!(SOFTWARE_BUTTON, "Ejecutar por Software");
+        assert_eq!(SOFTWARE_BUTTON, "Ejecutar por software");
         assert_eq!(CLOSE_BUTTON, "Cerrar");
     }
 }

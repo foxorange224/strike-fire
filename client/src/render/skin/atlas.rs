@@ -55,6 +55,10 @@ const SHADE_Z: f32 = 0.90;
 
 /// Articulación del rig del jugador a la que se puede anclar una parte del
 /// modelo custom.
+/// Articulaciones del rig de las pieles custom. Son las mismas seis que usa
+/// el modelo procedural y **no incluyen cuello**: la cabeza se une al torso
+/// directamente, como en Minecraft. Las futuras pieles PNG de Minecraft
+/// reutilizarán estas articulaciones sin añadir geometría de cuello.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RigJoint {
     Body,
@@ -78,6 +82,15 @@ impl RigJoint {
     }
 }
 
+/// Variante de un rango según el estado de parpadeo. Los rangos que no son
+/// ojos se dibujan siempre; los de ojos alternan entre abierto y cerrado.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlinkFrame {
+    Always,
+    Open,
+    Closed,
+}
+
 /// Rango de vértices de una parte del modelo, con su matriz jerárquica y la
 /// cadena de articulaciones que la animan.
 pub struct CustomRange {
@@ -88,9 +101,8 @@ pub struct CustomRange {
     pub hierarchy: Mat4,
     /// Articulaciones desde la raíz hasta la más cercana a esta parte.
     pub rig: Vec<RigJoint>,
-    /// Centro del rango en espacio normalizado si la textura es de ojos. El
-    /// renderer lo usa para comprimir los párpados al parpadear.
-    pub blink_center: Option<Vec3>,
+    /// Variante de textura de ojos que representa este rango.
+    pub blink: BlinkFrame,
 }
 
 /// Información del brazo derecho para el viewmodel en primera persona.
@@ -100,8 +112,10 @@ pub struct HandModel {
     pub hierarchy: Mat4,
     /// Centro de la base de la pata, en espacio normalizado del modelo.
     pub paw: Vec3,
-    /// Eje del brazo de hombro a pata, en espacio normalizado del modelo.
-    pub axis: Vec3,
+    /// Anchura y profundidad medias del brazo, en espacio normalizado. El
+    /// viewmodel las usa para igualar la sección de la mano predeterminada.
+    pub width: f32,
+    pub depth: f32,
 }
 
 /// Resultado de `generate_geometry`.
@@ -250,10 +264,32 @@ fn is_eye_texture(name: &str) -> bool {
     name.contains("ojo") || name.contains("eye")
 }
 
+/// ¿Es la textura de ojos abiertos, es decir, la que puede tener una variante
+/// cerrada? Se excluyen las variantes para no encadenar parpadeos.
+fn is_open_eye_texture(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    is_eye_texture(&name) && !name.contains("cerrad") && !name.contains("pestane")
+}
+
+/// Busca la variante cerrada de una textura de ojos. El convenio es añadir
+/// `_cerrado` antes de la extensión: `ojos.png` → `ojos_cerrado.png`.
+fn closed_eye_texture<'a>(atlas: &'a Atlas, name: &str) -> Option<&'a AtlasTexture> {
+    if !is_open_eye_texture(name) {
+        return None;
+    }
+    let path = std::path::Path::new(name);
+    let stem = path.file_stem()?.to_string_lossy();
+    let extension = path.extension().map(|ext| ext.to_string_lossy());
+    let candidate = match extension {
+        Some(ext) if !ext.is_empty() => format!("{stem}_cerrado.{ext}"),
+        _ => format!("{stem}_cerrado"),
+    };
+    find_texture(atlas, &candidate)
+}
+
 /// Calcula el eje principal de un conjunto de puntos (iteración de potencia)
-/// y el centro del extremo más cercano a la base de la pata. Devuelve el eje
-/// orientado de hombro a pata y el centro de la pata.
-fn hand_axis_and_paw(points: &[Vec3], paw_hint: Vec3) -> (Vec3, Vec3) {
+/// y devuelve el centro del extremo más cercano a la base de la pata.
+fn hand_paw(points: &[Vec3], paw_hint: Vec3) -> Vec3 {
     let center = points.iter().copied().sum::<Vec3>() / points.len() as f32;
     let mut axis = Vec3::new(1.0, 0.3, 0.2).normalize();
     for _ in 0..32 {
@@ -295,9 +331,31 @@ fn hand_axis_and_paw(points: &[Vec3], paw_hint: Vec3) -> (Vec3, Vec3) {
     let lo_center = lo_sum / lo_count.max(1) as f32;
     let hi_center = hi_sum / hi_count.max(1) as f32;
     if lo_center.distance_squared(paw_hint) <= hi_center.distance_squared(paw_hint) {
-        (-axis, lo_center)
+        lo_center
     } else {
-        (axis, hi_center)
+        hi_center
+    }
+}
+
+/// Añade un rango si la parte ha generado vértices. Se usa para separar la
+/// geometría normal de las variantes de ojos abiertos/cerrados.
+fn push_custom_range(
+    ranges: &mut Vec<CustomRange>,
+    vertex_count: usize,
+    first: usize,
+    hierarchy: Mat4,
+    rig: &[RigJoint],
+    blink: BlinkFrame,
+) {
+    let count = vertex_count.saturating_sub(first);
+    if count > 0 {
+        ranges.push(CustomRange {
+            first,
+            count,
+            hierarchy,
+            rig: rig.to_vec(),
+            blink,
+        });
     }
 }
 
@@ -529,56 +587,125 @@ pub fn generate_geometry(model: &Mimodel, atlas: &Atlas) -> Result<GeometryResul
         }
 
         let part_texture = part.texture.as_deref().unwrap_or(parent_texture);
-        let first = vertices.len();
-        let mut blink = false;
+        let part_first = vertices.len();
+        // Los ojos con variante cerrada se emiten dos veces: un rango con la
+        // textura abierta y otro con la cerrada. El renderer dibuja uno u otro
+        // según `mod_pose.blink`, sin tocar la geometría.
+        let mut range_first = vertices.len();
+        let mut range_blink = BlinkFrame::Always;
+        let mut range_active = false;
         for shape in &part.shapes {
             let tex = resolve_texture(shape, part_texture, model, atlas);
-            blink |= is_eye_texture(&tex.name);
-            push_shape_vertices(shape, tex, atlas, vertices)?;
-        }
-        blink |= is_eye_texture(part_texture);
-        let count = vertices.len() - first;
-
-        if count > 0 {
-            let blink_center = if blink {
-                let matrix = normalize * info.hierarchy;
-                let mut sum = Vec3::ZERO;
-                for vertex in &vertices[first..first + count] {
-                    sum += matrix.transform_point3(Vec3::from_array(vertex.pos));
+            if let Some(closed) = closed_eye_texture(atlas, &tex.name) {
+                if range_active {
+                    push_custom_range(
+                        ranges,
+                        vertices.len(),
+                        range_first,
+                        info.hierarchy,
+                        &info.rig,
+                        range_blink,
+                    );
+                    range_active = false;
                 }
-                Some(sum / count as f32)
+                let open_first = vertices.len();
+                push_shape_vertices(shape, tex, atlas, vertices)?;
+                push_custom_range(
+                    ranges,
+                    vertices.len(),
+                    open_first,
+                    info.hierarchy,
+                    &info.rig,
+                    BlinkFrame::Open,
+                );
+                let closed_first = vertices.len();
+                push_shape_vertices(shape, closed, atlas, vertices)?;
+                push_custom_range(
+                    ranges,
+                    vertices.len(),
+                    closed_first,
+                    info.hierarchy,
+                    &info.rig,
+                    BlinkFrame::Closed,
+                );
+                range_first = vertices.len();
             } else {
-                None
-            };
-            ranges.push(CustomRange {
-                first,
-                count,
-                hierarchy: info.hierarchy,
-                rig: info.rig.clone(),
-                blink_center,
-            });
-
-            if info.introduces == Some(RigJoint::RightArm) {
-                let mut mn = Vec3::splat(f32::INFINITY);
-                let mut mx = Vec3::splat(f32::NEG_INFINITY);
-                let m = normalize * info.hierarchy;
-                let mut points = Vec::with_capacity(count);
-                for v in &vertices[first..first + count] {
-                    let p = m.transform_point3(Vec3::from_array(v.pos));
-                    mn = mn.min(p);
-                    mx = mx.max(p);
-                    points.push(p);
+                if range_active && range_blink != BlinkFrame::Always {
+                    push_custom_range(
+                        ranges,
+                        vertices.len(),
+                        range_first,
+                        info.hierarchy,
+                        &info.rig,
+                        range_blink,
+                    );
+                    range_active = false;
                 }
-                let paw_hint = Vec3::new((mn.x + mx.x) * 0.5, mn.y, (mn.z + mx.z) * 0.5);
-                let (axis, paw) = hand_axis_and_paw(&points, paw_hint);
-                *hand = Some(HandModel {
-                    first,
-                    count,
-                    hierarchy: info.hierarchy,
-                    paw,
-                    axis,
-                });
+                if !range_active {
+                    range_first = vertices.len();
+                    range_blink = BlinkFrame::Always;
+                    range_active = true;
+                }
+                push_shape_vertices(shape, tex, atlas, vertices)?;
             }
+        }
+        if range_active {
+            push_custom_range(
+                ranges,
+                vertices.len(),
+                range_first,
+                info.hierarchy,
+                &info.rig,
+                range_blink,
+            );
+        }
+        let part_count = vertices.len() - part_first;
+
+        if part_count > 0 && info.introduces == Some(RigJoint::RightArm) {
+            let mut mn = Vec3::splat(f32::INFINITY);
+            let mut mx = Vec3::splat(f32::NEG_INFINITY);
+            let m = normalize * info.hierarchy;
+            let mut points = Vec::with_capacity(part_count);
+            for v in &vertices[part_first..part_first + part_count] {
+                let p = m.transform_point3(Vec3::from_array(v.pos));
+                mn = mn.min(p);
+                mx = mx.max(p);
+                points.push(p);
+            }
+            let paw_hint = Vec3::new((mn.x + mx.x) * 0.5, mn.y, (mn.z + mx.z) * 0.5);
+            let paw = hand_paw(&points, paw_hint);
+            let shoulder = m.transform_point3(Vec3::ZERO);
+            let axis = (paw - shoulder).normalize_or_zero();
+            let mut z_src = Vec3::NEG_Z - axis * axis.dot(Vec3::NEG_Z);
+            z_src = z_src.normalize_or_zero();
+            if z_src.length_squared() < 0.5 {
+                z_src = Vec3::Z;
+            }
+            let x_src = axis.cross(z_src).normalize_or_zero();
+            let x_src = if x_src.length_squared() < 0.5 {
+                Vec3::X
+            } else {
+                x_src
+            };
+            let (mut min_x, mut max_x) = (f32::INFINITY, f32::NEG_INFINITY);
+            let (mut min_z, mut max_z) = (f32::INFINITY, f32::NEG_INFINITY);
+            for p in &points {
+                let delta = *p - paw;
+                let x = delta.dot(x_src);
+                let z = delta.dot(z_src);
+                min_x = min_x.min(x);
+                max_x = max_x.max(x);
+                min_z = min_z.min(z);
+                max_z = max_z.max(z);
+            }
+            *hand = Some(HandModel {
+                first: part_first,
+                count: part_count,
+                hierarchy: info.hierarchy,
+                paw,
+                width: (max_x - min_x).max(1e-4),
+                depth: (max_z - min_z).max(1e-4),
+            });
         }
 
         let limb =
@@ -841,12 +968,17 @@ fn push_plane_vertices(
         ];
     }
 
+    // Boykisser es un modelo de cartulinas cruzadas: todas las piezas son
+    // planos. Sombear cada tarjeta según su normal hacía que las mejillas y
+    // el peto blancos destacaran como un halo despegado del cuerpo. Se usa un
+    // brillo único, el de las caras frontales, para que todas las tarjetas se
+    // integren con el blanco opaco del cuerpo.
     if !shape.hide_front.unwrap_or(false) {
         push_quad_uvs(
             vertices,
             [world[0], world[1], world[2], world[3]],
             &atlas_uvs,
-            1.0,
+            SHADE_Z,
         );
     }
     if !shape.hide_back.unwrap_or(false) {
@@ -854,7 +986,7 @@ fn push_plane_vertices(
             vertices,
             [world[2], world[1], world[0], world[3]],
             &[atlas_uvs[2], atlas_uvs[1], atlas_uvs[0], atlas_uvs[3]],
-            1.0,
+            SHADE_Z,
         );
     }
 }
@@ -972,6 +1104,7 @@ mod tests {
             128,
             &[
                 ("ojos.png", 24, 24),
+                ("ojos_cerrado.png", 24, 24),
                 ("boca.png", 24, 24),
                 ("nariz.png", 24, 24),
                 ("cejas.png", 24, 24),
@@ -985,15 +1118,15 @@ mod tests {
         let (model, atlas) = boykisser_fixture();
         let geom = generate_geometry(&model, &atlas).unwrap();
 
-        // Total validado contra el renderer de referencia de Modelbench.
-        assert_eq!(geom.vertices.len(), 1368);
-        assert_eq!(geom.ranges.len(), 21);
+        // Total validado contra el renderer de referencia de Modelbench, más
+        // la copia de los ojos cerrados (24 vértices y dos rangos extra).
+        assert_eq!(geom.vertices.len(), 1392);
+        assert_eq!(geom.ranges.len(), 23);
 
         let hand = geom.hand.expect("el brazo derecho debe existir");
-        assert_eq!((hand.first, hand.count), (1176, 48));
-        // Eje de hombro a pata, calculado por PCA sobre el brazo.
-        assert!(hand.axis.y < -0.9, "eje={:?}", hand.axis);
+        assert_eq!((hand.first, hand.count), (1200, 48));
         assert!((hand.paw - Vec3::new(5.98, 10.82, -0.10)).length() < 0.1);
+        assert!(hand.width > 0.1 && hand.depth > 0.1);
 
         // La normalización lleva la altura total a 32 px y los pies a y=0.
         let mut min_y = f32::INFINITY;
@@ -1052,6 +1185,7 @@ mod tests {
         }
 
         assert_eq!(counts.get("ojos.png"), Some(&8));
+        assert_eq!(counts.get("ojos_cerrado.png"), Some(&8));
         assert_eq!(counts.get("boca.png"), Some(&4));
         assert_eq!(counts.get("nariz.png"), Some(&4));
         assert_eq!(counts.get("cejas.png"), Some(&8));
@@ -1096,7 +1230,7 @@ mod tests {
             geom.pivots.map(|p| p.to_array()),
             geom.hand
                 .as_ref()
-                .map(|h| (h.first, h.count, h.paw.to_array(), h.axis.to_array()))
+                .map(|h| (h.first, h.count, h.paw.to_array()))
         );
 
         if let Some(hand) = &geom.hand {

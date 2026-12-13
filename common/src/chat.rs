@@ -42,7 +42,7 @@ impl ChatKind {
     pub fn tag(self) -> &'static str {
         match self {
             ChatKind::Player | ChatKind::System | ChatKind::Command => "",
-            ChatKind::Error => "[ERROR] ",
+            ChatKind::Error => "[Error] ",
         }
     }
 }
@@ -96,7 +96,7 @@ impl ChatLine {
             }
             ChatKind::Player => self.text.clone(),
             ChatKind::Error if !self.from.is_empty() => {
-                format!("[ERROR {}] {}", self.from, self.text)
+                format!("[Error {}] {}", self.from, self.text)
             }
             _ => format!("{}{}", self.kind.tag(), self.text),
         }
@@ -174,6 +174,7 @@ pub fn parse_command(input: &str) -> Option<ChatCommand> {
             Some(ChatCommand::Connect(addr))
         }
         "disconnect" | "desconectar" | "salir" => Some(ChatCommand::Disconnect),
+        "help" | "ayuda" => Some(ChatCommand::Help),
         "server" | "servidor" => match parts.next().and_then(ServerAction::from_word) {
             Some(action) => Some(ChatCommand::Server(action)),
             None => Some(ChatCommand::Unknown("server".to_string())),
@@ -199,7 +200,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "/disconnect",
         args: "",
-        description: "Desconecta y vuelve al menu principal",
+        description: "Desconecta y vuelve al menú principal",
     },
     CommandSpec {
         name: "/server restart",
@@ -337,10 +338,10 @@ mod tests {
     fn los_avisos_y_comandos_no_llevan_etiqueta() {
         assert_eq!(ChatLine::system("hola").display(), "hola");
         assert_eq!(ChatLine::command("hecho").display(), "hecho");
-        assert_eq!(ChatLine::error("", "fallo").display(), "[ERROR] fallo");
+        assert_eq!(ChatLine::error("", "fallo").display(), "[Error] fallo");
         assert_eq!(
-            ChatLine::error("CHAT", "fallo").display(),
-            "[ERROR CHAT] fallo"
+            ChatLine::error("Lua", "fallo").display(),
+            "[Error Lua] fallo"
         );
     }
 
@@ -351,6 +352,13 @@ mod tests {
             Some(ChatCommand::Connect("127.0.0.1:27015".to_string()))
         );
         assert_eq!(parse_command("/disconnect"), Some(ChatCommand::Disconnect));
+        assert_eq!(parse_command("/help"), Some(ChatCommand::Help));
+        assert_eq!(parse_command("/ayuda"), Some(ChatCommand::Help));
+        assert_eq!(
+            parse_command("/HELP"),
+            Some(ChatCommand::Help),
+            "los comandos no deben depender de la caja"
+        );
         assert_eq!(
             parse_command("/server restart"),
             Some(ChatCommand::Server(ServerAction::Restart))

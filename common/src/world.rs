@@ -9,6 +9,8 @@
 
 use glam::{Vec2, Vec3};
 
+use crate::combat::ray_aabb;
+
 /// Plano superior del piso: los pies del jugador se apoyan aquí.
 pub const FLOOR_TOP: f32 = 0.0;
 
@@ -125,6 +127,50 @@ impl World {
     /// Posición de los pies en el punto de aparición.
     pub fn spawn(&self) -> Vec3 {
         Vec3::new(0.0, 0.0, 8.0)
+    }
+
+    /// Distancia hasta la primera superficie sólida que corta el rayo, o
+    /// `None` si no toca nada dentro de `max_distance`. El piso se trata como
+    /// una losa gruesa y se respetan sus huecos: un rayo que cae por la fosa
+    /// sigue hasta las paredes o el fondo.
+    ///
+    /// `dir` no necesita venir normalizada; la distancia devuelta está en
+    /// bloques y se compara con `max_distance`.
+    pub fn raycast(&self, origin: Vec3, dir: Vec3, max_distance: f32) -> Option<f32> {
+        let len = dir.length();
+        if !len.is_finite() || len < 1e-6 || !max_distance.is_finite() || max_distance <= 0.0 {
+            return None;
+        }
+        let dir = dir / len;
+        let mut best = max_distance;
+        let mut hit = false;
+
+        let floor_min = Vec3::new(
+            self.floor.min.x,
+            FLOOR_TOP - FLOOR_THICKNESS,
+            self.floor.min.y,
+        );
+        let floor_max = Vec3::new(self.floor.max.x, FLOOR_TOP, self.floor.max.y);
+        if let Some(distance) = ray_aabb(origin, dir, floor_min, floor_max) {
+            let point = origin + dir * distance;
+            // La fosa es un hueco real: el rayo debe atravesar el plano del
+            // piso y buscar el fondo o las paredes, no quedarse en el borde.
+            if distance <= best && !self.is_hole(Vec2::new(point.x, point.z)) {
+                best = distance;
+                hit = true;
+            }
+        }
+
+        for block in &self.blocks {
+            if let Some(distance) = ray_aabb(origin, dir, block.min, block.max) {
+                if distance < best {
+                    best = distance;
+                    hit = true;
+                }
+            }
+        }
+
+        hit.then_some(best)
     }
 
     /// Mapa de prueba del MVP.
@@ -260,5 +306,33 @@ mod tests {
             assert!(block.max.y > block.min.y);
             assert!(block.max.z > block.min.z);
         }
+    }
+
+    #[test]
+    fn el_rayo_del_piso_se_detiene_en_la_superficie() {
+        let world = World::test_map();
+        let hit = world
+            .raycast(Vec3::new(0.0, 5.0, 0.0), Vec3::NEG_Y, 10.0)
+            .expect("el rayo vertical toca el piso");
+        assert!((hit - 5.0).abs() < 1e-4, "distancia {hit}");
+    }
+
+    #[test]
+    fn el_rayo_atraviesa_la_fosa_y_encuentra_el_fondo() {
+        let world = World::test_map();
+        let hit = world
+            .raycast(Vec3::new(8.0, 5.0, 4.0), Vec3::NEG_Y, 10.0)
+            .expect("la fosa tiene fondo");
+        assert!((hit - 7.9).abs() < 1e-3, "distancia {hit}");
+    }
+
+    #[test]
+    fn el_rayo_que_no_toca_nada_devuelve_none() {
+        let world = World::test_map();
+        assert!(
+            world
+                .raycast(Vec3::new(0.0, 5.0, 0.0), Vec3::Y, 10.0)
+                .is_none()
+        );
     }
 }

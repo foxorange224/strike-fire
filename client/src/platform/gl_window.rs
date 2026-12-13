@@ -99,6 +99,7 @@ impl GlWindow {
         title: &str,
         width: u32,
         height: u32,
+        vsync: bool,
     ) -> Result<Self, String> {
         // El tamaño pedido es lógico, pero en pantallas pequeñas (o con
         // escala 125 %) una ventana de 1280×720 puede acabar siendo mayor que
@@ -192,10 +193,12 @@ impl GlWindow {
             .make_current(&surface)
             .map_err(|err| format!("no se pudo activar el contexto: {err}"))?;
 
-        if let Err(err) = surface.set_swap_interval(
-            &context,
-            SwapInterval::Wait(NonZeroU32::new(1).expect("1 != 0")),
-        ) {
+        let interval = if vsync {
+            SwapInterval::Wait(NonZeroU32::new(1).expect("1 != 0"))
+        } else {
+            SwapInterval::DontWait
+        };
+        if let Err(err) = surface.set_swap_interval(&context, interval) {
             log::warn!("vsync no disponible, se renderiza sin límite: {err}");
         }
 
@@ -220,6 +223,19 @@ impl GlWindow {
     /// luego vaya a cerrarse.
     pub fn show_window(&self) {
         self.window.set_visible(true);
+    }
+
+    /// Activa o desactiva VSync en caliente. Si el driver no lo permite, se
+    /// devuelve el error para que el ajuste se revierta y no se reintente.
+    pub fn set_vsync(&self, enabled: bool) -> Result<(), String> {
+        let interval = if enabled {
+            SwapInterval::Wait(NonZeroU32::new(1).expect("1 != 0"))
+        } else {
+            SwapInterval::DontWait
+        };
+        self.surface
+            .set_swap_interval(&self.context, interval)
+            .map_err(|err| err.to_string())
     }
 
     /// Ajusta la superficie al nuevo tamaño de la ventana.

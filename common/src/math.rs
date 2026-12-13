@@ -7,7 +7,7 @@ pub const DEG_TO_RAD: f32 = std::f32::consts::PI / 180.0;
 pub const RAD_TO_DEG: f32 = 180.0 / std::f32::consts::PI;
 
 /// Límite de cabeceo (mirar arriba/abajo) para no invertir la cámara.
-pub const MAX_PITCH_DEG: f32 = 89.0;
+pub const MAX_PITCH_DEG: f32 = 90.0;
 
 /// Vector unitario al que mira la cámara.
 ///
