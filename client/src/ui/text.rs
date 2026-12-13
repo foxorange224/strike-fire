@@ -191,22 +191,18 @@ impl TextInput {
     }
 
     pub fn move_left(&mut self, extend: bool) {
-        if !extend {
-            if let Some((from, _)) = self.selection() {
-                self.set_cursor(from, false);
-                return;
-            }
+        if !extend && let Some((from, _)) = self.selection() {
+            self.set_cursor(from, false);
+            return;
         }
         let next = self.cursor.saturating_sub(1);
         self.set_cursor(next, extend);
     }
 
     pub fn move_right(&mut self, extend: bool) {
-        if !extend {
-            if let Some((_, to)) = self.selection() {
-                self.set_cursor(to, false);
-                return;
-            }
+        if !extend && let Some((_, to)) = self.selection() {
+            self.set_cursor(to, false);
+            return;
         }
         let next = (self.cursor + 1).min(self.len());
         self.set_cursor(next, extend);
@@ -548,19 +544,19 @@ impl TextFields {
 }
 
 fn clipboard_set(text: &str) {
-    if let Ok(mut clipboard) = arboard::Clipboard::new() {
-        if clipboard.set_text(text.to_string()).is_ok() {
-            return;
-        }
+    if let Ok(mut clipboard) = arboard::Clipboard::new()
+        && clipboard.set_text(text.to_string()).is_ok()
+    {
+        return;
     }
     clipboard_command_set(text);
 }
 
 fn clipboard_get() -> Option<String> {
-    if let Ok(mut clipboard) = arboard::Clipboard::new() {
-        if let Ok(text) = clipboard.get_text() {
-            return Some(text);
-        }
+    if let Ok(mut clipboard) = arboard::Clipboard::new()
+        && let Ok(text) = clipboard.get_text()
+    {
+        return Some(text);
     }
     clipboard_command_get()
 }
@@ -584,11 +580,11 @@ fn clipboard_command_set(text: &str) {
         else {
             continue;
         };
-        if let Some(mut stdin) = child.stdin.take() {
-            if stdin.write_all(text.as_bytes()).is_ok() {
-                let _ = child.wait();
-                return;
-            }
+        if let Some(mut stdin) = child.stdin.take()
+            && stdin.write_all(text.as_bytes()).is_ok()
+        {
+            let _ = child.wait();
+            return;
         }
         let _ = child.wait();
     }
@@ -603,10 +599,10 @@ fn clipboard_command_get() -> Option<String> {
         ("xclip", vec!["-selection", "clipboard", "-o"]),
         ("xsel", vec!["--clipboard", "--output"]),
     ] {
-        if let Ok(output) = Command::new(program).args(args).output() {
-            if output.status.success() {
-                return Some(String::from_utf8_lossy(&output.stdout).to_string());
-            }
+        if let Ok(output) = Command::new(program).args(args).output()
+            && output.status.success()
+        {
+            return Some(String::from_utf8_lossy(&output.stdout).to_string());
         }
     }
     None

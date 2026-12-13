@@ -20,6 +20,71 @@ pub const MANUAL_RESPAWN_DELAY: Duration = Duration::from_millis(500);
 /// y no revive por su cuenta: espera a que el servidor le devuelva vida.
 pub const AUTO_RESPAWN_DELAY: Duration = Duration::from_secs(3);
 
+/// Límites de paquetes por sesión. El cliente envía input a la frecuencia de
+/// su render (hasta 144 Hz); el servidor acepta 240/s para no descartar nada
+/// legítimo, pero corta una inundación.
+pub const INPUT_RATE_PER_SEC: f32 = 240.0;
+pub const INPUT_BURST: f32 = 60.0;
+
+/// El chat es humano: 3 mensajes/s con ráfaga de 5.
+pub const CHAT_RATE_PER_SEC: f32 = 3.0;
+pub const CHAT_BURST: f32 = 5.0;
+
+/// Los Hello se repiten mientras se espera el Welcome. El límite es por IP,
+/// no por sesión, para que no se puedan crear sesiones en bucle.
+pub const HELLO_RATE_PER_SEC: f32 = 2.0;
+pub const HELLO_BURST: f32 = 5.0;
+
+/// Ping y ReportPing: el cliente legítimo manda uno cada 2 s. El Pong es una
+/// respuesta, así que un límite generoso pero fijo evita usarlo de amplificador.
+pub const AUX_RATE_PER_SEC: f32 = 10.0;
+pub const AUX_BURST: f32 = 20.0;
+
+/// Cubo de fichas simple para limitar paquetes por segundo. La ráfaga inicial
+/// permite recuperar unos pocos paquetes perdidos sin penalizar al cliente.
+#[derive(Clone, Debug)]
+pub struct TokenBucket {
+    tokens: f32,
+    last: Instant,
+    rate: f32,
+    burst: f32,
+}
+
+impl TokenBucket {
+    pub fn new(rate: f32, burst: f32) -> Self {
+        let burst = burst.max(1.0);
+        Self {
+            tokens: burst,
+            last: Instant::now(),
+            rate: rate.max(0.0),
+            burst,
+        }
+    }
+
+    /// Consume una ficha si hay. La recarga se calcula con tiempo real y se
+    /// recorta a la ráfaga para que una sesión inactiva no acumule crédito
+    /// indefinidamente.
+    pub fn try_consume(&mut self, now: Instant) -> bool {
+        let dt = now
+            .saturating_duration_since(self.last)
+            .as_secs_f32()
+            .clamp(0.0, 1.0);
+        self.last = now;
+        self.tokens = (self.tokens + dt * self.rate).min(self.burst);
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Último uso, para podar el mapa de límites por IP.
+    pub fn last_activity(&self) -> Instant {
+        self.last
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Session {
     pub id: u32,
@@ -41,6 +106,10 @@ pub struct Session {
     /// recuperar el retardo de unos pocos paquetes perdidos.
     pub voice_tokens: f32,
     pub voice_last: Instant,
+    /// Límites de paquetes para que un cliente modificado no sature el bucle.
+    pub input_bucket: TokenBucket,
+    pub chat_bucket: TokenBucket,
+    pub aux_bucket: TokenBucket,
 }
 
 /// Punto de aparición determinista y repartido alrededor del spawn del mapa.
@@ -154,6 +223,9 @@ impl SessionTable {
                 deaths: 0,
                 voice_tokens: sf_common::voice::VOICE_BURST_PACKETS,
                 voice_last: Instant::now(),
+                input_bucket: TokenBucket::new(INPUT_RATE_PER_SEC, INPUT_BURST),
+                chat_bucket: TokenBucket::new(CHAT_RATE_PER_SEC, CHAT_BURST),
+                aux_bucket: TokenBucket::new(AUX_RATE_PER_SEC, AUX_BURST),
             },
         );
         (id, true)
@@ -191,5 +263,31 @@ impl SessionTable {
             .into_iter()
             .filter_map(|addr| self.sessions.remove(&addr))
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn el_cubo_permite_la_rafaga_y_recarga_con_el_tiempo() {
+        let now = Instant::now();
+        let mut bucket = TokenBucket::new(2.0, 2.0);
+
+        assert!(bucket.try_consume(now));
+        assert!(bucket.try_consume(now));
+        assert!(!bucket.try_consume(now), "la ráfaga no debe superarse");
+
+        bucket.last -= Duration::from_millis(500);
+        assert!(bucket.try_consume(now), "medio segundo recarga una ficha");
+
+        bucket.last -= Duration::from_secs(10);
+        assert!(bucket.try_consume(now));
+        assert!(bucket.try_consume(now));
+        assert!(
+            !bucket.try_consume(now),
+            "la recarga debe quedar limitada a la ráfaga"
+        );
     }
 }

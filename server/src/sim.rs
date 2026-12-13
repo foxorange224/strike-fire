@@ -1,13 +1,18 @@
-use crate::net::{NetEvent, bind, send_msg};
-use crate::session::{AUTO_RESPAWN_DELAY, GRENADE_COOLDOWN, MANUAL_RESPAWN_DELAY, SessionTable};
+use crate::net::{NetEvent, bind, send_bytes, send_msg};
+use crate::session::{
+    AUTO_RESPAWN_DELAY, GRENADE_COOLDOWN, HELLO_BURST, HELLO_RATE_PER_SEC, MANUAL_RESPAWN_DELAY,
+    SessionTable, TokenBucket,
+};
 use glam::Vec3;
 use sf_common::chat::{ChatCommand, ChatLine, ServerAction, parse_command, sanitize_chat};
 use sf_common::combat::{HitZone, closest_zone, melee_damage, raycast_player};
 use sf_common::consts::{PROTOCOL_VERSION, TICK_HZ};
 use sf_common::grenade::Grenade;
 use sf_common::lua::{LuaModMeta, ModAction, ModHost, ModRuntime, ModState};
+use sf_common::math::look_dir;
 use sf_common::nickname::sanitize_nickname;
 use sf_common::physics::MovementFlags;
+use sf_common::physics::input::InputCommand;
 use sf_common::physics::player::resolve_player_contacts;
 use sf_common::protocol::{
     ClientMsg, DeathInfo, PlayerState as NetPlayerState, ServerMsg, Snapshot, Team,
@@ -18,7 +23,8 @@ use sf_common::tuning::{
     MELEE_COOLDOWN_SECS, MELEE_KNOCKBACK_LIFT, MELEE_KNOCKBACK_SPEED, MELEE_RANGE,
 };
 use sf_common::world::{Block, Material, World};
-use std::net::{SocketAddr, UdpSocket};
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -33,23 +39,70 @@ pub enum RunOutcome {
 /// Granadas simultáneas como máximo; evita que un cliente spammee el bucle.
 const MAX_GRENADES: usize = 64;
 
-/// Una dirección de red solo es válida si es finita y tiene longitud. El
-/// servidor normaliza antes de usarla para que no se pueda amplificar el daño
-/// con vectores gigantes ni romper la simulación con NaN.
-fn clean_dir(dir: Vec3) -> Option<Vec3> {
-    let len2 = dir.length_squared();
-    if !len2.is_finite() || len2 < 1e-6 {
-        None
-    } else {
-        Some(dir / len2.sqrt())
-    }
+/// Tope de paquetes procesados por frame. Si se supera, el resto espera al
+/// siguiente: un flood no puede impedir que avance la simulación.
+const MAX_EVENTS_PER_FRAME: usize = 512;
+
+/// Cada cuánto se reenvían los bloques de mods a todos los clientes. Es una
+/// mitigación de v5 para un `BlockChanged` perdido; la revisión formal del
+/// mundo llega en v6.
+const WORLD_SYNC_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Dirección de mira autoritativa del jugador. El cliente puede mentir en
+/// `dir`, pero no en el yaw/pitch que el servidor ya usa para el movimiento.
+fn aim_dir(input: &InputCommand) -> Vec3 {
+    look_dir(input.yaw, input.pitch)
 }
 
-/// Envía un mensaje a todas las sesiones. Se recolectan las direcciones antes
-/// de enviar para no mantener el préstamo del mapa mientras se escribe.
+/// Estado mínimo de un posible objetivo de melee. Se pasa a `melee_target`
+/// para poder probar la oclusión sin construir sesiones completas.
+#[derive(Clone, Copy, Debug)]
+struct TargetState {
+    id: u32,
+    feet: Vec3,
+    yaw: f32,
+    eye_height: f32,
+}
+
+/// Busca el primer objetivo alcanzado por el rayo, descartando los que quedan
+/// detrás de una pared o del piso. Devuelve `(id, zona, distancia)`.
+fn melee_target(
+    world: &World,
+    origin: Vec3,
+    dir: Vec3,
+    candidates: &[TargetState],
+) -> Option<(u32, HitZone, f32)> {
+    let wall = world.raycast(origin, dir, MELEE_RANGE);
+    let mut best: Option<(u32, HitZone, f32)> = None;
+    for target in candidates {
+        let Some(hit) = raycast_player(
+            target.feet,
+            target.yaw,
+            target.eye_height,
+            origin,
+            dir,
+            MELEE_RANGE,
+        ) else {
+            continue;
+        };
+        if wall.is_some_and(|distance| distance <= hit.distance) {
+            continue;
+        }
+        if best.map(|b| hit.distance < b.2).unwrap_or(true) {
+            best = Some((target.id, hit.zone, hit.distance));
+        }
+    }
+    best
+}
+
+/// Envía un mensaje a todas las sesiones serializándolo una sola vez. Antes se
+/// volvía a serializar por destinatario en cada tick.
 fn broadcast(socket: &UdpSocket, sessions: &SessionTable, msg: &ServerMsg) {
-    for addr in sessions.sessions.keys().copied().collect::<Vec<_>>() {
-        send_msg(socket, addr, msg);
+    let Ok(bytes) = postcard::to_allocvec(msg) else {
+        return;
+    };
+    for addr in sessions.sessions.keys() {
+        send_bytes(socket, *addr, &bytes);
     }
 }
 
@@ -227,11 +280,18 @@ pub fn run(
         }
     };
     let mut world = World::test_map();
-    // Bloques añadidos por mods. Se reenvían a cada cliente nuevo para que
-    // una arena construida en `on_server_start` no se pierda al conectarse.
+    // Bloques añadidos por mods. Se reenvían a cada cliente nuevo y, cada
+    // `WORLD_SYNC_INTERVAL`, a todos para recuperar un `BlockChanged` perdido.
     let mut mod_blocks: Vec<Block> = Vec::new();
     let teams = mode.eq_ignore_ascii_case("teams");
     let mut sessions = SessionTable::new();
+    // Límite de Hello por IP, no por sesión: un cliente sin Welcome no puede
+    // crear sesiones en bucle ni inundar el servidor.
+    let mut hello_buckets: HashMap<IpAddr, TokenBucket> = HashMap::new();
+    let mut last_hello_prune = Instant::now();
+    let mut last_world_sync = Instant::now()
+        .checked_sub(WORLD_SYNC_INTERVAL)
+        .unwrap_or_else(Instant::now);
     // El primer jugador conectado es el host y el único que puede reiniciar o
     // apagar el servidor. Si se va, el siguiente más antiguo hereda el rol.
     let mut host_id: Option<u32> = None;
@@ -292,11 +352,29 @@ pub fn run(
         last = now;
         let info: StepInfo = stepper.advance(frame_dt);
 
-        // drenar eventos de red
-        while let Ok(ev) = handle.rx.try_recv() {
+        // Poda periódica de los límites por IP para que un servidor con muchas
+        // conexiones no acumule entradas para siempre.
+        if last_hello_prune.elapsed() >= Duration::from_secs(30) {
+            last_hello_prune = Instant::now();
+            hello_buckets
+                .retain(|_, bucket| bucket.last_activity().elapsed() < Duration::from_secs(60));
+        }
+
+        // Drenar como máximo un número fijo de eventos: si llega un flood, el
+        // resto se queda en la cola y la simulación sigue avanzando.
+        for _ in 0..MAX_EVENTS_PER_FRAME {
+            let Ok(ev) = handle.rx.try_recv() else {
+                break;
+            };
             match ev {
                 NetEvent::Packet { from, msg } => match msg {
                     ClientMsg::Hello { name, version } => {
+                        let bucket = hello_buckets
+                            .entry(from.ip())
+                            .or_insert_with(|| TokenBucket::new(HELLO_RATE_PER_SEC, HELLO_BURST));
+                        if !bucket.try_consume(Instant::now()) {
+                            continue;
+                        }
                         if version != PROTOCOL_VERSION {
                             let reject = ServerMsg::Reject {
                                 reason: format!(
@@ -378,26 +456,47 @@ pub fn run(
                         }
                     }
                     ClientMsg::Input(cmd) => {
+                        let now = Instant::now();
                         sessions.touch(from);
-                        if let Some(s) = sessions.sessions.get_mut(&from) {
-                            s.input = cmd.sanitized();
+                        let Some(session) = sessions.sessions.get_mut(&from) else {
+                            continue;
+                        };
+                        if !session.input_bucket.try_consume(now) {
+                            continue;
                         }
+                        session.input = cmd.sanitized();
                     }
                     ClientMsg::Ping { t } => {
+                        let now = Instant::now();
                         sessions.touch(from);
+                        let Some(session) = sessions.sessions.get_mut(&from) else {
+                            continue;
+                        };
+                        if !session.aux_bucket.try_consume(now) {
+                            continue;
+                        }
                         send_msg(&handle.socket, from, &ServerMsg::Pong { t });
                     }
                     ClientMsg::ReportPing { ping_ms } => {
+                        let now = Instant::now();
                         sessions.touch(from);
-                        if let Some(s) = sessions.sessions.get_mut(&from) {
-                            s.ping_ms = u32::from(ping_ms.min(999));
-                        }
-                    }
-                    ClientMsg::Chat { text } => {
-                        sessions.touch(from);
-                        let Some(session) = sessions.sessions.get(&from) else {
+                        let Some(session) = sessions.sessions.get_mut(&from) else {
                             continue;
                         };
+                        if !session.aux_bucket.try_consume(now) {
+                            continue;
+                        }
+                        session.ping_ms = u32::from(ping_ms.min(999));
+                    }
+                    ClientMsg::Chat { text } => {
+                        let now = Instant::now();
+                        let Some(session) = sessions.sessions.get_mut(&from) else {
+                            continue;
+                        };
+                        if !session.chat_bucket.try_consume(now) {
+                            continue;
+                        }
+                        session.last_seen = now;
                         let sender_id = session.id;
                         let sender_name = session.name.clone();
                         let Some(clean) = sanitize_chat(&text) else {
@@ -567,9 +666,11 @@ pub fn run(
                             seq,
                             data,
                         };
-                        for (addr, other) in &sessions.sessions {
-                            if other.id != from_id {
-                                send_msg(&handle.socket, *addr, &msg);
+                        if let Ok(bytes) = postcard::to_allocvec(&msg) {
+                            for (addr, other) in &sessions.sessions {
+                                if other.id != from_id {
+                                    send_bytes(&handle.socket, *addr, &bytes);
+                                }
                             }
                         }
                     }
@@ -596,13 +697,13 @@ pub fn run(
                             });
                         }
                     }
-                    ClientMsg::MeleeAttack { dir, .. } => {
+                    ClientMsg::MeleeAttack { .. } => {
                         sessions.touch(from);
-                        let Some(dir) = clean_dir(dir) else { continue };
-                        // Origen autoritativo: se ignora el que manda el
-                        // cliente y se usa el ojo del jugador en el servidor.
+                        // Origen y dirección autoritativos: se ignoran los
+                        // campos del paquete y se usa el ojo y la mirada que el
+                        // servidor ya conoce de este jugador.
                         let now = Instant::now();
-                        let (attacker_id, origin, airborne) = {
+                        let (attacker_id, origin, dir, airborne) = {
                             let Some(attacker) = sessions.sessions.get_mut(&from) else {
                                 continue;
                             };
@@ -620,6 +721,7 @@ pub fn run(
                             (
                                 attacker.id,
                                 attacker.state.eye_position(),
+                                aim_dir(&attacker.input),
                                 !attacker.state.on_ground,
                             )
                         };
@@ -635,28 +737,22 @@ pub fn run(
                         );
 
                         // Objetivo y zona más cercanos al rayo, solo entre
-                        // vivos. Las cajas se giran con la guiñada del cuerpo
-                        // que el servidor ya conoce.
-                        let mut best: Option<(u32, HitZone, f32)> = None;
-                        for s in sessions.sessions.values() {
-                            if s.id == attacker_id || s.state.health <= 0.0 {
-                                continue;
-                            }
-                            let Some(hit) = raycast_player(
-                                s.state.position,
-                                s.input.yaw,
-                                s.state.eye_height,
-                                origin,
-                                dir,
-                                MELEE_RANGE,
-                            ) else {
-                                continue;
-                            };
-                            if best.map(|b| hit.distance < b.2).unwrap_or(true) {
-                                best = Some((s.id, hit.zone, hit.distance));
-                            }
-                        }
-                        if let Some((target, zone, _)) = best {
+                        // vivos. `melee_target` descarta lo que queda detrás de
+                        // una pared o del piso.
+                        let candidates: Vec<TargetState> = sessions
+                            .sessions
+                            .values()
+                            .filter(|s| s.id != attacker_id && s.state.health > 0.0)
+                            .map(|s| TargetState {
+                                id: s.id,
+                                feet: s.state.position,
+                                yaw: s.input.yaw,
+                                eye_height: s.state.eye_height,
+                            })
+                            .collect();
+                        if let Some((target, zone, _)) =
+                            melee_target(&world, origin, dir, &candidates)
+                        {
                             let dmg = melee_damage(airborne);
                             let impulse = dir * 7.0 + Vec3::Y * 2.0;
                             // El retroceso es una velocidad que decae en el
@@ -677,12 +773,11 @@ pub fn run(
                                     killed = true;
                                 }
                             }
-                            if killed {
-                                if let Some(attacker) =
+                            if killed
+                                && let Some(attacker) =
                                     sessions.sessions.values_mut().find(|s| s.id == attacker_id)
-                                {
-                                    attacker.kills = attacker.kills.saturating_add(1);
-                                }
+                            {
+                                attacker.kills = attacker.kills.saturating_add(1);
                             }
                             let hit = ServerMsg::MeleeHit {
                                 attacker: attacker_id,
@@ -694,9 +789,8 @@ pub fn run(
                             broadcast(&handle.socket, &sessions, &hit);
                         }
                     }
-                    ClientMsg::ThrowGrenade { dir, .. } | ClientMsg::GrenadeThrow { dir, .. } => {
+                    ClientMsg::ThrowGrenade { .. } | ClientMsg::GrenadeThrow { .. } => {
                         sessions.touch(from);
-                        let Some(dir) = clean_dir(dir) else { continue };
                         let Some(thrower) = sessions.sessions.get_mut(&from) else {
                             continue;
                         };
@@ -714,6 +808,7 @@ pub fn run(
                         thrower.last_grenade = Some(now);
                         // También autoritativo: nace en el ojo y sale hacia
                         // donde mira el jugador, no donde diga el paquete.
+                        let dir = aim_dir(&thrower.input);
                         let origin = thrower.state.eye_position() + dir * 0.3;
                         let owner = thrower.id;
 
@@ -844,12 +939,11 @@ pub fn run(
                             }
                         }
                     }
-                    if killed {
-                        if let Some(thrower) =
+                    if killed
+                        && let Some(thrower) =
                             sessions.sessions.values_mut().find(|s| s.id == *owner)
-                        {
-                            thrower.kills = thrower.kills.saturating_add(1);
-                        }
+                    {
+                        thrower.kills = thrower.kills.saturating_add(1);
                     }
                 }
             }
@@ -902,8 +996,29 @@ pub fn run(
                     broadcast(&handle.socket, &sessions, &ServerMsg::ScriptLog { log });
                 }
             }
+        }
 
-            // enviar snapshot
+        // Un solo snapshot por frame, después de todos los ticks de catch-up.
+        // Antes se enviaba dentro del bucle: un frame lento producía hasta 5
+        // snapshots y el cliente podía recibirlos desordenados.
+        if info.steps > 0 {
+            // Mitigación v5 de un `BlockChanged` perdido: los bloques de mods
+            // se reenvían periódicamente. El cliente los deduplica.
+            if !mod_blocks.is_empty() && last_world_sync.elapsed() >= WORLD_SYNC_INTERVAL {
+                last_world_sync = Instant::now();
+                for block in &mod_blocks {
+                    broadcast(
+                        &handle.socket,
+                        &sessions,
+                        &ServerMsg::BlockChanged {
+                            min: block.min,
+                            max: block.max,
+                            material: block.material.name().to_string(),
+                        },
+                    );
+                }
+            }
+
             let players: Vec<NetPlayerState> = sessions
                 .sessions
                 .values()
@@ -963,5 +1078,61 @@ pub fn run(
         }
 
         std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn target(id: u32, feet: Vec3) -> TargetState {
+        TargetState {
+            id,
+            feet,
+            yaw: 0.0,
+            eye_height: 1.62,
+        }
+    }
+
+    #[test]
+    fn la_granada_sigue_la_mirada_del_input() {
+        let down = aim_dir(&InputCommand {
+            yaw: 0.0,
+            pitch: -90.0,
+            ..Default::default()
+        });
+        assert!(down.y < -0.999, "debe apuntar al suelo: {down:?}");
+        assert!(down.x.abs() < 1e-4 && down.z.abs() < 1e-4);
+
+        let left = aim_dir(&InputCommand {
+            yaw: 90.0,
+            pitch: 0.0,
+            ..Default::default()
+        });
+        assert!(left.x < -0.999, "yaw 90 debe mirar a -X: {left:?}");
+    }
+
+    #[test]
+    fn una_pared_entre_el_rayo_y_el_objetivo_bloquea_el_golpe() {
+        let mut world = World::test_map();
+        world.blocks.clear();
+        let origin = Vec3::new(0.0, 1.62, 3.0);
+        let dir = Vec3::NEG_Z;
+        let candidates = [target(2, Vec3::ZERO)];
+
+        assert!(
+            melee_target(&world, origin, dir, &candidates).is_some(),
+            "sin obstáculos el rayo debe alcanzar al objetivo"
+        );
+
+        world.blocks.push(Block::new(
+            Vec3::new(-1.0, 0.0, 0.8),
+            Vec3::new(1.0, 3.0, 1.2),
+            Material::Stone,
+        ));
+        assert!(
+            melee_target(&world, origin, dir, &candidates).is_none(),
+            "la pared debe cortar el golpe antes de llegar al objetivo"
+        );
     }
 }

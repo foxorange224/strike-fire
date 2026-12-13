@@ -1374,10 +1374,10 @@ impl App {
                         return;
                     }
                 }
-                if let Some(text) = &event.text {
-                    if !ctrl {
-                        self.text_fields.insert_text(text);
-                    }
+                if let Some(text) = &event.text
+                    && !ctrl
+                {
+                    self.text_fields.insert_text(text);
                 }
             }
             return;
@@ -1404,20 +1404,20 @@ impl App {
 
         // Captura de remapeo: la siguiente tecla (salvo Escape) se asigna a la
         // acción seleccionada y se guarda en settings.json.
-        if pressed && !event.repeat {
-            if let Some(index) = self.rebinding {
-                if let Some(code) = code {
-                    if code == KeyCode::Escape {
-                        self.rebinding = None;
-                    } else if let Some(action) = BindAction::ALL.get(index).copied() {
-                        action.set(&mut self.settings.keys, code);
-                        let _ = self.settings.save();
-                        log::info!("tecla de '{}' asignada a {code:?}", action.label());
-                        self.rebinding = None;
-                    }
-                    return;
-                }
+        if pressed
+            && !event.repeat
+            && let Some(index) = self.rebinding
+            && let Some(code) = code
+        {
+            if code == KeyCode::Escape {
+                self.rebinding = None;
+            } else if let Some(action) = BindAction::ALL.get(index).copied() {
+                action.set(&mut self.settings.keys, code);
+                let _ = self.settings.save();
+                log::info!("tecla de '{}' asignada a {code:?}", action.label());
+                self.rebinding = None;
             }
+            return;
         }
 
         // T abre el chat en partida; "/" lo abre con el comando ya empezado.
@@ -1580,10 +1580,10 @@ impl App {
             }
             code if code == self.settings.keys.forward => {
                 let now = Instant::now();
-                if let Some(last) = self.last_w_press {
-                    if now.duration_since(last) <= DOUBLE_TAP_WINDOW {
-                        self.sprint_latched = true;
-                    }
+                if let Some(last) = self.last_w_press
+                    && now.duration_since(last) <= DOUBLE_TAP_WINDOW
+                {
+                    self.sprint_latched = true;
                 }
                 self.last_w_press = Some(now);
             }
@@ -1704,10 +1704,8 @@ impl App {
         }
 
         if has_text {
-            if !ctrl {
-                if let Some(text) = &event.text {
-                    self.text_fields.insert_text(text);
-                }
+            if !ctrl && let Some(text) = &event.text {
+                self.text_fields.insert_text(text);
             }
             if field == TextFieldId::Nickname {
                 self.sync_nickname();
@@ -1806,10 +1804,10 @@ impl App {
                     KeyCode::ArrowLeft => {
                         if self.settings_ui.category == SettingsCategory::Controls {
                             self.rebinding = Some(self.settings_ui.selected);
-                        } else if let Some(id) = self.settings_ui.selected_id() {
-                            if let Some(index) = self.adjust_setting(id, -1) {
-                                self.rebinding = Some(index);
-                            }
+                        } else if let Some(id) = self.settings_ui.selected_id()
+                            && let Some(index) = self.adjust_setting(id, -1)
+                        {
+                            self.rebinding = Some(index);
                         }
                     }
                     KeyCode::ArrowRight | KeyCode::Enter | KeyCode::Space => {
@@ -2321,11 +2319,11 @@ impl App {
         let connect = "127.0.0.1:27015";
 
         let mut candidates: Vec<std::path::PathBuf> = Vec::new();
-        if let Ok(exe) = std::env::current_exe() {
-            if let Some(dir) = exe.parent() {
-                candidates.push(dir.join("sf-server"));
-                candidates.push(dir.join("sf-server.exe"));
-            }
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(dir) = exe.parent()
+        {
+            candidates.push(dir.join("sf-server"));
+            candidates.push(dir.join("sf-server.exe"));
         }
         candidates.push(std::path::PathBuf::from("target/debug/sf-server"));
         candidates.push(std::path::PathBuf::from("target/release/sf-server"));
@@ -2524,13 +2522,13 @@ impl App {
             self.net_aligned = false;
             self.remote_poses.clear();
             self.remote_ragdolls.clear();
-            if let Some(name) = welcome_name {
-                if self.assigned_name.as_deref() != Some(name.as_str()) {
-                    // El aviso visible llega con PlayerJoined; aquí solo se
-                    // guarda el nombre autoritativo para TAB y el HUD.
-                    log::info!("nombre asignado por el servidor: {name}");
-                    self.assigned_name = Some(name);
-                }
+            if let Some(name) = welcome_name
+                && self.assigned_name.as_deref() != Some(name.as_str())
+            {
+                // El aviso visible llega con PlayerJoined; aquí solo se
+                // guarda el nombre autoritativo para TAB y el HUD.
+                log::info!("nombre asignado por el servidor: {name}");
+                self.assigned_name = Some(name);
             }
         }
         let Some(snapshot) = snapshot else {
@@ -2560,15 +2558,15 @@ impl App {
                     self.player.health = 0.0;
                     // Si el ragdoll no pudo arrancar con el primer snapshot,
                     // se recupera en cuanto llegue la información de muerte.
-                    if self.local_ragdoll.is_none() {
-                        if let Some(info) = me.death {
-                            self.local_ragdoll = Some(Ragdoll::from_death(
-                                self.player.position,
-                                self.body_yaw,
-                                self.player.eye_height,
-                                info,
-                            ));
-                        }
+                    if self.local_ragdoll.is_none()
+                        && let Some(info) = me.death
+                    {
+                        self.local_ragdoll = Some(Ragdoll::from_death(
+                            self.player.position,
+                            self.body_yaw,
+                            self.player.eye_height,
+                            info,
+                        ));
                     }
                 }
             } else {
@@ -2730,6 +2728,18 @@ impl App {
                         log::warn!("bloque de mod con material desconocido: {material}");
                         continue;
                     };
+                    // El servidor reenvía los bloques de mods cada pocos
+                    // segundos para recuperar un paquete perdido. El cliente
+                    // ignora el duplicado para no apilar geometría ni
+                    // colisiones idénticas.
+                    let duplicate = self
+                        .world
+                        .blocks
+                        .iter()
+                        .any(|b| b.min == min && b.max == max && b.material == material);
+                    if duplicate {
+                        continue;
+                    }
                     self.world.blocks.push(Block::new(min, max, material));
                     if let (Some(gl_window), Some(renderer)) =
                         (self.gl_window.as_ref(), self.renderer.as_mut())
@@ -2862,10 +2872,8 @@ impl App {
     fn apply_explosion_impulse(&mut self, pos: Vec3, include_local: bool) {
         let radius = Grenade::EXPLOSION_RADIUS;
         let strength = 7.0;
-        if include_local {
-            if let Some(ragdoll) = &mut self.local_ragdoll {
-                ragdoll.apply_radial_impulse(pos, radius, strength);
-            }
+        if include_local && let Some(ragdoll) = &mut self.local_ragdoll {
+            ragdoll.apply_radial_impulse(pos, radius, strength);
         }
         for ragdoll in self.remote_ragdolls.values_mut() {
             ragdoll.apply_radial_impulse(pos, radius, strength);
@@ -3041,10 +3049,10 @@ impl App {
         // Un impacto casi nulo significa que la cámara está dentro de una
         // pared; no sirve como punto de mira y se conserva la distancia
         // máxima (la dirección sigue siendo la de la cámara).
-        if let Some(hit) = self.world.raycast(origin, dir, distance) {
-            if hit > 0.1 {
-                distance = hit;
-            }
+        if let Some(hit) = self.world.raycast(origin, dir, distance)
+            && hit > 0.1
+        {
+            distance = hit;
         }
         for p in &self.remote_players {
             if p.health <= 0.0 {
@@ -3056,10 +3064,10 @@ impl App {
                 .get(&p.id)
                 .map(|pose| (pose.pos, pose.yaw))
                 .unwrap_or((p.pos, p.yaw));
-            if let Some(hit) = raycast_player(feet, yaw, p.eye_height, origin, dir, distance) {
-                if hit.distance > 0.01 {
-                    distance = hit.distance;
-                }
+            if let Some(hit) = raycast_player(feet, yaw, p.eye_height, origin, dir, distance)
+                && hit.distance > 0.01
+            {
+                distance = hit.distance;
             }
         }
 
@@ -4128,10 +4136,10 @@ impl ApplicationHandler for App {
 
         event_loop.listen_device_events(DeviceEvents::Always);
 
-        if self.settings.fullscreen {
-            if let Err(err) = gl_window.set_fullscreen(true) {
-                log::warn!("no se pudo aplicar pantalla completa: {err}");
-            }
+        if self.settings.fullscreen
+            && let Err(err) = gl_window.set_fullscreen(true)
+        {
+            log::warn!("no se pudo aplicar pantalla completa: {err}");
         }
         self.applied_fullscreen = self.settings.fullscreen;
         self.applied_vsync = self.settings.vsync;
@@ -4283,14 +4291,15 @@ impl ApplicationHandler for App {
         _device_id: DeviceId,
         event: DeviceEvent,
     ) {
-        if let DeviceEvent::MouseMotion { delta } = event {
-            if self.grabbed && !self.dead {
-                self.camera.look_delta(
-                    delta.0 as f32,
-                    delta.1 as f32,
-                    self.settings.mouse_sensitivity,
-                );
-            }
+        if let DeviceEvent::MouseMotion { delta } = event
+            && self.grabbed
+            && !self.dead
+        {
+            self.camera.look_delta(
+                delta.0 as f32,
+                delta.1 as f32,
+                self.settings.mouse_sensitivity,
+            );
         }
     }
 

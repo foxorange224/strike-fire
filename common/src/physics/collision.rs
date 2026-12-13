@@ -104,6 +104,12 @@ pub fn resolve_axis(
 }
 
 /// Distancia libre hasta `other` al moverse `delta` por `axis`, si estorba.
+///
+/// Además del hueco estricto se acepta una penetración de hasta
+/// `COLLISION_EPSILON`. Sin esa tolerancia, una caja que gira (la granada) y
+/// queda unas micras dentro del piso veía un hueco positivo, ignoraba el
+/// sólido y lo atravesaba en el siguiente tick. El límite es pequeño para no
+/// confundir una pared lateral con un apoyo bajo los pies.
 fn swept_gap(aabb: Aabb, other: Aabb, delta: f32, axis: usize) -> Option<f32> {
     use crate::physics::aabb::component;
 
@@ -112,9 +118,40 @@ fn swept_gap(aabb: Aabb, other: Aabb, delta: f32, axis: usize) -> Option<f32> {
     }
     if delta > 0.0 {
         let gap = component(other.min, axis) - component(aabb.max, axis);
-        (gap >= 0.0 && gap < delta).then_some(gap)
+        (gap >= -COLLISION_EPSILON && gap < delta).then_some(gap)
     } else {
         let gap = component(other.max, axis) - component(aabb.min, axis);
-        (gap <= 0.0 && gap > delta).then_some(gap)
+        (gap <= COLLISION_EPSILON && gap > delta).then_some(gap)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Piso de -1 a 0 en Y, ancho en XZ.
+    fn floor() -> Aabb {
+        Aabb::new(Vec3::new(-2.0, -1.0, -2.0), Vec3::new(2.0, 0.0, 2.0))
+    }
+
+    #[test]
+    fn una_penetracion_minima_no_deja_caer_a_traves_del_piso() {
+        let solids = [floor()];
+        // La caja se ha quedado 0.5 mm dentro del piso al girar.
+        let aabb = Aabb::new(Vec3::new(-0.2, -0.0005, -0.2), Vec3::new(0.2, 0.9, 0.2));
+
+        let (dy, hit) = resolve_axis(aabb, -0.1, 1, &solids, true);
+        assert!(hit, "el piso debe detectarse con la caja ya penetrada");
+        assert_eq!(dy, 0.0, "no debe permitirse seguir cayendo");
+    }
+
+    #[test]
+    fn saltar_apoyado_en_el_piso_no_se_bloquea() {
+        let solids = [floor()];
+        let aabb = Aabb::new(Vec3::new(-0.2, 0.0, -0.2), Vec3::new(0.2, 0.9, 0.2));
+
+        let (dy, hit) = resolve_axis(aabb, 0.1, 1, &solids, true);
+        assert!(!hit, "el piso queda detrás al subir");
+        assert_eq!(dy, 0.1);
     }
 }

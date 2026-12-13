@@ -155,15 +155,16 @@ pub fn raycast_player(
 
     let mut best: Option<ZoneHit> = None;
     for hitbox in hitboxes(eye_height) {
-        if let Some(distance) = ray_aabb(local_origin, local_dir, hitbox.min, hitbox.max) {
-            if distance <= range && best.map(|b| distance < b.distance).unwrap_or(true) {
-                let point = feet + rotation * (local_origin + local_dir * distance);
-                best = Some(ZoneHit {
-                    zone: hitbox.zone,
-                    distance,
-                    point,
-                });
-            }
+        if let Some(distance) = ray_aabb(local_origin, local_dir, hitbox.min, hitbox.max)
+            && distance <= range
+            && best.map(|b| distance < b.distance).unwrap_or(true)
+        {
+            let point = feet + rotation * (local_origin + local_dir * distance);
+            best = Some(ZoneHit {
+                zone: hitbox.zone,
+                distance,
+                point,
+            });
         }
     }
     best

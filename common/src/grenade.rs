@@ -151,6 +151,21 @@ impl Grenade {
             self.vel.z *= Self::BOUNCE_FRICTION;
             self.contact_spin(if landing { Vec3::Y } else { Vec3::NEG_Y }, dt);
             if landing {
+                // Un cilindro tumbado puede dejar la caja unos milímetros
+                // dentro del suelo. Si no se saca, el siguiente tick ve un
+                // hueco positivo y la granada atraviesa el piso. Se corrige
+                // contra la superficie más alta que tenga debajo.
+                let aabb = self.aabb();
+                let surface = solids
+                    .iter()
+                    .filter(|solid| solid.max.y <= start.max.y + 1e-3)
+                    .filter(|solid| aabb.overlaps_other_axes(**solid, 1))
+                    .map(|solid| solid.max.y)
+                    .fold(f32::NEG_INFINITY, f32::max);
+                if surface.is_finite() && aabb.min.y < surface {
+                    self.pos.y += surface - aabb.min.y;
+                }
+
                 // Rodadura: la velocidad angular se acopla al avance horizontal
                 // mientras toca el suelo. Es lo que hace que ruede en vez de
                 // deslizarse como una caja.
@@ -310,5 +325,31 @@ mod tests {
             lying.max.y - lying.min.y < upright.max.y - upright.min.y,
             "el cilindro tumbado debería ser más bajo"
         );
+    }
+
+    #[test]
+    fn la_granada_no_atraviesa_el_piso_al_quedar_tumbada() {
+        let world = World::test_map();
+        // Lanzamiento casi vertical: el cilindro aterriza tumbado y su caja
+        // puede quedar unos milímetros dentro del piso. Antes se colaba y
+        // terminaba en el vacío sin explotar.
+        let mut grenade = Grenade::new(
+            6,
+            Vec3::new(0.0, 1.32, 8.0),
+            Vec3::new(0.0, -0.9998, -0.017),
+        );
+        let mut exploded = false;
+        for _ in 0..240 {
+            if grenade.step(&world, 1.0 / 60.0) {
+                exploded = true;
+                break;
+            }
+            assert!(
+                grenade.pos.y > -1.0,
+                "la granada atravesó el piso: y = {}",
+                grenade.pos.y
+            );
+        }
+        assert!(exploded, "la granada no llegó a explotar");
     }
 }

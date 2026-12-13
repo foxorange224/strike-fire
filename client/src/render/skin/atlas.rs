@@ -438,10 +438,10 @@ pub fn generate_geometry(model: &Mimodel, atlas: &Atlas) -> Result<GeometryResul
         model: &Mimodel,
         atlas: &'a Atlas,
     ) -> &'a AtlasTexture {
-        if let Some(name) = &shape.texture {
-            if let Some(tex) = find_texture(atlas, name) {
-                return tex;
-            }
+        if let Some(name) = &shape.texture
+            && let Some(tex) = find_texture(atlas, name)
+        {
+            return tex;
         }
         if let Some(tex) = find_texture(atlas, part_texture) {
             return tex;
@@ -1171,7 +1171,7 @@ mod tests {
         // Clasifica cada triángulo por la textura del atlas que muestrea su
         // centro (los planos de cara caen enteros dentro de su rectángulo).
         let mut counts = std::collections::HashMap::<&str, usize>::new();
-        for tri in geom.vertices.chunks_exact(3) {
+        for tri in geom.vertices.as_chunks::<3>().0 {
             let cu = tri.iter().map(|v| v.uv[0]).sum::<f32>() / 3.0 * atlas.width as f32;
             let cv = tri.iter().map(|v| v.uv[1]).sum::<f32>() / 3.0 * atlas.height as f32;
             for tex in &atlas.textures {
@@ -1205,7 +1205,7 @@ mod tests {
         for range in &geom.ranges {
             let m = unroot * range.hierarchy;
             let verts = &geom.vertices[range.first..range.first + range.count];
-            for tri in verts.chunks_exact(3) {
+            for tri in verts.as_chunks::<3>().0 {
                 let mut parts = Vec::new();
                 for v in tri {
                     let p = m.transform_point3(Vec3::from_array(v.pos));
@@ -1237,7 +1237,7 @@ mod tests {
             let m = geom.normalize * hand.hierarchy;
             let mut out = std::fs::File::create("/tmp/opencode/hand_verts.txt").unwrap();
             let verts = &geom.vertices[hand.first..hand.first + hand.count];
-            for tri in verts.chunks_exact(3) {
+            for tri in verts.as_chunks::<3>().0 {
                 for v in tri {
                     let p = m.transform_point3(Vec3::from_array(v.pos));
                     writeln!(

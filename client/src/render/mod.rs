@@ -3759,12 +3759,11 @@ void main() {
             rows.truncate(max_rows);
             // El jugador local siempre debe verse en su propia tabla, aunque
             // esté último por K/D; sustituye la última fila visible.
-            if let Some(me) = my_row {
-                if !rows.iter().any(|p| p.id == me.id) {
-                    if let Some(last) = rows.last_mut() {
-                        *last = me;
-                    }
-                }
+            if let Some(me) = my_row
+                && !rows.iter().any(|p| p.id == me.id)
+                && let Some(last) = rows.last_mut()
+            {
+                *last = me;
             }
         }
         let offline_row;

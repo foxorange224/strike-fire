@@ -38,8 +38,12 @@ pub fn bind(addr: SocketAddr) -> std::io::Result<NetHandle> {
     Ok(NetHandle { socket, rx })
 }
 
+pub fn send_bytes(socket: &UdpSocket, to: SocketAddr, bytes: &[u8]) {
+    let _ = socket.send_to(bytes, to);
+}
+
 pub fn send_msg(socket: &UdpSocket, to: SocketAddr, msg: &sf_common::protocol::ServerMsg) {
     if let Ok(bytes) = postcard::to_allocvec(msg) {
-        let _ = socket.send_to(&bytes, to);
+        send_bytes(socket, to, &bytes);
     }
 }

@@ -8,6 +8,20 @@ use std::time::{Duration, Instant};
 /// Fragmento de voz recibido: `(jugador, secuencia, PCM)`.
 type VoiceFrame = (u32, u32, Vec<u8>);
 
+/// Solo se aceptan datagramas del servidor al que se pidió conectar. Sin esto
+/// cualquier equipo de la LAN podría inyectar snapshots, chat o un apagado.
+fn is_expected_server(from: SocketAddr, server: SocketAddr) -> bool {
+    from == server
+}
+
+/// Un snapshot solo avanza el estado si su tick es estrictamente mayor. Así un
+/// datagrama viejo o duplicado no puede hacer retroceder vida, posición ni
+/// muerte. El Welcome reinicia el contador porque un servidor reiniciado puede
+/// empezar otra vez en un tick bajo.
+fn should_accept_snapshot(last_tick: u64, incoming_tick: u64) -> bool {
+    incoming_tick > last_tick
+}
+
 pub struct NetClient {
     pub socket: UdpSocket,
     pub server: SocketAddr,
@@ -84,6 +98,7 @@ impl NetClient {
             let mut last_hello = start - Duration::from_secs(1);
             let mut last_ping = start;
             let mut last_snapshot = start;
+            let mut last_snapshot_tick: u64 = 0;
             let mut buf = [0u8; 65535];
             while !stop2.load(Ordering::Relaxed) {
                 if reject2.lock().map(|r| r.is_some()).unwrap_or(false) {
@@ -93,10 +108,11 @@ impl NetClient {
                 // Si el servidor deja de mandar estado (reinicio, sesión
                 // expirada), se olvida el id y vuelve el Hello periódico.
                 let has_welcome = id2.lock().map(|id| id.is_some()).unwrap_or(false);
-                if has_welcome && last_snapshot.elapsed() >= Duration::from_secs(3) {
-                    if let Ok(mut id) = id2.lock() {
-                        *id = None;
-                    }
+                if has_welcome
+                    && last_snapshot.elapsed() >= Duration::from_secs(3)
+                    && let Ok(mut id) = id2.lock()
+                {
+                    *id = None;
                 }
                 if last_hello.elapsed() >= Duration::from_secs(1)
                     && id2.lock().map(|id| id.is_none()).unwrap_or(false)
@@ -117,7 +133,10 @@ impl NetClient {
                     last_ping = Instant::now();
                 }
                 match sock.recv_from(&mut buf) {
-                    Ok((n, _)) => {
+                    Ok((n, from)) => {
+                        if !is_expected_server(from, server) {
+                            continue;
+                        }
                         if let Ok(msg) = postcard::from_bytes::<ServerMsg>(&buf[..n]) {
                             match &msg {
                                 ServerMsg::Welcome { id: wid, name, .. } => {
@@ -125,6 +144,10 @@ impl NetClient {
                                     if let Ok(mut assigned) = welcome_name2.lock() {
                                         *assigned = Some(name.clone());
                                     }
+                                    // Un servidor reiniciado vuelve a empezar en
+                                    // un tick bajo; el Welcome es la señal para
+                                    // aceptar de nuevo su numeración.
+                                    last_snapshot_tick = 0;
                                     generation2.fetch_add(1, Ordering::Relaxed);
                                     attempts2.store(0, Ordering::Relaxed);
                                     was_connected2.store(true, Ordering::Relaxed);
@@ -132,10 +155,13 @@ impl NetClient {
                                 ServerMsg::Snapshot(s) => {
                                     // Los snapshots son estado, no eventos: se
                                     // guarda el último y se descarta el resto.
-                                    // Antes se encolaban sin consumir y el hilo
-                                    // de red se bloqueaba a los ~17 s.
-                                    *latest2.lock().unwrap() = Some(s.clone());
-                                    last_snapshot = Instant::now();
+                                    // Además se ignoran ticks viejos o
+                                    // duplicados para que el estado no retroceda.
+                                    if should_accept_snapshot(last_snapshot_tick, s.tick) {
+                                        *latest2.lock().unwrap() = Some(s.clone());
+                                        last_snapshot_tick = s.tick;
+                                        last_snapshot = Instant::now();
+                                    }
                                 }
                                 ServerMsg::Pong { t } => {
                                     let now = start.elapsed().as_millis() as u64;
@@ -421,10 +447,10 @@ pub fn discover_lan(timeout_ms: u64) -> Vec<LanServer> {
         match sock.recv_from(&mut buf) {
             Ok((n, from)) => {
                 let text = String::from_utf8_lossy(&buf[..n]);
-                if let Some(server) = parse_announcement(&text, from) {
-                    if !out.iter().any(|s| s.addr == server.addr) {
-                        out.push(server);
-                    }
+                if let Some(server) = parse_announcement(&text, from)
+                    && !out.iter().any(|s| s.addr == server.addr)
+                {
+                    out.push(server);
                 }
             }
             Err(ref e)
@@ -471,5 +497,27 @@ mod tests {
     fn ignora_mensajes_ajenos() {
         assert!(parse_announcement("OTRA_COSA 27015", from()).is_none());
         assert!(parse_announcement("STRIKEFIRE_SERVER\t2\tno-es-puerto", from()).is_none());
+    }
+
+    #[test]
+    fn descarta_snapshots_viejos_o_duplicados() {
+        assert!(should_accept_snapshot(10, 11));
+        assert!(!should_accept_snapshot(10, 10));
+        assert!(!should_accept_snapshot(10, 9));
+        assert!(should_accept_snapshot(0, 1));
+    }
+
+    #[test]
+    fn solo_acepta_el_socket_del_servidor() {
+        let server: SocketAddr = "192.168.1.20:27015".parse().unwrap();
+        assert!(is_expected_server(server, server));
+        assert!(!is_expected_server(
+            "192.168.1.20:27016".parse().unwrap(),
+            server
+        ));
+        assert!(!is_expected_server(
+            "192.168.1.21:27015".parse().unwrap(),
+            server
+        ));
     }
 }

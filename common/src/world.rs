@@ -162,11 +162,11 @@ impl World {
         }
 
         for block in &self.blocks {
-            if let Some(distance) = ray_aabb(origin, dir, block.min, block.max) {
-                if distance < best {
-                    best = distance;
-                    hit = true;
-                }
+            if let Some(distance) = ray_aabb(origin, dir, block.min, block.max)
+                && distance < best
+            {
+                best = distance;
+                hit = true;
             }
         }
 

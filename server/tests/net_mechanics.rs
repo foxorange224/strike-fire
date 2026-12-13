@@ -144,19 +144,30 @@ fn wait_until(
     false
 }
 
-fn aim(a: &Probe, b: &Probe) -> Vec3 {
+/// Yaw/pitch que apuntan del ojo de A al centro del torso de B. El servidor
+/// usa esta orientación, no el campo `dir` del ataque.
+fn aim_input(a: &Probe, b: &Probe) -> InputCommand {
     let me = a.me();
     let target = b.me();
     let origin = me.pos + Vec3::Y * me.eye_height;
-    let center = target.pos + Vec3::Y * 0.9;
-    (center - origin).normalize()
+    let delta = target.pos + Vec3::Y * 0.9 - origin;
+    let len = delta.length().max(1e-6);
+    InputCommand {
+        yaw: (-delta.x).atan2(-delta.z).to_degrees(),
+        pitch: (delta.y / len).asin().to_degrees(),
+        ..Default::default()
+    }
 }
 
 fn melee(a: &Probe, b: &Probe) {
-    // Origen absurdo a propósito: el servidor debe ignorarlo y usar el suyo.
+    // El servidor solo acepta la dirección que coincide con su input. Se manda
+    // primero la mirada y se deja un frame para que la procese.
+    a.send(&ClientMsg::Input(aim_input(a, b)));
+    std::thread::sleep(Duration::from_millis(15));
+    // Origen y dirección absurdos a propósito: el servidor debe ignorarlos.
     a.send(&ClientMsg::MeleeAttack {
         origin: Vec3::splat(9999.0),
-        dir: aim(a, b),
+        dir: Vec3::NEG_Z,
     });
 }
 
@@ -295,12 +306,19 @@ fn mecanicas_autoritativas_por_udp() {
         spawn_b
     );
 
-    // 5) Granada autoritativa: cae a los pies de A y daña en radio.
+    // 5) Granada autoritativa: cae a los pies de A y daña en radio. El `dir`
+    // del paquete apunta a +X, pero la mirada del input apunta al suelo: si el
+    // servidor usara el paquete, la granada no caería donde se espera.
     let before_a = a.health();
     let before_b = b.health();
+    a.send(&ClientMsg::Input(InputCommand {
+        pitch: -90.0,
+        ..Default::default()
+    }));
+    std::thread::sleep(Duration::from_millis(15));
     a.send(&ClientMsg::ThrowGrenade {
         origin: Vec3::splat(-9999.0),
-        dir: Vec3::new(0.0, -1.0, 0.0),
+        dir: Vec3::X,
     });
     assert!(
         wait_until(&mut a, &mut b, Duration::from_secs(5), |a, b| {
