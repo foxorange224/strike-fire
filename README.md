@@ -25,14 +25,14 @@ ES 2.0 (GLSL ES 100) en Android.
 | **TDM y servidor dedicado** (equipos equilibrados, sin fuego amigo, `--dedicated`) | ✅ |
 | **Mods Lua puros** (manifiesto `mod.lua`, texturas por clave, `SF_MODS_DIR`) | ✅ |
 | **Netcode v6** (inputs con `seq`/ack, snapshots a 30 Hz, interpolación, revisión y resync del mundo) | ✅ |
-| **Android** (NativeActivity, ciclo de vida, GLES 2.0, assets internos) | 🟡 APK arm64/x86_64 compilado y firmado; falta probarlo en dispositivo |
+| **Android** (NativeActivity, ciclo de vida, GLES 2.0, assets internos) | 🟡 APK arm64/x86_64 compilado y probado en móvil arm64; falta entrada táctil y probar x86_64 |
 
 ## Próximo bloque
 
-El APK Android ya compila y pasa la verificación de firma/manifiesto, pero en
-este equipo no hay dispositivo ni emulador conectado, así que falta validar el
-arranque real, el ciclo de vida y GLES en hardware. El siguiente paso es
-instalarlo en un móvil API 26+ y en un emulador x86_64 siguiendo la
+El APK Android compila, está firmado y ya se ha probado en un Redmi 8A
+(LMODroid 6.2 / API 35, Adreno 505): arranca, extrae los assets, dibuja el
+menú con GLES y sobrevive a Home → volver. Faltan la entrada táctil, la prueba
+en un emulador x86_64 y la keystore definitiva, siguiendo la
 [guía Android](docs/android.md). El netcode v6 conserva su
 [documento de diseño](docs/v6-red.md) como referencia.
 
@@ -134,9 +134,9 @@ El perfil release necesita una keystore; se configura en
 El primer arranque copia los assets y mods empaquetados al almacenamiento
 interno de la app y cambia ahí el directorio de trabajo; `settings.json` y los
 mods añadidos por el usuario persisten entre reinicios. Los logs van a
-`adb logcat -s sf-client`. El APK de este repositorio se ha compilado y
-verificado (minSdk 26, target 37, GLES 2.0, arm64/x86_64), pero todavía no se
-ha ejecutado: no hay dispositivos ni emulador conectados.
+`adb logcat -s sf-client`. El APK de este repositorio se ha compilado,
+verificado (minSdk 26, target 37, GLES 2.0, arm64/x86_64) y probado en un
+móvil arm64 API 35; el emulador x86_64 sigue pendiente.
 
 ### Gráficos y DirectX 9.0c
 

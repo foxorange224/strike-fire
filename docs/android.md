@@ -1,16 +1,17 @@
 # Android — spike técnico
 
-Estado: **APK compilado y firmado, pendiente de ejecutar en dispositivo**. El
-SDK, el NDK, los targets `*-linux-android` y `cargo-apk` están instalados en el
-equipo de desarrollo; `cargo check` para Android y `cargo apk build --release`
-terminan correctamente para `arm64-v8a` y `x86_64`. No hay dispositivos ni
-emulador conectados, así que todavía no se ha validado el arranque real.
+Estado: **APK compilado, firmado y probado en un móvil arm64**. El SDK, el NDK,
+los targets `*-linux-android` y `cargo-apk` están instalados en el equipo de
+desarrollo; `cargo check` para Android y `cargo apk build --release` terminan
+correctamente para `arm64-v8a` y `x86_64`. Se ha validado en un Redmi 8A
+(LMODroid 6.2 / API 35, Adreno 505): arranque, extracción de assets, render
+del menú con GLES y Home → volver. Falta probar el emulador x86_64.
 
 El código incluye: entrada `cdylib`/`android_main`, logging a logcat,
 GLES 2.0, cabeceras de shader por perfil, ciclo de vida
 `suspend`/`resume`, extracción de assets al almacenamiento interno, `arboard`
-excluido y metadatos de `cargo-apk`. Falta la validación en dispositivo, la
-entrada táctil y la voz con permisos.
+excluido y metadatos de `cargo-apk`. Falta la entrada táctil y la voz con
+permisos.
 
 Objetivo del spike: demostrar que el cliente actual puede arrancar en Android
 con **minSdk 26**, **NativeActivity**, ciclo de vida correcto y **OpenGL ES
@@ -22,7 +23,7 @@ completa y el chat de voz quedan fuera del primer corte.
 | Área | Estado | Trabajo previsto |
 |---|---|---|
 | `winit 0.30` | Implementado | Feature `android-native-activity`, `android_main` y `with_android_app`. |
-| `glutin 0.32` + EGL | Implementado | Contexto GLES 2.0 y ventana creada con `finalize_window` tras elegir la configuración. No se ha ejecutado en un driver real. |
+| `glutin 0.32` + EGL | Validado en arm64 | Contexto GLES 2.0 y ventana creada con `finalize_window` tras elegir la configuración; en el Redmi 8A el driver expone GLES 3.2 compatible. |
 | Renderer | Implementado | Las fuentes no llevan `#version`; `Shader::new` antepone GLSL 120 de escritorio o GLSL ES 100 con precisión en fragmento. |
 | `glow` | Implementado | `RGBA8` sustituido por `RGBA` en texturas y atlas. |
 | Red UDP | Implementado | Permiso `INTERNET`; el transporte v6 no cambia. |
@@ -32,9 +33,9 @@ completa y el chat de voz quedan fuera del primer corte.
 | Ajustes y mods | Implementado | `internal_data_path`, `set_current_dir` y extracción de `assets/` y `mods/` con manifiesto. |
 | Portapapeles (`arboard`) | Excluido en Android | Queda detrás de `cfg(not(target_os = "android"))`; la UI de texto usa un stub sin portapapeles. |
 | Diálogos nativos (`rfd`) | No aplica | `rfd` solo se enlaza en Linux/Windows; el fallback registra el error y cierra. |
-| `sysinfo` / F3 | Compilado sin validar | `sysinfo 0.40` tiene backend Android; la GPU puede salir N/D. No es bloqueante. |
+| `sysinfo` / F3 | Implementado | En Android se usa `System::new()` y solo se refrescan CPU y memoria; `System::new_all()` escanea procesos con `kcmp`, que seccomp bloquea en Android (SIGSYS). |
 | Entrada | **Pendiente** | No hay teclado/ratón; hace falta una capa táctil (joystick, look, botones). |
-| Empaquetado | **APK compilado** | `strike-fire.apk` arm64/x86_64, firmado con clave de prueba; falta instalarlo y ejecutarlo. |
+| Empaquetado | **APK compilado y probado** | `strike-fire.apk` arm64/x86_64, firmado con clave de prueba; arranca y dibuja en arm64. Falta probar x86_64. |
 
 ## Decisiones
 
@@ -339,8 +340,8 @@ crear un enlace `platforms/android-37 -> android-37.2` o apuntar
 
 Si el proyecto no tiene `rustup` en el PATH (como en este equipo), hay que
 localizar el toolchain (`~/.cargo/bin/rustup`) e instalar los targets con ese
-binario. En este equipo el APK se compiló y verificó con `aapt`/`apksigner`;
-`adb` existe pero no hay dispositivos ni emulador conectados.
+binario. En este equipo el APK se compiló y verificó con `aapt`/`apksigner`, y
+se probó en un Redmi 8A arm64 (API 35).
 
 Estado del código:
 
@@ -353,27 +354,35 @@ Estado del código:
 - [x] `cargo check --target x86_64-linux-android` sin warnings.
 - [x] `cargo apk build --release --lib` para arm64 y x86_64; `aapt` confirma
       minSdk 26, target 37, GLES 2.0, NativeActivity y permiso `INTERNET`.
+- [x] Arranque y menú renderizado en Redmi 8A arm64 (API 35, Adreno 505).
+- [x] Extracción de assets en el primer arranque y persistencia tras `pm clear`.
+- [x] Home → volver: se libera el contexto y se recrea GL sin cerrar el proceso.
 
 Checklist del spike en dispositivo:
 
-- [ ] El APK instala y arranca en un dispositivo API 26+ arm64.
+- [x] El APK instala y arranca en un dispositivo API 26+ arm64.
 - [ ] Arranca también en emulador x86_64.
-- [ ] Contexto GLES 2.0 creado; todos los shaders compilan en el dispositivo.
-- [ ] El menú se dibuja a tamaño correcto en landscape.
+- [x] Contexto GLES 2.0 creado; todos los shaders compilan en el dispositivo.
+- [x] El menú se dibuja a tamaño correcto en landscape.
 - [ ] Home → volver → Home → volver 10 veces sin crash, sin superficie negra
-      y sin fugas evidentes.
+      y sin fugas evidentes (probado un ciclo completo, sin crash ni pantalla
+      negra).
 - [ ] Rotación o cambio de configuración no rompe el contexto.
 - [ ] `settings.json` persiste entre reinicios.
 - [ ] Conexión UDP a un servidor dedicado en la LAN; el cliente recibe
       snapshots y aparece en TAB.
-- [ ] Logs visibles en `adb logcat`.
-- [ ] Build reproducible documentado.
+- [x] Logs visibles en `adb logcat` (tag `sf-client`).
+- [x] Build reproducible documentado.
 
 ## Riesgos y bloqueos
 
-- **Sin prueba en dispositivo**: el APK compila y la firma verifica, pero no se
-  ha instalado. El arranque, el ciclo de vida y GLES real son lo primero que
-  hay que validar en un móvil API 26+ y en un emulador x86_64.
+- **Validación en un solo dispositivo**: probado en un Redmi 8A arm64
+  (LMODroid 6.2 / API 35, Adreno 505). Faltan el emulador x86_64 y otros
+  drivers GLES; el ciclo de vida repetido y la rotación tampoco se han
+  estresado.
+- **Syscalls bloqueadas por seccomp**: `sysinfo::System::new_all()` usa `kcmp`
+  para escanear procesos y Android lo mata con SIGSYS; no volver a usarlo en
+  Android (ya corregido en `system.rs`).
 - **GLES 2.0 en drivers viejos**: algunos móviles antiguos anuncian GLES 2.0
   pero fallan con ciertas combinaciones de texturas; el shader de prueba y los
   logs de `graphics::check` ayudan a detectarlo.
@@ -395,13 +404,15 @@ Checklist del spike en dispositivo:
 1. ~~Refactor `lib.rs`/`main.rs`, `android_main`, logging y arranque del event
    loop.~~ Hecho.
 2. ~~GLES 2.0: contexto, cabeceras de shader, `graphics::check`, `RGBA`,
-   menú.~~ Hecho; falta confirmarlo en un driver real.
-3. ~~Ciclo de vida: suspender/reanudar, recrear GL, audio y settings.~~ Hecho;
-   falta la prueba de Home → volver.
-4. ~~Assets y rutas internas; mods y música.~~ Hecho; el audio queda por
-   validar.
+   menú.~~ Hecho; validado en el Redmi 8A.
+3. ~~Ciclo de vida: suspender/reanudar, recrear GL, audio y settings.~~ Hecho
+   y probado un ciclo Home → volver.
+4. ~~Assets y rutas internas; mods y música.~~ Hecho; la extracción se probó
+   desde cero con `pm clear`; el audio queda por validar.
 5. ~~Instalar SDK/NDK/targets y ejecutar `scripts/package-android-assets.sh` +
-   `cargo apk build`.~~ Hecho; falta `adb devices` y ejecutar el APK.
+   `cargo apk build`.~~ Hecho y ejecutado en un móvil arm64; falta el emulador
+   x86_64.
 6. Entrada táctil mínima y HUD adaptable.
 7. APK release arm64/x86_64 y documentación de build reproducible. El APK de
-   prueba ya se genera; falta la keystore definitiva y la prueba en dispositivo.
+   prueba ya se genera; falta la keystore definitiva y la prueba en emulador
+   x86_64.

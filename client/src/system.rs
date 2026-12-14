@@ -20,10 +20,14 @@ pub struct SystemStats {
 
 impl SystemStats {
     pub fn new() -> Self {
-        let mut system = System::new_all().ok();
+        // `new_all` escanea todos los procesos y en Android usa `kcmp`, una
+        // syscall bloqueada por seccomp (SIGSYS). Para F3 solo hacen falta CPU
+        // y memoria, así que se crea el sistema vacío y se refrescan esas dos
+        // secciones.
+        let mut system = System::new().ok();
         if let Some(system) = &mut system {
-            // `new_all` ya toma una muestra; este refresco permite que la
-            // primera lectura de CPU no sea 0.
+            // El primer refresco de CPU da 0 porque necesita dos muestras;
+            // el siguiente ya calcula el uso real.
             system.refresh_cpu_usage();
             system.refresh_memory();
         }
