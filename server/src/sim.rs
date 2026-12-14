@@ -271,6 +271,7 @@ pub fn run(
     map: String,
     mode: String,
     max_players: u32,
+    dedicated: bool,
 ) -> RunOutcome {
     let handle = match bind(bind_addr) {
         Ok(h) => h,
@@ -284,6 +285,11 @@ pub fn run(
     // `WORLD_SYNC_INTERVAL`, a todos para recuperar un `BlockChanged` perdido.
     let mut mod_blocks: Vec<Block> = Vec::new();
     let teams = mode.eq_ignore_ascii_case("teams");
+    if dedicated {
+        log::info!("modo dedicado: el servidor sigue activo al salir cualquier jugador");
+    } else {
+        log::info!("host & play: el servidor se apagará al salir el host");
+    }
     let mut sessions = SessionTable::new();
     // Límite de Hello por IP, no por sesión: un cliente sin Welcome no puede
     // crear sesiones en bucle ni inundar el servidor.
@@ -292,11 +298,13 @@ pub fn run(
     let mut last_world_sync = Instant::now()
         .checked_sub(WORLD_SYNC_INTERVAL)
         .unwrap_or_else(Instant::now);
-    // El primer jugador conectado es el host y el único que puede reiniciar o
-    // apagar el servidor. Si se va, el siguiente más antiguo hereda el rol.
+    // En host & play el primer jugador conectado es el host y el único que
+    // puede reiniciar o apagar el servidor. Si se va, el servidor se apaga.
+    // En dedicado no hay host de partida: el proceso se gestiona por consola.
     let mut host_id: Option<u32> = None;
-    // Cada granada recuerda quién la lanzó para acreditar la baja si mata.
-    let mut grenades: Vec<(Grenade, u32)> = Vec::new();
+    // Cada granada recuerda quién la lanzó y su equipo para acreditar la baja
+    // y no dañar a los compañeros.
+    let mut grenades: Vec<(Grenade, u32, Team)> = Vec::new();
     // Los scripts `.lua` del directorio `scripts/` se cargan al arrancar y
     // sus logs se entregan a los clientes al conectarse (o al estar ya
     // conectados). Un error de sintaxis o excepción no tumba el servidor.
@@ -418,6 +426,7 @@ pub fn run(
                         };
                         send_msg(&handle.socket, from, &welcome);
                         if is_new {
+                            let team = sessions.assign_team(from, teams);
                             for block in &mod_blocks {
                                 send_msg(
                                     &handle.socket,
@@ -439,10 +448,10 @@ pub fn run(
                             let joined = ServerMsg::PlayerJoined {
                                 id,
                                 name: assigned.clone(),
-                                team: Team::for_player(id, teams),
+                                team,
                             };
                             broadcast(&handle.socket, &sessions, &joined);
-                            if host_id.is_none() {
+                            if !dedicated && host_id.is_none() {
                                 host_id = Some(id);
                                 broadcast_chat(
                                     &handle.socket,
@@ -504,6 +513,17 @@ pub fn run(
                         };
                         match parse_command(&clean) {
                             Some(ChatCommand::Server(action)) => {
+                                if dedicated {
+                                    send_chat(
+                                        &handle.socket,
+                                        from,
+                                        ChatLine::error(
+                                            "",
+                                            "El servidor es dedicado; no hay host que reinicie o apague el proceso desde el juego.",
+                                        ),
+                                    );
+                                    continue;
+                                }
                                 if Some(sender_id) != host_id {
                                     send_chat(
                                         &handle.socket,
@@ -587,6 +607,17 @@ pub fn run(
                         };
                         let sender_id = session.id;
                         let sender_name = session.name.clone();
+                        if dedicated {
+                            send_chat(
+                                &handle.socket,
+                                from,
+                                ChatLine::error(
+                                    "",
+                                    "El servidor es dedicado; no hay host que reinicie o apague el proceso desde el juego.",
+                                ),
+                            );
+                            continue;
+                        }
                         if Some(sender_id) != host_id {
                             send_chat(
                                 &handle.socket,
@@ -639,8 +670,9 @@ pub fn run(
                                 name: session.name,
                             },
                         );
-                        if host_id == Some(session.id) {
-                            // El host se ha ido: el servidor se apaga entero.
+                        if !dedicated && host_id == Some(session.id) {
+                            // En host & play, si el host se ha ido el servidor
+                            // se apaga entero. En dedicado sigue funcionando.
                             broadcast(
                                 &handle.socket,
                                 &sessions,
@@ -703,7 +735,7 @@ pub fn run(
                         // campos del paquete y se usa el ojo y la mirada que el
                         // servidor ya conoce de este jugador.
                         let now = Instant::now();
-                        let (attacker_id, origin, dir, airborne) = {
+                        let (attacker_id, origin, dir, airborne, attacker_team) = {
                             let Some(attacker) = sessions.sessions.get_mut(&from) else {
                                 continue;
                             };
@@ -723,6 +755,7 @@ pub fn run(
                                 attacker.state.eye_position(),
                                 aim_dir(&attacker.input),
                                 !attacker.state.on_ground,
+                                attacker.team,
                             )
                         };
 
@@ -737,12 +770,17 @@ pub fn run(
                         );
 
                         // Objetivo y zona más cercanos al rayo, solo entre
-                        // vivos. `melee_target` descarta lo que queda detrás de
-                        // una pared o del piso.
+                        // vivos y enemigos. En TDM los compañeros no son
+                        // dañables; `melee_target` descarta lo que queda detrás
+                        // de una pared o del piso.
                         let candidates: Vec<TargetState> = sessions
                             .sessions
                             .values()
-                            .filter(|s| s.id != attacker_id && s.state.health > 0.0)
+                            .filter(|s| {
+                                s.id != attacker_id
+                                    && s.state.health > 0.0
+                                    && !s.team.is_friendly(attacker_team)
+                            })
                             .map(|s| TargetState {
                                 id: s.id,
                                 feet: s.state.position,
@@ -811,6 +849,7 @@ pub fn run(
                         let dir = aim_dir(&thrower.input);
                         let origin = thrower.state.eye_position() + dir * 0.3;
                         let owner = thrower.id;
+                        let owner_team = thrower.team;
 
                         let id = next_grenade_id;
                         next_grenade_id += 1;
@@ -818,7 +857,7 @@ pub fn run(
                         if grenades.len() >= MAX_GRENADES {
                             grenades.remove(0);
                         }
-                        grenades.push((g, owner));
+                        grenades.push((g, owner, owner_team));
                         let spawn = ServerMsg::GrenadeSpawn { id, origin, dir };
                         broadcast(&handle.socket, &sessions, &spawn);
                     }
@@ -837,11 +876,12 @@ pub fn run(
                 name: session.name.clone(),
             };
             broadcast(&handle.socket, &sessions, &left);
-            if host_id == Some(session.id) {
+            if !dedicated && host_id == Some(session.id) {
                 host_left = true;
             }
         }
-        // El host no se hereda: si desaparece, el servidor completo se apaga.
+        // En host & play el host no se hereda: si desaparece, el servidor se
+        // apaga. En dedicado no hay host que apague el proceso.
         if host_left {
             log::info!("el host se ha desconectado; apagando el servidor");
             broadcast(
@@ -909,12 +949,17 @@ pub fn run(
 
             // Simular granadas y aplicar daño solo a jugadores vivos.
             let mut exploded = Vec::new();
-            for (g, owner) in grenades.iter_mut() {
+            for (g, owner, owner_team) in grenades.iter_mut() {
                 if g.step(&world, 1.0 / TICK_HZ as f32) {
                     exploded.push((g.id, g.pos));
-                    let mut killed = false;
+                    let mut credited_kills = 0u32;
                     for s in sessions.sessions.values_mut() {
                         if s.is_dead() {
+                            continue;
+                        }
+                        // El lanzador puede dañarse a sí mismo, pero nunca a un
+                        // compañero de equipo. En FFA no hay equipos reales.
+                        if s.id != *owner && s.team.is_friendly(*owner_team) {
                             continue;
                         }
                         let center = s.state.position + Vec3::Y * 0.9;
@@ -935,15 +980,18 @@ pub fn run(
                                     zone,
                                     impulse: radial * strength + Vec3::Y * 3.0,
                                 });
-                                killed = true;
+                                // Un suicidio no acredita una baja al lanzador.
+                                if s.id != *owner {
+                                    credited_kills = credited_kills.saturating_add(1);
+                                }
                             }
                         }
                     }
-                    if killed
+                    if credited_kills > 0
                         && let Some(thrower) =
                             sessions.sessions.values_mut().find(|s| s.id == *owner)
                     {
-                        thrower.kills = thrower.kills.saturating_add(1);
+                        thrower.kills = thrower.kills.saturating_add(credited_kills);
                     }
                 }
             }
@@ -953,7 +1001,7 @@ pub fn run(
                 let msg2 = ServerMsg::GrenadeExplosion { id, pos };
                 broadcast(&handle.socket, &sessions, &msg2);
             }
-            grenades.retain(|(g, _)| !g.exploded);
+            grenades.retain(|(g, _, _)| !g.exploded);
 
             // Mods autoritativos: cada runtime recibe el estado de todos los
             // jugadores y sus acciones se aplican antes del snapshot para que
@@ -1047,7 +1095,7 @@ pub fn run(
                         ping_ms: s.ping_ms,
                         kills: s.kills,
                         deaths: s.deaths,
-                        team: Team::for_player(s.id, teams),
+                        team: s.team,
                     }
                 })
                 .collect();

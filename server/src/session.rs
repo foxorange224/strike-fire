@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
-use sf_common::protocol::DeathInfo;
+use sf_common::protocol::{DeathInfo, Team};
 
 /// Sin paquetes durante este tiempo, la sesión se considera desconectada.
 /// El cliente envía un `Ping` cada 2 s como keepalive.
@@ -102,6 +102,8 @@ pub struct Session {
     pub ping_ms: u32,
     pub kills: u32,
     pub deaths: u32,
+    /// Equipo asignado al entrar en partida. En FFA es `Team::None`.
+    pub team: Team,
     /// Fichas de voz: se rellenan a 50 paquetes/s y la ráfaga inicial permite
     /// recuperar el retardo de unos pocos paquetes perdidos.
     pub voice_tokens: f32,
@@ -221,6 +223,7 @@ impl SessionTable {
                 ping_ms: 0,
                 kills: 0,
                 deaths: 0,
+                team: Team::None,
                 voice_tokens: sf_common::voice::VOICE_BURST_PACKETS,
                 voice_last: Instant::now(),
                 input_bucket: TokenBucket::new(INPUT_RATE_PER_SEC, INPUT_BURST),
@@ -229,6 +232,42 @@ impl SessionTable {
             },
         );
         (id, true)
+    }
+
+    /// Asigna equipo a una sesión nueva equilibrando los tamaños. Los
+    /// jugadores que ya tienen equipo lo conservan. En empate se usa el id
+    /// como desempate determinista para no meter siempre al primero en Rojo.
+    pub fn assign_team(&mut self, addr: SocketAddr, teams: bool) -> Team {
+        let Some((id, current)) = self.sessions.get(&addr).map(|s| (s.id, s.team)) else {
+            return Team::None;
+        };
+        if !teams {
+            if let Some(session) = self.sessions.get_mut(&addr) {
+                session.team = Team::None;
+            }
+            return Team::None;
+        }
+        if current != Team::None {
+            return current;
+        }
+        let mut red = 0usize;
+        let mut blue = 0usize;
+        for session in self.sessions.values().filter(|s| s.id != id) {
+            match session.team {
+                Team::Red => red += 1,
+                Team::Blue => blue += 1,
+                Team::None => {}
+            }
+        }
+        let team = match red.cmp(&blue) {
+            std::cmp::Ordering::Less => Team::Red,
+            std::cmp::Ordering::Greater => Team::Blue,
+            std::cmp::Ordering::Equal => Team::for_player(id, true),
+        };
+        if let Some(session) = self.sessions.get_mut(&addr) {
+            session.team = team;
+        }
+        team
     }
 
     /// Nombre libre para una sesión nueva. Compara sin mayúsculas con todos los
@@ -289,5 +328,37 @@ mod tests {
             !bucket.try_consume(now),
             "la recarga debe quedar limitada a la ráfaga"
         );
+    }
+
+    #[test]
+    fn los_equipos_se_equilibran_al_entrar_y_se_conservan() {
+        let world = sf_common::world::World::test_map();
+        let mut table = SessionTable::new();
+        let addr = |port: u16| SocketAddr::from(([127, 0, 0, 1], port));
+        let mut teams = Vec::new();
+        for port in 1..=4 {
+            table.get_or_create(addr(port), &world);
+            teams.push(table.assign_team(addr(port), true));
+        }
+
+        let red = teams.iter().filter(|team| **team == Team::Red).count();
+        let blue = teams.iter().filter(|team| **team == Team::Blue).count();
+        assert_eq!(red, 2, "reparto: {teams:?}");
+        assert_eq!(blue, 2, "reparto: {teams:?}");
+
+        // Repetir la asignación (Hello duplicado) no mueve al jugador.
+        for (port, team) in (1..=4).zip(teams.iter()) {
+            assert_eq!(table.assign_team(addr(port), true), *team);
+        }
+    }
+
+    #[test]
+    fn en_ffa_no_hay_equipos() {
+        let world = sf_common::world::World::test_map();
+        let mut table = SessionTable::new();
+        let addr = SocketAddr::from(([127, 0, 0, 1], 10));
+        table.get_or_create(addr, &world);
+        assert_eq!(table.assign_team(addr, false), Team::None);
+        assert_eq!(table.sessions[&addr].team, Team::None);
     }
 }

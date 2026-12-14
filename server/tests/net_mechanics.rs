@@ -9,12 +9,32 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use glam::Vec3;
+use sf_common::chat::ServerAction;
 use sf_common::consts::PROTOCOL_VERSION;
 use sf_common::physics::InputCommand;
 use sf_common::physics::movement::MovementFlags;
-use sf_common::protocol::{ClientMsg, PlayerState, ServerMsg, Snapshot};
+use sf_common::protocol::{ClientMsg, PlayerState, ServerMsg, Snapshot, Team};
 
 struct ServerGuard(Child);
+
+impl ServerGuard {
+    /// `true` si el proceso terminó dentro del plazo. Se consulta sin esperar
+    /// al `Drop` para distinguir un apagado limpio de un cuelgue.
+    fn exited_within(&mut self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if matches!(self.0.try_wait(), Ok(Some(_))) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        false
+    }
+
+    fn is_running(&mut self) -> bool {
+        matches!(self.0.try_wait(), Ok(None))
+    }
+}
 
 impl Drop for ServerGuard {
     fn drop(&mut self) {
@@ -31,6 +51,7 @@ struct Probe {
     spawn_events: u32,
     explosion_events: u32,
     swings: u32,
+    shutdown: bool,
 }
 
 impl Probe {
@@ -45,6 +66,7 @@ impl Probe {
             spawn_events: 0,
             explosion_events: 0,
             swings: 0,
+            shutdown: false,
         }
     }
 
@@ -68,6 +90,7 @@ impl Probe {
                     Ok(ServerMsg::GrenadeExplode { .. })
                     | Ok(ServerMsg::GrenadeExplosion { .. }) => self.explosion_events += 1,
                     Ok(ServerMsg::MeleeSwing { .. }) => self.swings += 1,
+                    Ok(ServerMsg::ServerShutdown { .. }) => self.shutdown = true,
                     _ => {}
                 },
                 Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
@@ -144,6 +167,57 @@ fn wait_until(
     false
 }
 
+fn keepalive3(a: &Probe, b: &Probe, c: &Probe) {
+    let neutral = InputCommand::default();
+    a.send(&ClientMsg::Input(neutral));
+    b.send(&ClientMsg::Input(neutral));
+    c.send(&ClientMsg::Input(neutral));
+}
+
+fn pump3(a: &mut Probe, b: &mut Probe, c: &mut Probe) {
+    a.pump();
+    b.pump();
+    c.pump();
+}
+
+fn wait_until3(
+    a: &mut Probe,
+    b: &mut Probe,
+    c: &mut Probe,
+    timeout: Duration,
+    mut check: impl FnMut(&Probe, &Probe, &Probe) -> bool,
+) -> bool {
+    let deadline = Instant::now() + timeout;
+    let mut last_keepalive = Instant::now() - Duration::from_secs(1);
+    while Instant::now() < deadline {
+        pump3(a, b, c);
+        if last_keepalive.elapsed() >= Duration::from_millis(250) {
+            keepalive3(a, b, c);
+            last_keepalive = Instant::now();
+        }
+        if check(a, b, c) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(4));
+    }
+    false
+}
+
+/// Lanza el binario del servidor en un puerto aislado por proceso.
+fn spawn_server(port: u16, extra: &[&str]) -> ServerGuard {
+    let bind = format!("127.0.0.1:{port}");
+    let mut args = vec!["--bind", bind.as_str(), "--name", "Probe"];
+    args.extend_from_slice(extra);
+    let server = Command::new(env!("CARGO_BIN_EXE_sf-server"))
+        .args(args)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("lanzar sf-server");
+    std::thread::sleep(Duration::from_millis(700));
+    ServerGuard(server)
+}
+
 /// Yaw/pitch que apuntan del ojo de A al centro del torso de B. El servidor
 /// usa esta orientación, no el campo `dir` del ataque.
 fn aim_input(a: &Probe, b: &Probe) -> InputCommand {
@@ -175,14 +249,7 @@ fn melee(a: &Probe, b: &Probe) {
 fn mecanicas_autoritativas_por_udp() {
     // Un puerto distinto por proceso evita choques entre ejecuciones.
     let port = 27200 + (std::process::id() % 300) as u16;
-    let server = Command::new(env!("CARGO_BIN_EXE_sf-server"))
-        .args(["--bind", &format!("127.0.0.1:{port}"), "--name", "Probe"])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("lanzar sf-server");
-    let _guard = ServerGuard(server);
-    std::thread::sleep(Duration::from_millis(700));
+    let _guard = spawn_server(port, &[]);
 
     let mut a = Probe::new(port);
     let mut b = Probe::new(port);
@@ -375,5 +442,195 @@ fn mecanicas_autoritativas_por_udp() {
             b.health() > 99.0 && (b.me().pos - spawn_b).length() < 0.35
         }),
         "el auto-respawn tras K no devolvió a B a su spawn"
+    );
+}
+
+#[test]
+fn equipos_equilibrados_y_sin_fuego_amigo() {
+    let port = 27600 + (std::process::id() % 200) as u16;
+    let _guard = spawn_server(port, &["--mode", "teams"]);
+    let mut a = Probe::new(port);
+    let mut b = Probe::new(port);
+    let mut c = Probe::new(port);
+    a.handshake();
+    b.handshake();
+    c.handshake();
+
+    assert!(
+        wait_until3(&mut a, &mut b, &mut c, Duration::from_secs(3), |a, b, c| {
+            a.latest.as_ref().is_some_and(|s| s.players.len() >= 3)
+                && b.latest.as_ref().is_some_and(|s| s.players.len() >= 3)
+                && c.latest.as_ref().is_some_and(|s| s.players.len() >= 3)
+        }),
+        "los tres jugadores no aparecen en los snapshots"
+    );
+    assert!(
+        wait_until3(&mut a, &mut b, &mut c, Duration::from_secs(3), |a, b, c| {
+            a.me().movement.has(MovementFlags::ON_GROUND)
+                && b.me().movement.has(MovementFlags::ON_GROUND)
+                && c.me().movement.has(MovementFlags::ON_GROUND)
+        }),
+        "los jugadores no aterrizaron"
+    );
+
+    // Primer servidor limpio: ids 1, 2 y 3. El reparto equilibrado deja a A y
+    // C en el mismo equipo y a B en el contrario.
+    assert_eq!(a.me().team, Team::Blue, "id 1 debería ser Azul");
+    assert_eq!(b.me().team, Team::Red, "id 2 debería ser Rojo");
+    assert_eq!(c.me().team, Team::Blue, "id 3 debería ser Azul");
+
+    // Melee contra un enemigo: sigue haciendo daño normal.
+    let before_b = b.health();
+    melee(&a, &b);
+    assert!(
+        wait_until3(
+            &mut a,
+            &mut b,
+            &mut c,
+            Duration::from_millis(700),
+            |_, b, _| { (b.health() - (before_b - 10.0)).abs() < 0.01 }
+        ),
+        "el melee contra un enemigo no hizo daño: {} → {}",
+        before_b,
+        b.health()
+    );
+
+    // Melee contra el compañero: debe descartarse antes de calcular el golpe.
+    // Se espera el cooldown del servidor para que el ataque no se ignore por
+    // cadencia y la prueba mida de verdad el filtro de equipo.
+    std::thread::sleep(Duration::from_millis(400));
+    let before_c = c.health();
+    melee(&a, &c);
+    std::thread::sleep(Duration::from_millis(400));
+    pump3(&mut a, &mut b, &mut c);
+    assert!(
+        (c.health() - before_c).abs() < 0.01,
+        "el melee dañó al compañero de equipo: {} → {}",
+        before_c,
+        c.health()
+    );
+
+    let before_a = a.health();
+    let before_b = b.health();
+
+    // Granada a los pies de A: debe dañarse a sí mismo y al enemigo B, pero
+    // dejar intacto al compañero C.
+    a.send(&ClientMsg::Input(InputCommand {
+        pitch: -90.0,
+        ..Default::default()
+    }));
+    std::thread::sleep(Duration::from_millis(15));
+    a.send(&ClientMsg::ThrowGrenade {
+        origin: Vec3::splat(-9999.0),
+        dir: Vec3::X,
+    });
+    assert!(
+        wait_until3(&mut a, &mut b, &mut c, Duration::from_secs(5), |a, b, _| {
+            a.health() < before_a - 20.0 && b.health() < before_b - 10.0
+        }),
+        "la granada no dañó al lanzador o al enemigo: A {}→{}, B {}→{}, C {}",
+        before_a,
+        a.health(),
+        before_b,
+        b.health(),
+        c.health()
+    );
+    pump3(&mut a, &mut b, &mut c);
+    assert!(
+        (c.health() - before_c).abs() < 0.01,
+        "el compañero de equipo recibió fuego amigo: {} → {}",
+        before_c,
+        c.health()
+    );
+}
+
+#[test]
+fn el_servidor_dedicado_sigue_tras_irse_el_host() {
+    let port = 27850 + (std::process::id() % 100) as u16;
+    let mut guard = spawn_server(port, &["--dedicated"]);
+    let mut a = Probe::new(port);
+    let mut b = Probe::new(port);
+    a.handshake();
+    b.handshake();
+    assert!(
+        wait_until(&mut a, &mut b, Duration::from_secs(2), |a, b| {
+            a.latest.as_ref().is_some_and(|s| s.players.len() >= 2)
+                && b.latest.as_ref().is_some_and(|s| s.players.len() >= 2)
+        }),
+        "los dos jugadores no aparecen en los snapshots"
+    );
+
+    // A fue el primero en entrar (sería el host en host & play). Al salir, el
+    // servidor dedicado debe seguir vivo y dejar a B en partida.
+    a.send(&ClientMsg::Disconnect);
+    assert!(
+        wait_until(&mut a, &mut b, Duration::from_secs(2), |_, b| {
+            b.latest.as_ref().is_some_and(|s| s.players.len() == 1)
+        }),
+        "el servidor dedicado se apagó o no actualizó la lista al irse A"
+    );
+    assert!(
+        guard.is_running(),
+        "el proceso dedicado terminó al irse el primer jugador"
+    );
+
+    // El comando de apagado solo existe en host & play: en dedicado debe
+    // rechazarse y el tick debe seguir avanzando.
+    b.send(&ClientMsg::ServerCommand {
+        action: ServerAction::Shutdown,
+    });
+    std::thread::sleep(Duration::from_millis(150));
+    b.pump();
+    let tick = b.latest.as_ref().expect("snapshot de B").tick;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut advanced = false;
+    while Instant::now() < deadline {
+        b.send(&ClientMsg::Input(InputCommand::default()));
+        b.pump();
+        if b.latest
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.tick > tick)
+        {
+            advanced = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(8));
+    }
+    assert!(
+        advanced,
+        "el servidor dedicado se apagó tras un /server shutdown de un cliente"
+    );
+    assert!(
+        guard.is_running(),
+        "el proceso dedicado terminó tras un /server shutdown de un cliente"
+    );
+}
+
+#[test]
+fn host_and_play_se_apaga_al_irse_el_host() {
+    let port = 28000 + (std::process::id() % 150) as u16;
+    let mut guard = spawn_server(port, &[]);
+    let mut a = Probe::new(port);
+    let mut b = Probe::new(port);
+    a.handshake();
+    b.handshake();
+    assert!(
+        wait_until(&mut a, &mut b, Duration::from_secs(2), |a, b| {
+            a.latest.as_ref().is_some_and(|s| s.players.len() >= 2)
+                && b.latest.as_ref().is_some_and(|s| s.players.len() >= 2)
+        }),
+        "los dos jugadores no aparecen en los snapshots"
+    );
+
+    // Sin `--dedicated`, A es el host. Al desconectarse, el servidor avisa a
+    // los demás y apaga el proceso.
+    a.send(&ClientMsg::Disconnect);
+    assert!(
+        wait_until(&mut a, &mut b, Duration::from_secs(2), |_, b| b.shutdown),
+        "B no recibió ServerShutdown al irse el host"
+    );
+    assert!(
+        guard.exited_within(Duration::from_secs(2)),
+        "el servidor host & play siguió vivo tras irse el host"
     );
 }

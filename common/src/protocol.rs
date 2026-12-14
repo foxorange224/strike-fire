@@ -50,6 +50,15 @@ impl Team {
             Team::Blue
         }
     }
+
+    /// Dos jugadores de un mismo equipo real no deben dañarse entre sí. En
+    /// FFA (`None`) no hay equipos y todo el mundo es dañable.
+    pub fn is_friendly(self, other: Team) -> bool {
+        matches!(
+            (self, other),
+            (Team::Red, Team::Red) | (Team::Blue, Team::Blue)
+        )
+    }
 }
 
 /// Estado de un jugador que viaja en cada snapshot (60 Hz).
@@ -254,4 +263,20 @@ pub enum Msg {
         round: u32,
         state: u8,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn el_fuego_amigo_solo_afecta_a_equipos_reales() {
+        assert!(Team::Red.is_friendly(Team::Red));
+        assert!(Team::Blue.is_friendly(Team::Blue));
+        assert!(!Team::Red.is_friendly(Team::Blue));
+        assert!(!Team::Blue.is_friendly(Team::Red));
+        // En FFA nadie comparte equipo: `None` no es amigo de `None`.
+        assert!(!Team::None.is_friendly(Team::None));
+        assert!(!Team::None.is_friendly(Team::Red));
+    }
 }

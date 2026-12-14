@@ -1,8 +1,8 @@
 //! `sf-server` — servidor autoritativo.
 //!
-//! **Estado actual (Fase 1, Paso 0):** esqueleto del binario. La simulación
-//! autoritativa y el transporte UDP llegan en el Paso 5; la física y el
-//! protocolo que usará ya están en `sf-common`.
+//! Simulación autoritativa y transporte UDP. Sin `--dedicated` funciona como
+//! host & play: el servidor se apaga cuando se va el host. Con `--dedicated`
+//! sigue activo aunque se desconecten todos los jugadores.
 
 use std::env;
 
@@ -24,9 +24,11 @@ fn main() {
     let mut map = DEFAULT_MAP.to_string();
     let mut mode = DEFAULT_MODE.to_string();
     let mut max_players = DEFAULT_MAX_PLAYERS;
+    let mut dedicated = false;
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--dedicated" => dedicated = true,
             "--bind" => {
                 if let Some(addr) = args.next() {
                     bind = addr;
@@ -59,7 +61,8 @@ fn main() {
             "--help" | "-h" => {
                 println!(
                     "uso: sf-server [--bind {DEFAULT_BIND}] [--name \"{DEFAULT_NAME}\"] \
-                     [--map {DEFAULT_MAP}] [--mode ffa|teams] [--max-players {DEFAULT_MAX_PLAYERS}]"
+                     [--map {DEFAULT_MAP}] [--mode ffa|teams] [--max-players {DEFAULT_MAX_PLAYERS}] \
+                     [--dedicated]"
                 );
                 return;
             }
@@ -84,12 +87,16 @@ fn main() {
         }
     };
 
-    log::info!("sf-server {} (Fase 1)", env!("CARGO_PKG_VERSION"));
+    log::info!("sf-server {}", env!("CARGO_PKG_VERSION"));
     log::info!("tick de simulación: {} Hz", sf_common::consts::TICK_HZ);
     log::info!("mapa: {map}  modo: {mode}  máximo: {max_players} jugadores");
+    log::info!(
+        "modalidad: {}",
+        if dedicated { "dedicado" } else { "host & play" }
+    );
     log::info!("listo para escuchar en {bind}");
     let addr: std::net::SocketAddr = bind.parse().expect("bind addr invalido");
-    let outcome = sim::run(addr, name, map, mode.to_string(), max_players);
+    let outcome = sim::run(addr, name, map, mode.to_string(), max_players, dedicated);
     if outcome == sim::RunOutcome::Restart {
         restart_process();
     }

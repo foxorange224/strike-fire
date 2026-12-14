@@ -22,6 +22,7 @@ abierto a OpenGL ES 2.0 / Android.
 | **Chat de voz** (captura, remuestreo, PTT/umbral/mic abierto, reproducción posicional) | ✅ |
 | **Scripts Lua** (intérprete `mlua`, puente `print`/`sf.log`, errores en rojo) | ✅ |
 | **Combate por zonas** (cabeza/torso/brazos/piernas, cooldown y ragdoll visual) | ✅ |
+| **TDM y servidor dedicado** (equipos equilibrados, sin fuego amigo, `--dedicated`) | ✅ |
 
 ## Requisitos
 
@@ -46,14 +47,20 @@ aviso solo con **Cerrar** y no se entra en un bucle de relanzamientos.
 ```bash
 cargo run -p sf-client              # cliente (modo offline)
 cargo run -p sf-client -- --connect 127.0.0.1:27015   # conectar a un servidor
-cargo run -p sf-server              # servidor autoritativo (0.0.0.0:27015)
+cargo run -p sf-server              # host & play: se apaga al salir el host
+cargo run -p sf-server -- --dedicated   # servidor dedicado: sigue activo
 cargo test --workspace              # tests de física, tick, red y ajustes
 ```
 
-El servidor acepta `--bind`, `--name`, `--map`, `--mode ffa|teams` y
-`--max-players`. El cliente puede crear un servidor local desde el menú; en
-Windows lo lanza sin ventana de consola. La búsqueda LAN escucha anuncios UDP
-en el puerto 27016 y el juego usa el 27015.
+El servidor acepta `--bind`, `--name`, `--map`, `--mode ffa|teams`,
+`--max-players` y `--dedicated`. Sin `--dedicated` funciona como host & play:
+el primer jugador es el host, puede usar `/server restart` y `/server
+shutdown`, y el proceso se apaga cuando ese host se desconecta. Con
+`--dedicated` no hay host de partida: nadie apaga el servidor desde el juego y
+el proceso se detiene desde la consola o el gestor de servicios. El cliente
+puede crear un servidor local desde el menú; en Windows lo lanza sin ventana
+de consola. La búsqueda LAN escucha anuncios UDP en el puerto 27016 y el juego
+usa el 27015.
 
 Antes de conectar, escribe tu nombre directamente en el menú principal
 (campo **Nombre**). Se guarda en `settings.json` y viaja en el handshake. El
@@ -177,13 +184,21 @@ hacia atrás.
 |---|---|
 | `/connect <ip:puerto>` | Conecta (o cambia) a un servidor; valida la dirección |
 | `/disconnect` | Desconecta y vuelve al menú principal |
-| `/server restart` | Pide reiniciar el servidor (solo el host) |
-| `/server shutdown` | Pide apagar el servidor (solo el host) |
+| `/server restart` | Pide reiniciar el servidor (solo el host en host & play) |
+| `/server shutdown` | Pide apagar el servidor (solo el host en host & play) |
 | `/help` | Muestra la ayuda |
 
 `/server restart` hace que el proceso del servidor se reemplace (`exec` en
 Unix conserva el PID) y el cliente reconecta automáticamente. `/server
-shutdown` termina el proceso.
+shutdown` termina el proceso. En un servidor `--dedicated` estos comandos se
+rechazan: el proceso se controla desde fuera del juego.
+
+En `--mode teams` el servidor reparte a los jugadores en Rojo y Azul buscando
+equipos equilibrados al entrar (los que ya están conservan su equipo). El
+fuego amigo está desactivado en melee y explosiones; el lanzador de una
+granada sí puede dañarse a sí mismo. La tabla de `Tab` suma las bajas y
+muertes del snapshot para mostrar el marcador de cada equipo, sin mensajes
+nuevos en el protocolo v5.
 
 ## Texto enriquecido
 

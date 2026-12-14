@@ -17,7 +17,7 @@ pub mod world;
 
 use glow::HasContext;
 use sf_common::consts::TICK_DT;
-use sf_common::protocol::PlayerState as NetPlayerState;
+use sf_common::protocol::{PlayerState as NetPlayerState, Team};
 use sf_common::world::World;
 
 use crate::app::ConnectionStatus;
@@ -3696,7 +3696,34 @@ void main() {
         let row_px = (px * 0.8).round().max(1.0);
         let row_h = (row_px * 8.0 + 10.0 * px).max(20.0 * px);
         let panel_w = (740.0 * px).min((w - 24.0 * px).max(1.0));
-        let max_rows = (((h * 0.82 - 50.0 * px) / row_h).floor() as usize).max(1);
+        // Marcador de equipos: se calcula en el cliente sumando las bajas y
+        // muertes del snapshot. En FFA no hay equipos reales y no se muestra.
+        let (mut red_kills, mut red_deaths) = (0u32, 0u32);
+        let (mut blue_kills, mut blue_deaths) = (0u32, 0u32);
+        let mut has_teams = false;
+        for p in data.players {
+            match p.team {
+                Team::Red => {
+                    has_teams = true;
+                    red_kills = red_kills.saturating_add(p.kills);
+                    red_deaths = red_deaths.saturating_add(p.deaths);
+                }
+                Team::Blue => {
+                    has_teams = true;
+                    blue_kills = blue_kills.saturating_add(p.kills);
+                    blue_deaths = blue_deaths.saturating_add(p.deaths);
+                }
+                Team::None => {}
+            }
+        }
+        let team_summary =
+            has_teams.then_some(((red_kills, red_deaths), (blue_kills, blue_deaths)));
+        let team_bar_h = if team_summary.is_some() {
+            18.0 * px
+        } else {
+            0.0
+        };
+        let max_rows = (((h * 0.82 - 50.0 * px - team_bar_h) / row_h).floor() as usize).max(1);
 
         let mut rows: Vec<&NetPlayerState> = data.players.iter().collect();
         rows.sort_by(|a, b| {
@@ -3746,7 +3773,7 @@ void main() {
             rows.push(&offline_row);
         }
 
-        let panel_h = 50.0 * px + rows.len() as f32 * row_h + 8.0 * px;
+        let panel_h = 50.0 * px + rows.len() as f32 * row_h + 8.0 * px + team_bar_h;
         let bx = ((w - panel_w) * 0.5).round();
         let by = ((h - panel_h) * 0.5).round();
         self.hud
@@ -3768,6 +3795,30 @@ void main() {
             &title,
         );
 
+        if let Some(((red_kills, red_deaths), (blue_kills, blue_deaths))) = team_summary {
+            // Marcador de equipos calculado en el cliente sumando las bajas y
+            // muertes del snapshot. No requiere mensajes nuevos en v5.
+            let gap = 16.0 * px;
+            let max_w = (panel_w - 28.0 * px - gap) * 0.5;
+            let red_text = format!("Rojo  {red_kills}/{red_deaths}");
+            let blue_text = format!("Azul  {blue_kills}/{blue_deaths}");
+            let red_px = self.hud.text_pixel_to_fit(max_w, &red_text).min(mpx);
+            let blue_px = self.hud.text_pixel_to_fit(max_w, &blue_text).min(mpx);
+            let red_w = self.hud.text_width(red_px, &red_text);
+            let blue_w = self.hud.text_width(blue_px, &blue_text);
+            let bar_y = (by + 28.0 * px).round();
+            let x = bx + ((panel_w - red_w - blue_w - gap) * 0.5).round();
+            self.hud
+                .text_shadow(x, bar_y, red_px, Team::Red.color(), &red_text);
+            self.hud.text_shadow(
+                x + red_w + gap,
+                bar_y,
+                blue_px,
+                Team::Blue.color(),
+                &blue_text,
+            );
+        }
+
         let inner = (panel_w - 28.0 * px).max(20.0);
         let name_w = inner * 0.38;
         let team_w = inner * 0.10;
@@ -3782,7 +3833,7 @@ void main() {
         let state_x = deaths_x + deaths_w;
         let ping_x = state_x + state_w;
 
-        let header_y = (by + 34.0 * px).round();
+        let header_y = (by + 34.0 * px + team_bar_h).round();
         let head_col = [0.65, 0.72, 0.85, 1.0];
         self.hud
             .text_shadow(name_x, header_y, row_px, head_col, "Nombre");
@@ -3797,7 +3848,7 @@ void main() {
         self.hud
             .text_shadow(ping_x, header_y, row_px, head_col, "Ping");
 
-        let rows_y = (by + 48.0 * px).round();
+        let rows_y = (by + 48.0 * px + team_bar_h).round();
         for (i, p) in rows.iter().enumerate() {
             let ry = rows_y + i as f32 * row_h;
             // El fallback offline (id 0) también es "yo": resáltalo como tal.
