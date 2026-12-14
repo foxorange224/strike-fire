@@ -118,7 +118,18 @@ fn send_chat(socket: &UdpSocket, addr: SocketAddr, line: ChatLine) {
 
 /// Busca `mods/` junto al ejecutable o en el directorio de trabajo, igual que
 /// el cliente: así el servidor lanzado desde el repo encuentra los mismos mods.
+/// `SF_MODS_DIR` permite apuntar a otra carpeta sin mover archivos.
 fn find_mods_dir() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("SF_MODS_DIR") {
+        let path = PathBuf::from(dir);
+        if path.is_dir() {
+            return Some(path);
+        }
+        log::warn!(
+            "SF_MODS_DIR={} no es una carpeta; se busca mods/ junto al ejecutable",
+            path.display()
+        );
+    }
     let exe_mods = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|p| p.join("mods")));

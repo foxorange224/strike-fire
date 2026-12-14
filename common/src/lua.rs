@@ -1615,33 +1615,55 @@ mod tests {
     }
 
     #[test]
-    fn el_mod_boykisser_carga_y_anima() {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../mods/boykisser");
-        if !dir.join(MOD_FILE).is_file() {
-            return;
-        }
+    fn un_mod_mixto_declara_piel_y_hooks() {
+        let dir = temp_mod("mixto");
+        fs::write(
+            dir.join(MOD_FILE),
+            r#"
+mod = {
+    id = "mixto",
+    name = "Mixto",
+    kind = "both",
+    model = "modelo.mimodel",
+    textures = { body = "cuerpo.png", eyes = "ojos.png" },
+    permissions = { "skin.animate", "skin.blink" },
+    client = true,
+    server = false,
+}
+function mod.on_animate(state)
+    return { bones = { head = { x = 10, y = 0, z = 0 } } }
+end
+function mod.on_blink(state)
+    return 0.5
+end
+"#,
+        )
+        .unwrap();
+
         let meta = LuaModMeta::read(&dir).unwrap();
         assert_eq!(meta.kind, ModKind::Both);
         assert!(meta.is_skin());
         assert!(meta.client && !meta.server);
         assert_eq!(
             meta.textures.get("body").map(String::as_str),
-            Some("texture128.png")
+            Some("cuerpo.png")
         );
         assert_eq!(
             meta.textures.get("eyes").map(String::as_str),
             Some("ojos.png")
         );
+        assert!(meta.has_animate && meta.has_blink);
+
         let mut runtime = ModRuntime::load(&dir, ModHost::Client).unwrap();
         let state = ModState {
             time: 1.0,
-            walk: 0.0,
             ..ModState::default()
         };
-        let pose = runtime.animate(&state).unwrap().expect("pose del addon");
-        assert_ne!(pose.bones[1].x, 0.0, "la cabeza debe balancearse");
+        let pose = runtime.animate(&state).unwrap().expect("pose del mod");
+        assert_eq!(pose.bones[1].x, 10.0, "la cabeza debe rotar 10°");
         let blink = runtime.blink(&state).unwrap().unwrap();
-        assert!((0.0..=1.0).contains(&blink));
+        assert!((blink - 0.5).abs() < 1e-6);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1714,11 +1736,21 @@ end
 
     #[test]
     fn un_mod_de_cliente_no_arranca_en_servidor() {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../mods/boykisser");
-        if !dir.join(MOD_FILE).is_file() {
-            return;
-        }
+        let dir = temp_mod("solo_cliente");
+        fs::write(
+            dir.join(MOD_FILE),
+            r#"
+mod = {
+    id = "solo_cliente",
+    name = "Solo cliente",
+    client = true,
+    server = false,
+}
+"#,
+        )
+        .unwrap();
         assert!(ModRuntime::load(&dir, ModHost::Server).is_err());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

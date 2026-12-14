@@ -501,6 +501,15 @@ parpadeo usa la clave lógica `eyes` (`ojos.png`) para los ojos abiertos y
 los píxeles de la cara. En primera persona el brazo custom usa la misma ancla,
 longitud y orientación que la mano predeterminada.
 
+### Carpeta de mods y mods de servidor
+
+Cliente y servidor buscan los mods en este orden: la carpeta indicada por
+`SF_MODS_DIR` (si existe), `mods/` junto al ejecutable y `mods/` en el
+directorio de trabajo. El servidor ejecuta solo los mods que declaran
+`server = true`; los de solo cliente se ignoran sin error. Los cambios
+autoritativos de `sf.world.set_block` se reenvían a cada cliente al conectar y
+se repiten periódicamente para recuperar paquetes perdidos.
+
 ### Empaquetado para distribución
 
 Para distribuir un mod de piel, copia la carpeta `mods/<nombre-del-mod>/`

@@ -970,11 +970,11 @@ fn push_plane_vertices(
         ];
     }
 
-    // Boykisser es un modelo de cartulinas cruzadas: todas las piezas son
-    // planos. Sombear cada tarjeta según su normal hacía que las mejillas y
-    // el peto blancos destacaran como un halo despegado del cuerpo. Se usa un
-    // brillo único, el de las caras frontales, para que todas las tarjetas se
-    // integren con el blanco opaco del cuerpo.
+    // Los modelos de cartulinas cruzadas son todos planos. Sombear cada
+    // tarjeta según su normal hacía que las mejillas y el peto blancos
+    // destacaran como un halo despegado del cuerpo. Se usa un brillo único, el
+    // de las caras frontales, para que todas las tarjetas se integren con el
+    // blanco opaco del cuerpo.
     if !shape.hide_front.unwrap_or(false) {
         push_quad_uvs(
             vertices,

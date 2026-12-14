@@ -163,8 +163,19 @@ pub fn load_runtime(entry: &ModEntry, host: ModHost) -> Result<ModRuntime, Strin
 }
 
 /// Busca la carpeta `mods/` relativa al ejecutable actual o al directorio de
-/// trabajo. Devuelve la primera ruta que exista.
+/// trabajo. `SF_MODS_DIR` permite apuntar a otra carpeta (útil en pruebas y
+/// servidores instalados). Devuelve la primera ruta que exista.
 fn find_mods_dir() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("SF_MODS_DIR") {
+        let path = PathBuf::from(dir);
+        if path.is_dir() {
+            return Some(path);
+        }
+        log::warn!(
+            "SF_MODS_DIR={} no es una carpeta; se busca mods/ junto al ejecutable",
+            path.display()
+        );
+    }
     let exe_mods = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|p| p.join("mods")));

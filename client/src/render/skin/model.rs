@@ -131,7 +131,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_parse_boykisser_model() {
+    fn test_parse_model() {
         let json = r#"{
             "name": "test",
             "texture": "texture.png",

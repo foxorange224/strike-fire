@@ -820,10 +820,10 @@ mod tests {
     fn la_piel_elegida_sobrevive_al_json_y_el_campo_antiguo_es_none() {
         let mut s = Settings::default();
         assert_eq!(s.skin_mod, None);
-        s.skin_mod = Some("boykisser".to_string());
+        s.skin_mod = Some("mod_de_prueba".to_string());
         let json = serde_json::to_string(&s).expect("serializa");
         let back: Settings = serde_json::from_str(&json).expect("deserializa");
-        assert_eq!(back.skin_mod.as_deref(), Some("boykisser"));
+        assert_eq!(back.skin_mod.as_deref(), Some("mod_de_prueba"));
 
         // Un settings.json sin el campo debe conservar el modo histórico:
         // auto-seleccionar el primer mod válido.

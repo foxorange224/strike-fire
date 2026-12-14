@@ -5,6 +5,7 @@
 //! muerte, el respawn manual/automático y el daño en radio de la granada.
 
 use std::net::{SocketAddr, UdpSocket};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -52,6 +53,8 @@ struct Probe {
     explosion_events: u32,
     swings: u32,
     shutdown: bool,
+    block_changes: Vec<(Vec3, String)>,
+    chats: Vec<String>,
 }
 
 impl Probe {
@@ -67,6 +70,8 @@ impl Probe {
             explosion_events: 0,
             swings: 0,
             shutdown: false,
+            block_changes: Vec::new(),
+            chats: Vec::new(),
         }
     }
 
@@ -91,6 +96,10 @@ impl Probe {
                     | Ok(ServerMsg::GrenadeExplosion { .. }) => self.explosion_events += 1,
                     Ok(ServerMsg::MeleeSwing { .. }) => self.swings += 1,
                     Ok(ServerMsg::ServerShutdown { .. }) => self.shutdown = true,
+                    Ok(ServerMsg::BlockChanged { min, material, .. }) => {
+                        self.block_changes.push((min, material))
+                    }
+                    Ok(ServerMsg::Chat { line }) => self.chats.push(line.text),
                     _ => {}
                 },
                 Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
@@ -205,15 +214,26 @@ fn wait_until3(
 
 /// Lanza el binario del servidor en un puerto aislado por proceso.
 fn spawn_server(port: u16, extra: &[&str]) -> ServerGuard {
+    spawn_server_in(port, extra, None)
+}
+
+/// Variante con directorio de trabajo: el servidor busca `mods/` junto al
+/// ejecutable y, si no existe, en el directorio de trabajo.
+fn spawn_server_in(port: u16, extra: &[&str], cwd: Option<&Path>) -> ServerGuard {
     let bind = format!("127.0.0.1:{port}");
     let mut args = vec!["--bind", bind.as_str(), "--name", "Probe"];
     args.extend_from_slice(extra);
-    let server = Command::new(env!("CARGO_BIN_EXE_sf-server"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_sf-server"));
+    command
         .args(args)
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("lanzar sf-server");
+        .stderr(Stdio::null());
+    if let Some(cwd) = cwd {
+        command
+            .current_dir(cwd)
+            .env("SF_MODS_DIR", cwd.join("mods"));
+    }
+    let server = command.spawn().expect("lanzar sf-server");
     std::thread::sleep(Duration::from_millis(700));
     ServerGuard(server)
 }
@@ -633,4 +653,103 @@ fn host_and_play_se_apaga_al_irse_el_host() {
         guard.exited_within(Duration::from_secs(2)),
         "el servidor host & play siguió vivo tras irse el host"
     );
+}
+
+#[test]
+fn un_mod_lua_puro_del_servidor_cambia_el_mundo() {
+    let root = std::env::temp_dir().join(format!("sf_server_mod_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let mods = root.join("mods");
+    let server_mod = mods.join("arena");
+    let client_mod = mods.join("solo_cliente");
+    std::fs::create_dir_all(&server_mod).unwrap();
+    std::fs::create_dir_all(&client_mod).unwrap();
+    std::fs::write(
+        server_mod.join("mod.lua"),
+        r#"
+mod = {
+    id = "arena_lua",
+    name = "Arena Lua",
+    kind = "addon",
+    permissions = { "world.write", "chat" },
+    client = false,
+    server = true,
+}
+local announced = false
+function mod.on_server_start(state)
+    sf.world.set_block(-8, 0, -8, "piedra")
+end
+function mod.on_server_tick(state)
+    if not announced then
+        announced = true
+        sf.chat("mod de servidor listo")
+    end
+end
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        client_mod.join("mod.lua"),
+        r#"
+mod = {
+    id = "solo_cliente",
+    name = "Solo cliente",
+    kind = "addon",
+    permissions = { "world.write", "chat" },
+    client = true,
+    server = false,
+}
+function mod.on_server_start(state)
+    sf.world.set_block(-16, 0, -16, "metal")
+    sf.chat("no debería ejecutarse")
+end
+"#,
+    )
+    .unwrap();
+
+    let port = 28200 + (std::process::id() % 100) as u16;
+    let mut guard = spawn_server_in(port, &[], Some(&root));
+    let mut a = Probe::new(port);
+    a.handshake();
+
+    // El cliente recibe el bloque del mod al conectarse (el servidor reenvía
+    // los cambios autoritativos) y el chat del primer tick con jugadores.
+    let stone = Vec3::new(-8.0, 0.0, -8.0);
+    let metal = Vec3::new(-16.0, 0.0, -16.0);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut saw_block = false;
+    let mut saw_chat = false;
+    while Instant::now() < deadline && !(saw_block && saw_chat) {
+        a.send(&ClientMsg::Input(InputCommand::default()));
+        a.pump();
+        saw_block |= a
+            .block_changes
+            .iter()
+            .any(|(min, material)| *min == stone && material == "stone");
+        saw_chat |= a
+            .chats
+            .iter()
+            .any(|text| text.contains("mod de servidor listo"));
+        std::thread::sleep(Duration::from_millis(8));
+    }
+
+    assert!(
+        saw_block,
+        "el bloque del mod de servidor no llegó al cliente: {:?}",
+        a.block_changes
+    );
+    assert!(
+        saw_chat,
+        "el chat del mod de servidor no llegó al cliente: {:?}",
+        a.chats
+    );
+    assert!(
+        a.block_changes.iter().all(|(min, _)| *min != metal),
+        "un mod marcado server = false modificó el mundo"
+    );
+    assert!(
+        guard.is_running(),
+        "el servidor terminó al ejecutar un mod Lua puro"
+    );
+    let _ = std::fs::remove_dir_all(&root);
 }
