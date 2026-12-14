@@ -381,6 +381,15 @@ impl VoiceChat {
         self.mic_level.store(0, Ordering::Relaxed);
     }
 
+    /// Suelta micrófono y salida al suspender la actividad. La siguiente
+    /// llamada a `apply` reconstruye los streams porque se olvida la clave
+    /// aplicada.
+    pub fn suspend(&mut self) {
+        self.stop_streams();
+        self.applied = None;
+        self.status = "Suspendido".to_string();
+    }
+
     fn build_input(&mut self, id: &str) -> Result<(), String> {
         let host = cpal::default_host();
         let device = if id.trim().is_empty() {

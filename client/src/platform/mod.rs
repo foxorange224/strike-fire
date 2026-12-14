@@ -1,9 +1,11 @@
 //! Abstracción de plataforma.
 //!
-//! En Fase 1 solo existe el backend de escritorio (`winit` + `glutin`). La
-//! Fase 4 (Android) añadirá aquí otro módulo detrás del mismo tipo `GlWindow`,
-//! sin tocar la lógica de juego ni el renderer.
+//! El backend de ventana (`winit` + `glutin`) es común a escritorio y Android.
+//! Android añade la preparación del almacenamiento interno y la extracción de
+//! assets antes de crear la app.
 
+#[cfg(target_os = "android")]
+pub mod android;
 pub mod dialog;
 pub mod gl_window;
 pub mod graphics;

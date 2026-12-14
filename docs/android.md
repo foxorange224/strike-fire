@@ -1,9 +1,16 @@
 # Android — spike técnico
 
-Estado: **diseño, no ejecutado**. En este equipo no hay SDK ni NDK de Android
-(`ANDROID_HOME`, `ANDROID_NDK_HOME` y los targets `*-linux-android` no están
-instalados), así que el spike no se puede compilar ni probar aquí todavía. `adb`
-sí está disponible, pero no hay dispositivos conectados.
+Estado: **APK compilado y firmado, pendiente de ejecutar en dispositivo**. El
+SDK, el NDK, los targets `*-linux-android` y `cargo-apk` están instalados en el
+equipo de desarrollo; `cargo check` para Android y `cargo apk build --release`
+terminan correctamente para `arm64-v8a` y `x86_64`. No hay dispositivos ni
+emulador conectados, así que todavía no se ha validado el arranque real.
+
+El código incluye: entrada `cdylib`/`android_main`, logging a logcat,
+GLES 2.0, cabeceras de shader por perfil, ciclo de vida
+`suspend`/`resume`, extracción de assets al almacenamiento interno, `arboard`
+excluido y metadatos de `cargo-apk`. Falta la validación en dispositivo, la
+entrada táctil y la voz con permisos.
 
 Objetivo del spike: demostrar que el cliente actual puede arrancar en Android
 con **minSdk 26**, **NativeActivity**, ciclo de vida correcto y **OpenGL ES
@@ -14,20 +21,20 @@ completa y el chat de voz quedan fuera del primer corte.
 
 | Área | Estado | Trabajo previsto |
 |---|---|---|
-| `winit 0.30` | Compatible | Feature `android-native-activity`, `android_main` y `with_android_app`. |
-| `glutin 0.32` + EGL | Compatible | Contexto GLES 2.0; ya existen las rutas `RawWindowHandle::AndroidNdk` y `RawDisplayHandle::Android` en glutin. |
-| Renderer | Compatible en su mayoría | Los shaders usan el subconjunto GLSL 1.20/ES 1.00, pero hay que separar la cabecera `#version 120` y declarar precisión float. |
-| `glow` | Compatible | Todas las funciones usadas existen en GLES 2.0 salvo el formato interno `RGBA8`, que hay que cambiar a `RGBA`. |
-| Red UDP | Compatible | Permiso `INTERNET`; el transporte no cambia. |
-| Lua (`mlua`, `vendored`) | Compatible con NDK | Compila Lua en C con el NDK; hay que verificar el cross-build y mantener los límites actuales. |
-| Audio (`cpal 0.18`) | Compatible | Usa **solo AAudio** (no hay backend OpenSL); requiere API 26, que coincide con el minSdk elegido. |
-| Música (`rodio`) | Compatible | Va sobre cpal; los assets hay que extraerlos del APK. |
-| Ajustes y mods | **No compatible tal cual** | Android no permite escribir en el directorio de trabajo; usar `internal_data_path` y extraer assets. |
+| `winit 0.30` | Implementado | Feature `android-native-activity`, `android_main` y `with_android_app`. |
+| `glutin 0.32` + EGL | Implementado | Contexto GLES 2.0 y ventana creada con `finalize_window` tras elegir la configuración. No se ha ejecutado en un driver real. |
+| Renderer | Implementado | Las fuentes no llevan `#version`; `Shader::new` antepone GLSL 120 de escritorio o GLSL ES 100 con precisión en fragmento. |
+| `glow` | Implementado | `RGBA8` sustituido por `RGBA` en texturas y atlas. |
+| Red UDP | Implementado | Permiso `INTERNET`; el transporte v6 no cambia. |
+| Lua (`mlua`, `vendored`) | Compilado | Lua en C cross-compilado con el NDK r30 para ambas ABIs. |
+| Audio (`cpal 0.18`) | Implementado sin validar | Usa **solo AAudio** (no hay backend OpenSL); requiere API 26, que coincide con el minSdk elegido. |
+| Música (`rodio`) | Implementado sin validar | Va sobre cpal; los assets se extraen del APK. |
+| Ajustes y mods | Implementado | `internal_data_path`, `set_current_dir` y extracción de `assets/` y `mods/` con manifiesto. |
 | Portapapeles (`arboard`) | Excluido en Android | Queda detrás de `cfg(not(target_os = "android"))`; la UI de texto usa un stub sin portapapeles. |
-| Diálogos nativos (`rfd`) | **No aplica** | `rfd` solo se enlaza en Linux/Windows; el fallback actual ya registra el error y cierra. |
-| `sysinfo` / F3 | Compatible | `sysinfo 0.40` tiene backend Android; la GPU puede salir N/D. No es bloqueante. |
+| Diálogos nativos (`rfd`) | No aplica | `rfd` solo se enlaza en Linux/Windows; el fallback registra el error y cierra. |
+| `sysinfo` / F3 | Compilado sin validar | `sysinfo 0.40` tiene backend Android; la GPU puede salir N/D. No es bloqueante. |
 | Entrada | **Pendiente** | No hay teclado/ratón; hace falta una capa táctil (joystick, look, botones). |
-| Empaquetado | **Bloqueado** | Instalar SDK/NDK y `cargo-apk`; no hay toolchain local. |
+| Empaquetado | **APK compilado** | `strike-fire.apk` arm64/x86_64, firmado con clave de prueba; falta instalarlo y ejecutarlo. |
 
 ## Decisiones
 
@@ -50,29 +57,26 @@ completa y el chat de voz quedan fuera del primer corte.
 
 ## Estructura de build
 
-`client/Cargo.toml` necesita un `cdylib` además del binario de escritorio:
+`client/Cargo.toml` ya declara la biblioteca compartida además del binario de
+escritorio:
 
 ```toml
 [lib]
 name = "sf_client"
-crate-type = ["cdylib"]
-
-[[bin]]
-name = "sf-client"
-path = "src/main.rs"
+crate-type = ["cdylib", "rlib"]
 
 [target.'cfg(target_os = "android")'.dependencies]
 android_logger = "0.15"
-ndk = { version = "0.9", features = ["audio", "api-level-26"] }
+ndk = { version = "0.9", features = ["api-level-26"] }
 ```
 
-`winit` debe activar `android-native-activity`. Como la feature es global para
-el paquete, se puede poner en el workspace o en el `Cargo.toml` del cliente; en
-escritorio no añade dependencias nativas porque las de Android son
-target-specific.
+`winit` activa `android-native-activity` desde el workspace. La feature es
+global para el paquete, pero en escritorio no añade dependencias nativas porque
+las de Android son target-specific.
 
-Metadatos de `cargo-apk` (los nombres exactos pueden variar entre versiones;
-verificar con `cargo apk build --help` y el README de la versión instalada):
+Los metadatos de `cargo-apk` están en `client/Cargo.toml` (los nombres exactos
+pueden variar entre versiones; verificar con `cargo apk build --help` y el
+README de la versión instalada):
 
 ```toml
 [package.metadata.android]
@@ -80,10 +84,11 @@ package = "com.strikefire.game"
 apk_name = "strike-fire"
 build_targets = ["aarch64-linux-android", "x86_64-linux-android"]
 assets = "android-assets"
+strip = "strip"
 
 [package.metadata.android.sdk]
 min_sdk_version = 26
-target_sdk_version = 34
+target_sdk_version = 37
 
 [package.metadata.android.application]
 label = "Strike Fire"
@@ -93,7 +98,7 @@ theme = "@android:style/Theme.DeviceDefault.NoActionBar.Fullscreen"
 [package.metadata.android.application.activity]
 orientation = "landscape"
 launch_mode = "singleTop"
-config_changes = "orientation|keyboardHidden|screenSize"
+config_changes = "orientation|keyboardHidden|screenSize|screenLayout|smallestScreenSize|uiMode"
 exported = true
 
 [[package.metadata.android.uses_feature]]
@@ -118,135 +123,107 @@ client/android-assets/
   mods/<mod>/...       -> APK assets/mods/<mod>/...
 ```
 
-Un script de empaquetado crea `client/android-assets/{assets,mods}` copiando
-`assets/` y `mods/` del repo. El cliente extrae esa carpeta al almacenamiento
-interno conservando las rutas relativas (ver abajo). Si `assets/music` está
-vacío, la música simplemente no suena; no es un error de empaquetado.
+`scripts/package-android-assets.sh` crea `client/android-assets/{assets,mods}`
+copiando los árboles del repo y genera `manifest.txt` con las rutas relativas.
+El cliente extrae esa carpeta al almacenamiento interno conservando las rutas
+(ver abajo). Si `assets/music` está vacío, la música simplemente no suena; no
+es un error de empaquetado.
 
-### Refactor mínimo de entrada
+### Entrada compartida
 
-Hoy `client/src/main.rs` declara todos los módulos y crea el `EventLoop`. Para
-Android hace falta un `lib.rs`:
+`client/src/lib.rs` contiene los módulos y `run`, común a escritorio y Android:
 
 ```rust
-// client/src/lib.rs
-mod app;
-mod chat;
-// ... el resto de módulos
-
-pub fn run(event_loop: winit::event_loop::EventLoop<()>, connect: Option<String>) {
-    // creación de App, connect_to y event_loop.run_app
+pub fn run(
+    event_loop: winit::event_loop::EventLoop<()>,
+    connect: Option<SocketAddr>,
+) -> Result<(), winit::error::EventLoopError> {
+    // App, connect_to y run_app
 }
 
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
 fn android_main(app: winit::platform::android::activity::AndroidApp) {
-    use winit::platform::android::EventLoopBuilderExtAndroid;
-
-    android_logger::init_once(
-        android_logger::Config::default().with_max_level(log::LevelFilter::Info),
-    );
-    let event_loop = winit::event_loop::EventLoop::builder()
-        .with_android_app(app)
-        .build()
-        .expect("event loop de Android");
-    run(event_loop, None);
+    // android_logger + platform::android::init + EventLoopBuilder
+    // .with_android_app(app) + run(event_loop, None)
 }
 ```
 
-`client/src/main.rs` queda como envoltorio de escritorio:
-
-```rust
-fn main() {
-    init_logging();
-    let event_loop = winit::event_loop::EventLoop::new().expect("event loop");
-    sf_client::run(event_loop, parse_connect_arg());
-}
-```
+`client/src/main.rs` queda como envoltorio de escritorio: interpreta
+`--connect`, inicializa `env_logger` y llama a `sf_client::run`. En Android el
+directorio interno y los assets se preparan **antes** de `App::new`, que ya
+escanea `mods/` y carga `settings.json`.
 
 La firma exacta de `android_main` la define `android-activity` 0.6; en Rust
-2024 el atributo es `#[unsafe(no_mangle)]`. No se debe depender directamente de
+2024 el atributo es `#[unsafe(no_mangle)]`. No se depende directamente de
 `android-activity`: winit lo reexporta y así se evita el conflicto de versiones.
 
 ## Ciclo de vida
 
-`winit` llama a `resumed` y `suspended` en Android. El código actual crea
-`GlWindow` en `resumed` y no lo destruye al suspender, así que hay que cambiar:
+Implementado en `App::suspended`/`App::resumed`:
 
 - En `suspended`:
-  - soltar `renderer`, `gl_window`, texturas y cualquier recurso GL;
-  - pausar música y streams de voz;
-  - guardar `settings.json`;
-  - dejar de pedir `request_redraw`.
+  - se suelta `renderer` y después `gl_window`, que a su vez libera la
+    superficie antes que el contexto y la ventana nativa;
+  - música y voz cierran sus streams; `VoiceChat::suspend` olvida la
+    configuración aplicada para reconstruirlos al volver;
+  - se guarda `settings.json`;
+  - se limpia `pending_resize`, la caché de vista previa y el último frame.
 - En `resumed`:
-  - volver a crear `GlWindow` y `Renderer` (los recursos GL no sobreviven a la
-    pérdida de superficie);
-  - recargar el mundo y la piel activa;
-  - reanudar el audio y pedir un redraw.
-- `resumed` ya no puede salir antes de tiempo solo porque `gl_window` exista:
-  debe comprobar si el estado es válido o si se acaba de recuperar.
-- `GlWindow` debe destruir la superficie **antes** que la ventana y el
-  contexto. Hoy el orden de campos es `window, gl, context, surface`, y Rust
-  los suelta en ese orden. En Android eso puede destruir la ventana nativa con
-  la superficie EGL aún viva. Solución: reordenar los campos
-  (`surface, context, gl, window`) o implementar `Drop` explícito.
-- `WindowEvent::Resized` con tamaño 0 (minimizado/rotación) no debe redimensionar
-  la superficie; el código ya lo ignora.
-- En Android conviene `ControlFlow::Wait` con `request_redraw` en
-  `about_to_wait`, igual que ahora; si el compositor no entrega redraws,
-  cambiar a `Poll` solo en Android.
-- La actividad debe ser `singleTop`, `exported=true`, orientación landscape y
-  `configChanges` para rotación/teclado; el manifiesto de arriba ya lo declara.
+  - se vuelve a crear `GlWindow` y `Renderer`, y se recarga la piel activa;
+  - `music.play_base` reabre el audio de forma perezosa y `voice.apply`
+    reconstruye los streams en el siguiente frame;
+  - se pide redraw y se restaura el estado de pantalla completa/VSync de
+    escritorio (en Android ambas llamadas son inocuas).
+- Los campos de `GlWindow` están ordenados `surface, context, gl, window` para
+  que EGL se destruya antes que la ventana nativa.
+- `WindowEvent::Resized` con tamaño 0 se ignora.
+- En Android el bucle usa `ControlFlow::Poll`; en escritorio se mantiene
+  `Wait` con `request_redraw` en `about_to_wait`.
+- La actividad es `singleTop`, `exported=true`, landscape y declara
+  `configChanges` para rotación/teclado.
 
 ## OpenGL ES 2.0
 
 ### Contexto
 
-En `client/src/platform/gl_window.rs`:
+Implementado en `client/src/platform/gl_window.rs`:
 
-- En Android, pedir `ContextApi::Gles(Some(Version::new(2, 0)))`; en escritorio
-  se mantiene `OpenGl(Some(Version::new(2, 1)))`. El fallback sin API explícita
-  se conserva.
-- `DisplayBuilder` no debe recibir `WindowAttributes` en Android antes de
-  tiempo (la superficie aún no existe). Hay que usar la ruta de glutin-winit
-  que crea la ventana después de encontrar la `Config`, o crear la ventana y
-  llamar a `finalize_window`. El comentario de `glutin-winit` lo documenta
-  explícitamente.
-- El tamaño inicial de la superficie debe ser al menos 1×1; en Android
-  `inner_size()` puede ser 0 hasta el primer `Resized`.
-- No mostrar el diálogo de fallback software en Android: si GLES 2.0 no está,
-  se registra el error y se cierra. El diálogo GTK/Win32 no existe allí.
+- En Android se pide `ContextApi::Gles(Some(Version::new(2, 0)))`; en
+  escritorio se mantiene `OpenGl(Some(Version::new(2, 1)))`. El fallback sin
+  API explícita se conserva.
+- En Android `DisplayBuilder` busca la `Config` sin `WindowAttributes` y la
+  ventana se crea después con `finalize_window`. En escritorio se mantiene la
+  ruta que necesita WGL.
+- `Window::inner_size()` puede ser 0 hasta el primer `Resized`; el renderer
+  ignora esos eventos y no divide por el tamaño.
+- El diálogo de fallback software solo existe en Linux/Windows. En Android un
+  fallo de GLES se registra y cierra la actividad.
 
 ### Shaders
 
-Los shaders actuales empiezan por `#version 120`. GLSL ES 1.00 no acepta esa
-versión y exige una precisión para `float` en el fragment shader. La solución
-es no escribir la cabecera en cada constante:
+Las fuentes ya no llevan `#version`. `render::gl::Shader::new` detecta
+`GL_VERSION` y antepone:
 
-- Quitar `#version 120` de `render/mod.rs`, `hud.rs`, `world.rs`, `player.rs`,
-  `sky.rs`, `post.rs` y `platform/graphics.rs`.
-- `Shader::new` antepone la cabecera según el perfil detectado una sola vez:
-  - escritorio: `#version 120\n`;
-  - GLES: `#version 100\n` y, solo en fragment shaders,
-    `precision mediump float;\n`.
-- Detectar el perfil con `GL_SHADING_LANGUAGE_VERSION` o `GL_VERSION` al crear
-  el renderer. No hace falta un `cfg!` de compilación: el mismo binario puede
-  usar el perfil que exponga el driver.
-- Revisar que ningún shader use algo exclusivo de GLSL 1.20 que no esté en ES
-  1.00. Hoy son `attribute`, `varying`, `texture2D`, `gl_FragColor`, `pow`,
-  `mix` y `vec*`; todo existe en ES 1.00. No hay arrays, bucles dinámicos ni
-  funciones de derivadas.
-- `graphics::check` debe aceptar `OpenGL ES 2.0` o superior y compilar un shader
-  de prueba ES (`#version 100` + precisión). En escritorio se mantiene la
-  comprobación de GL 2.1/GLSL 1.20. `MIN_GLES = (2, 0)` y `MIN_GLSL_ES =
-  (1, 0)`.
+- escritorio: `#version 120\n`;
+- GLES: `#version 100\n` y, solo en fragment shaders,
+  `precision mediump float;\n`.
+
+La detección es por contexto, no por `cfg!`: el mismo código puede usar el
+perfil que exponga el driver. Los shaders usan solo `attribute`, `varying`,
+`texture2D`, `gl_FragColor`, `pow`, `mix` y `vec*`; todo existe en GLSL ES
+1.00 y no hay arrays, bucles dinámicos ni derivadas.
+
+`graphics::check` acepta `OpenGL ES 2.0` o superior y compila un shader de
+prueba ES (`#version 100` + precisión). En escritorio mantiene la comprobación
+de GL 2.1/GLSL 1.20. `MIN_GLES = (2, 0)` y `MIN_GLSL_ES = (1, 0)`; hay tests
+para el parser de ambos perfiles.
 
 ### Texturas y estado
 
-- `glTexImage2D` con `internalformat = RGBA8` no es GLES 2.0. Cambiar
-  `glow::RGBA8` por `glow::RGBA` en `client/src/render/texture.rs` y
-  `client/src/render/skin/atlas.rs`. En OpenGL 2.1 también es válido y sigue
-  dando 8 bits por canal.
+- `glTexImage2D` usa `internalformat = RGBA` en `client/src/render/texture.rs`
+  y `client/src/render/skin/atlas.rs`. `RGBA8` no es GLES 2.0; `RGBA` es
+  válido en ambos perfiles y sigue dando 8 bits por canal.
 - `generate_mipmap`, `NEAREST`, `CLAMP_TO_EDGE`, `REPEAT`, `scissor`,
   `depth_test`, `cull_face`, `blend_func` y `draw_arrays` son parte de GLES
   2.0.
@@ -264,37 +241,36 @@ táctiles llegan después.
 
 ## Sistema de archivos, assets y settings
 
-Android no permite escribir en el directorio de trabajo. La solución de spike,
-sin refactorizar todos los `Path::new("...")`:
+Android no permite escribir en el directorio de trabajo. Implementado en
+`client/src/platform/android.rs`, sin refactorizar todos los
+`Path::new("...")`:
 
-1. Al arrancar, obtener `AndroidApp::internal_data_path()`. En una app normal
-   ya apunta a `/data/user/0/<package>/files`, que existe y es escribible.
-2. Hacer `set_current_dir` a esa carpeta antes de crear hilos o cargar ajustes.
-3. Si es la primera ejecución o cambió la versión del APK, extraer del APK las
-   entradas `assets/...` y `mods/...` conservando la ruta relativa. El resultado
-   es `files/assets/music/...`, `files/mods/<mod>/...`, etc. Se usa
-   `AssetManager` (`ndk`) y un marcador `.assets-version` con
-   `CARGO_PKG_VERSION` o el versionCode.
-4. A partir de ahí, `settings.json`, `assets/music/...` y `mods/` funcionan con
+1. Al arrancar, `AndroidApp::internal_data_path()` apunta a
+   `/data/user/0/<package>/files`; se crea si hace falta.
+2. Se hace `set_current_dir` a esa carpeta antes de crear hilos o cargar
+   ajustes.
+3. Si es la primera ejecución o cambió el manifiesto, se lee `manifest.txt` del
+   APK y se copian las entradas `assets/...` y `mods/...` conservando la ruta
+   relativa. El resultado es `files/assets/music/...`,
+   `files/mods/<mod>/...`, etc.
+4. `.assets-version` guarda `CARGO_PKG_VERSION` y un hash FNV-1a del
+   manifiesto. Si coincide, no se vuelve a extraer.
+5. A partir de ahí, `settings.json`, `assets/music/...` y `mods/` funcionan con
    las rutas relativas actuales. No se borran mods añadidos por el usuario; la
    extracción solo sobrescribe los archivos empaquetados.
 
 Ventajas: el cambio queda concentrado en `platform` y no toca loader, música ni
-ajustes. Limitaciones: los assets se duplican y no se actualizan solos al
-actualizar el APK; una fase posterior debería introducir un `PlatformPaths`
-con `assets_dir`, `mods_dir`, `settings_path` y lectura directa desde
-`AssetManager` para música.
+ajustes. Limitaciones: los assets se duplican; una fase posterior debería
+introducir un `PlatformPaths` con `assets_dir`, `mods_dir`, `settings_path` y
+lectura directa desde `AssetManager` para música.
 
 - `SF_MODS_DIR` puede apuntar a `files/mods` si se prefiere no depender del
   directorio de trabajo, pero con `set_current_dir` no es necesario.
-- `sf-client.log` no es visible en Android; usar `android_logger` y `logcat`.
-  El archivo local puede seguir escribiéndose para diagnóstico.
+- En Android no se inicializa `env_logger`; los logs van a logcat con
+  `adb logcat -s sf-client`.
 - Los diálogos de error gráfico no existen; el fallback es log + cierre.
-- `arboard` no compila en Android. Hay que moverlo a
-  `[target.'cfg(not(target_os = "android"))'.dependencies]` y dejar un stub en
-  `ui::text` que devuelva `None` o ignore la copia. La UI puede ocultar los
-  atajos de portapapeles en Android; el resto de la edición de texto sigue
-  igual.
+- `arboard` está en `[target.'cfg(not(target_os = "android"))'.dependencies]`;
+  el portapapeles de `ui::text` queda como no-op en Android.
 - `sysinfo` puede devolver GPU desconocida; F3 debe mostrar N/D sin romper.
 
 ## Entrada táctil (fase posterior al spike)
@@ -322,8 +298,8 @@ sea jugable:
 Prerrequisitos en la máquina de build:
 
 ```bash
-# SDK de Android (cmdline-tools) + platform 34 + build-tools
-# NDK r27 o superior
+# SDK de Android + platform 37 + build-tools
+# NDK r27 o superior (probado con r30)
 export ANDROID_HOME="$HOME/Android/Sdk"
 export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.2.12479018"
 
@@ -337,14 +313,48 @@ adb devices
 Build y ejecución:
 
 ```bash
-cargo apk build --release -p sf-client
-cargo apk run --release -p sf-client
+scripts/package-android-assets.sh
+cargo apk build --release --lib -p sf-client
+cargo apk run --release --lib -p sf-client   # dispositivo o emulador
 ```
 
-Si el proyecto no tiene `rustup` en el PATH (como en este equipo), hay que
-localizar el toolchain e instalar los targets con el `rustup` correspondiente.
+`--lib` es necesario porque el paquete tiene a la vez el binario de escritorio
+y la `cdylib`; sin él, `cargo-apk` elige el binario y falla con
+`Bin is not compatible with Cdylib`.
 
-Checklist del spike:
+El perfil `release` exige una keystore. No se versiona ninguna: se puede
+declarar en `[package.metadata.android.signing.release]` o pasar por entorno:
+
+```bash
+export CARGO_APK_RELEASE_KEYSTORE="$HOME/.android/strike-fire-release.jks"
+export CARGO_APK_RELEASE_KEYSTORE_PASSWORD="..."
+cargo apk build --release --lib -p sf-client
+```
+
+En Arch/chaotic-aur, `android-platform` instala `platforms/android-37.2`.
+`cargo-apk` solo entiende nombres numéricos (`android-37`), así que hay que
+crear un enlace `platforms/android-37 -> android-37.2` o apuntar
+`ANDROID_HOME` a un SDK con el nombre esperado. El APK resultante queda en
+`target/release/apk/strike-fire.apk`.
+
+Si el proyecto no tiene `rustup` en el PATH (como en este equipo), hay que
+localizar el toolchain (`~/.cargo/bin/rustup`) e instalar los targets con ese
+binario. En este equipo el APK se compiló y verificó con `aapt`/`apksigner`;
+`adb` existe pero no hay dispositivos ni emulador conectados.
+
+Estado del código:
+
+- [x] `lib.rs` + `android_main`, logging a logcat y arranque del event loop.
+- [x] Contexto GLES 2.0, cabeceras de shader por perfil, `graphics::check` ES
+      y texturas `RGBA`.
+- [x] `suspended`/`resumed` con recreación de GL, audio y ajustes.
+- [x] Extracción de assets/mods al almacenamiento interno y settings relativos.
+- [x] `arboard` excluido y metadatos de `cargo-apk` + script de assets.
+- [x] `cargo check --target x86_64-linux-android` sin warnings.
+- [x] `cargo apk build --release --lib` para arm64 y x86_64; `aapt` confirma
+      minSdk 26, target 37, GLES 2.0, NativeActivity y permiso `INTERNET`.
+
+Checklist del spike en dispositivo:
 
 - [ ] El APK instala y arranca en un dispositivo API 26+ arm64.
 - [ ] Arranca también en emulador x86_64.
@@ -361,30 +371,37 @@ Checklist del spike:
 
 ## Riesgos y bloqueos
 
-- **Toolchain ausente**: sin SDK/NDK no se puede compilar. Es el bloqueo
-  actual; instalar el SDK/NDK ocupa varios GB y requiere aceptar licencias.
+- **Sin prueba en dispositivo**: el APK compila y la firma verifica, pero no se
+  ha instalado. El arranque, el ciclo de vida y GLES real son lo primero que
+  hay que validar en un móvil API 26+ y en un emulador x86_64.
 - **GLES 2.0 en drivers viejos**: algunos móviles antiguos anuncian GLES 2.0
   pero fallan con ciertas combinaciones de texturas; el shader de prueba y los
   logs de `graphics::check` ayudan a detectarlo.
 - **Ciclo de vida**: es la parte más propensa a fallos. Un contexto GL creado
   antes de `resumed` o conservado tras `suspended` produce pantalla negra o
   crashes. Hay que probarlo en dispositivo real, no solo emulador.
-- **Assets**: extraer en cada arranque es lento; hacerlo solo si cambia la
-  versión del APK.
+- **Assets**: extraer es lento; el marcador con versión y hash del manifiesto
+  evita repetirlo si el APK no cambió.
 - **Audio**: AAudio requiere API 26; el primer stream puede tardar en abrir.
   Si falla, el juego debe seguir sin voz/música.
 - **cargo-apk**: herramienta pequeña y con menos mantenimiento que Gradle. Para
   el spike es suficiente; para releases de tienda conviene Gradle.
+- **Firma**: el APK validado usa una clave de prueba temporal. Para distribuir
+  hay que crear y custodiar una keystore release fuera del repositorio.
 - **Voz**: permiso runtime y posible eco; no forma parte del primer corte.
 
 ## Orden de implementación
 
-1. Instalar SDK/NDK/targets y verificar `cargo apk build` con un `hello world`
-   nativo; confirmar `adb devices`.
-2. Refactor `lib.rs`/`main.rs`, `android_main`, logging y arranque del event
-   loop. Objetivo: clear color en pantalla.
-3. GLES 2.0: contexto, cabeceras de shader, `graphics::check`, `RGBA`, menú.
-4. Ciclo de vida: suspender/reanudar, recrear GL, audio y settings.
-5. Assets y rutas internas; mods y música.
+1. ~~Refactor `lib.rs`/`main.rs`, `android_main`, logging y arranque del event
+   loop.~~ Hecho.
+2. ~~GLES 2.0: contexto, cabeceras de shader, `graphics::check`, `RGBA`,
+   menú.~~ Hecho; falta confirmarlo en un driver real.
+3. ~~Ciclo de vida: suspender/reanudar, recrear GL, audio y settings.~~ Hecho;
+   falta la prueba de Home → volver.
+4. ~~Assets y rutas internas; mods y música.~~ Hecho; el audio queda por
+   validar.
+5. ~~Instalar SDK/NDK/targets y ejecutar `scripts/package-android-assets.sh` +
+   `cargo apk build`.~~ Hecho; falta `adb devices` y ejecutar el APK.
 6. Entrada táctil mínima y HUD adaptable.
-7. APK release arm64/x86_64 y documentación de build.
+7. APK release arm64/x86_64 y documentación de build reproducible. El APK de
+   prueba ya se genera; falta la keystore definitiva y la prueba en dispositivo.

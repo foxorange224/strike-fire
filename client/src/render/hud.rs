@@ -116,7 +116,6 @@ fn mix_color(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
 }
 
 const VERTEX_SHADER: &str = r#"
-#version 120
 attribute vec2 a_pos;
 attribute vec4 a_color;
 varying vec4 v_color;
@@ -127,7 +126,6 @@ void main() {
 "#;
 
 const FRAGMENT_SHADER: &str = r#"
-#version 120
 varying vec4 v_color;
 void main() {
     gl_FragColor = v_color;

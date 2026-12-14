@@ -223,7 +223,9 @@ pub fn create_atlas(
         gl.tex_image_2d(
             glow::TEXTURE_2D,
             0,
-            glow::RGBA8 as i32,
+            // GLES 2.0 no admite un internalformat con tamaño; `RGBA` ya
+            // implica 8 bits por canal.
+            glow::RGBA as i32,
             pot_w as i32,
             pot_h as i32,
             0,

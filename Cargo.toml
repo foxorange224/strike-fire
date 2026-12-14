@@ -12,7 +12,7 @@ license = "MIT"
 glam = { version = "0.34", default-features = false, features = ["std", "serde"] }
 log = "0.4"
 env_logger = "0.11"
-winit = { version = "0.30", features = ["serde"] }
+winit = { version = "0.30", features = ["serde", "android-native-activity"] }
 glutin = "0.32"
 glutin-winit = "0.5"
 glow = "0.16"

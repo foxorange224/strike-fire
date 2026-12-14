@@ -39,7 +39,9 @@ impl Texture {
             gl.tex_image_2d(
                 glow::TEXTURE_2D,
                 0,
-                glow::RGBA8 as i32,
+                // `RGBA8` no existe en GLES 2.0; `RGBA` es el formato interno
+                // de 8 bits por canal y también es válido en GL 2.1.
+                glow::RGBA as i32,
                 width as i32,
                 height as i32,
                 0,
@@ -91,7 +93,7 @@ impl Texture {
             gl.tex_image_2d(
                 glow::TEXTURE_2D,
                 0,
-                glow::RGBA8 as i32,
+                glow::RGBA as i32,
                 width as i32,
                 height as i32,
                 0,

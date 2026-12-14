@@ -19,7 +19,6 @@ struct SkyVertex {
 }
 
 const VERTEX_SHADER: &str = r#"
-#version 120
 attribute vec2 a_pos;
 attribute float a_height;
 varying float v_height;
@@ -30,7 +29,6 @@ void main() {
 "#;
 
 const FRAGMENT_SHADER: &str = r#"
-#version 120
 uniform vec3 u_top;
 uniform vec3 u_horizon;
 varying float v_height;

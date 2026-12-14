@@ -1,8 +1,8 @@
 # Strike Fire
 
 FPS 3D *pixel art* (arena / tactical sencillo) en Rust, con cliente y servidor
-separados. Render OpenGL 2.1 (`GL_NEAREST`, GLSL 120) para mantener el camino
-abierto a OpenGL ES 2.0 / Android.
+separados. Render OpenGL 2.1 (`GL_NEAREST`, GLSL 120) en escritorio y OpenGL
+ES 2.0 (GLSL ES 100) en Android.
 
 ## Estado
 
@@ -25,15 +25,16 @@ abierto a OpenGL ES 2.0 / Android.
 | **TDM y servidor dedicado** (equipos equilibrados, sin fuego amigo, `--dedicated`) | ✅ |
 | **Mods Lua puros** (manifiesto `mod.lua`, texturas por clave, `SF_MODS_DIR`) | ✅ |
 | **Netcode v6** (inputs con `seq`/ack, snapshots a 30 Hz, interpolación, revisión y resync del mundo) | ✅ |
+| **Android** (NativeActivity, ciclo de vida, GLES 2.0, assets internos) | 🟡 APK arm64/x86_64 compilado y firmado; falta probarlo en dispositivo |
 
 ## Próximo bloque
 
-El netcode v6 ya está implementado y activo; se conserva su
-[documento de diseño](docs/v6-red.md) como referencia. Lo siguiente es el
-bloque Android, todavía **sin implementar**:
-
-- [Android](docs/android.md): spike con `NativeActivity`, ciclo de vida,
-  OpenGL ES 2.0, assets y rutas internas.
+El APK Android ya compila y pasa la verificación de firma/manifiesto, pero en
+este equipo no hay dispositivo ni emulador conectado, así que falta validar el
+arranque real, el ciclo de vida y GLES en hardware. El siguiente paso es
+instalarlo en un móvil API 26+ y en un emulador x86_64 siguiendo la
+[guía Android](docs/android.md). El netcode v6 conserva su
+[documento de diseño](docs/v6-red.md) como referencia.
 
 ## Requisitos
 
@@ -106,6 +107,36 @@ El build usa el `std` de Rust estable y enlaza APIs de Windows 8+; no arranca
 en Windows 7, que ya no se distribuye. Windows 8.1 necesita el Universal C
 Runtime (KB2999226), disponible por Windows Update. El build de 32 bits se
 limita a Windows 8.1/10 porque Windows 11 no tiene edición de 32 bits.
+
+### Build Android
+
+El cliente Android usa **NativeActivity**, `minSdk 26`, ABIs `arm64-v8a` y
+`x86_64`, y contexto **GLES 2.0**. Necesita SDK/NDK, los targets de Rust y
+`cargo-apk`:
+
+```bash
+export ANDROID_HOME="$HOME/Android/Sdk"
+export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.2.12479018"
+rustup target add aarch64-linux-android x86_64-linux-android
+cargo install cargo-apk
+
+scripts/package-android-assets.sh
+cargo apk build --release --lib -p sf-client
+cargo apk run --release --lib -p sf-client   # dispositivo o emulador conectado
+```
+
+`--lib` es obligatorio: el paquete tiene a la vez binario de escritorio y
+`cdylib`, y sin esa opción `cargo-apk` intenta empaquetar el binario y falla.
+El perfil release necesita una keystore; se configura en
+`[package.metadata.android.signing.release]` o con
+`CARGO_APK_RELEASE_KEYSTORE` y `CARGO_APK_RELEASE_KEYSTORE_PASSWORD`.
+
+El primer arranque copia los assets y mods empaquetados al almacenamiento
+interno de la app y cambia ahí el directorio de trabajo; `settings.json` y los
+mods añadidos por el usuario persisten entre reinicios. Los logs van a
+`adb logcat -s sf-client`. El APK de este repositorio se ha compilado y
+verificado (minSdk 26, target 37, GLES 2.0, arm64/x86_64), pero todavía no se
+ha ejecutado: no hay dispositivos ni emulador conectados.
 
 ### Gráficos y DirectX 9.0c
 
@@ -306,12 +337,14 @@ client/   sf-client: ventana, OpenGL, render, entrada, cámara y HUD
 
 Dentro de `client/src`:
 
-- `platform/gl_window.rs` — única capa que conoce `winit`/`glutin` (punto de
-  sustitución para Android).
-- `platform/graphics.rs` — comprobación de OpenGL 2.1 / GLSL 1.20 y shader de
-  prueba antes de inicializar el renderer.
+- `platform/gl_window.rs` — única capa que conoce `winit`/`glutin`; contexto
+  OpenGL 2.1 en escritorio y GLES 2.0 en Android.
+- `platform/graphics.rs` — comprobación de OpenGL 2.1/GLSL 1.20 o GLES
+  2.0/GLSL ES 1.00 y shader de prueba antes de inicializar el renderer.
+- `platform/android.rs` — almacenamiento interno y extracción de assets/mods
+  del APK (solo Android).
 - `platform/dialog.rs` — diálogo nativo de requisitos y relanzamiento en modo
-  software (GTK3 en Linux, TaskDialog en Windows).
+  software (GTK3 en Linux, TaskDialog en Windows; en Android solo log y cierre).
 - `render/` — `gl.rs` (shaders), `hud.rs` (batch de quads), `font.rs` (fuente
   bitmap 5×7), `texture.rs` (texturas procedurales), `sky.rs` (degradado),
   `world.rs` (piso + bloques), `mod.rs` (orden del frame).

@@ -4409,7 +4409,8 @@ impl ApplicationHandler for App {
             }
         };
         log::info!(
-            "OpenGL: {} — {} — GLSL {} — {}",
+            "{}: {} — {} — GLSL {} — {}",
+            if info.gles { "OpenGL ES" } else { "OpenGL" },
             info.version,
             info.renderer,
             info.glsl,
@@ -4471,6 +4472,28 @@ impl ApplicationHandler for App {
             "mundo: {} bloques — tick fijo a {TICK_HZ} Hz — WASD mover, Espacio saltar, Shift/doble W esprintar, Ctrl agacharse/deslizar, F5 vista, F11 pantalla completa (remapeable en Ajustes → Controles)",
             self.world.blocks.len()
         );
+    }
+
+    fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
+        // Android puede destruir la superficie y el contexto al pasar a
+        // segundo plano. Hay que soltar todos los recursos GL antes de que la
+        // ventana nativa desaparezca; se recrean en el siguiente `resumed`.
+        if self.gl_window.is_none() && self.renderer.is_none() {
+            return;
+        }
+        log::info!("suspendiendo: se liberan contexto y audio");
+        self.release_cursor();
+        let _ = self.settings.save();
+        self.music.suspend();
+        self.voice.suspend();
+        // El renderer contiene texturas, buffers y programas del contexto
+        // actual. Se suelta antes que el propio contexto.
+        self.renderer = None;
+        self.gl_window = None;
+        self.preview_loaded = None;
+        self.pending_resize = None;
+        self.gl_info = None;
+        self.last_frame = None;
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {

@@ -544,6 +544,7 @@ impl TextFields {
 }
 
 fn clipboard_set(text: &str) {
+    #[cfg(not(target_os = "android"))]
     if let Ok(mut clipboard) = arboard::Clipboard::new()
         && clipboard.set_text(text.to_string()).is_ok()
     {
@@ -553,6 +554,7 @@ fn clipboard_set(text: &str) {
 }
 
 fn clipboard_get() -> Option<String> {
+    #[cfg(not(target_os = "android"))]
     if let Ok(mut clipboard) = arboard::Clipboard::new()
         && let Ok(text) = clipboard.get_text()
     {

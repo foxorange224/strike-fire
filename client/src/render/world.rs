@@ -90,7 +90,6 @@ struct WorldVertex {
 }
 
 const VERTEX_SHADER: &str = r#"
-#version 120
 uniform mat4 u_vp;
 attribute vec3 a_pos;
 attribute vec2 a_uv;
@@ -107,7 +106,6 @@ void main() {
 "#;
 
 const FRAGMENT_SHADER: &str = r#"
-#version 120
 uniform sampler2D u_tex;
 uniform vec3 u_camera_pos;
 uniform vec3 u_fog_color;

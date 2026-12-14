@@ -13,12 +13,17 @@ use std::process::Command;
 /// Marca que impide entrar en un bucle de relanzamientos si el modo software
 /// tampoco cumple los requisitos.
 pub const SOFTWARE_RENDER_ENV: &str = "SF_SOFTWARE_RENDER";
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 pub const SOFTWARE_BUTTON: &str = "Ejecutar por software";
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 pub const CLOSE_BUTTON: &str = "Cerrar";
 pub const GRAPHICS_MESSAGE: &str = "No cumple con los requisitos minimos graficos de OpenGL para poder ejecutar este juego correctamente, si quiere de todas maneras ejecutarlo, lo podra hacer mediante software.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GraphicsChoice {
+    // En Android no hay diálogo nativo, así que `show_graphics_failure` nunca
+    // devuelve esta variante; se conserva para no duplicar el match de `app`.
+    #[cfg_attr(target_os = "android", allow(dead_code))]
     Software,
     Close,
 }

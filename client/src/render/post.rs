@@ -10,7 +10,6 @@ use glow::HasContext;
 use super::gl::Shader;
 
 const VERTEX_SHADER: &str = r#"
-#version 120
 attribute vec2 a_pos;
 varying vec2 v_uv;
 void main() {
@@ -20,7 +19,6 @@ void main() {
 "#;
 
 const FRAGMENT_SHADER: &str = r#"
-#version 120
 varying vec2 v_uv;
 void main() {
     vec2 p = (v_uv - 0.5) * 2.0;
@@ -36,7 +34,6 @@ void main() {
 // duros que se veían antes; las esquinas quedan algo más rojas porque la
 // distancia es mayor, lo que refuerza la sensación de peligro sin cortes.
 const HEALTH_FRAGMENT_SHADER: &str = r#"
-#version 120
 varying vec2 v_uv;
 uniform float u_intensity;
 void main() {
@@ -52,7 +49,6 @@ void main() {
 // rojo muy oscuro. El centro conserva algo de visión para que la caída se
 // siga leyendo; los bordes llegan a negro.
 const DEATH_FRAGMENT_SHADER: &str = r#"
-#version 120
 varying vec2 v_uv;
 uniform float u_intensity;
 void main() {

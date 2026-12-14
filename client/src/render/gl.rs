@@ -1,10 +1,43 @@
 //! Envoltorios mínimos sobre OpenGL.
 //!
-//! Se usa deliberadamente **solo GL 2.1 / GLSL 120**: sin VAOs, sin
-//! `layout(location=)`, sin `glGenVertexArrays`. Es el subconjunto que se
-//! traduce 1:1 a GLES 2.0 para el port a Android de la Fase 4.
+//! Se usa deliberadamente **solo GL 2.1 / GLSL 120** en escritorio y
+//! **GLES 2.0 / GLSL ES 1.00** en Android: sin VAOs, sin
+//! `layout(location=)`, sin `glGenVertexArrays`. Las fuentes de los shaders no
+//! llevan cabecera; [`Shader::new`] la añade según el contexto.
 
 use glow::HasContext;
+
+/// `true` si el contexto es OpenGL ES. En Android siempre lo es; en escritorio
+/// sirve para diagnosticar drivers EGL que exponen GLES por accidente.
+pub fn is_gles(gl: &glow::Context) -> bool {
+    let version = unsafe { gl.get_parameter_string(glow::VERSION) };
+    version
+        .trim_start()
+        .to_ascii_lowercase()
+        .starts_with("opengl es")
+}
+
+/// Cabecera que se antepone a cada shader. En GLSL ES 1.00 el shader de
+/// fragmento debe declarar la precisión de `float`; el de vértice tiene
+/// `highp` por defecto y no hace falta repetirla.
+fn prefix(gles: bool, kind: u32) -> &'static str {
+    if gles {
+        if kind == glow::FRAGMENT_SHADER {
+            "#version 100\nprecision mediump float;\n"
+        } else {
+            "#version 100\n"
+        }
+    } else {
+        "#version 120\n"
+    }
+}
+
+fn prepare_source(gles: bool, kind: u32, source: &str) -> String {
+    let mut prepared = String::with_capacity(source.len() + 48);
+    prepared.push_str(prefix(gles, kind));
+    prepared.push_str(source.trim_start_matches(['\r', '\n']));
+    prepared
+}
 
 /// Programa de shader con atributos vinculados por índice fijo.
 pub struct Shader {
@@ -20,10 +53,18 @@ impl Shader {
         fragment_src: &str,
         attributes: &[&str],
     ) -> Result<Self, String> {
+        let gles = is_gles(gl);
+        let vertex = compile(
+            gl,
+            glow::VERTEX_SHADER,
+            &prepare_source(gles, glow::VERTEX_SHADER, vertex_src),
+        )?;
+        let fragment = compile(
+            gl,
+            glow::FRAGMENT_SHADER,
+            &prepare_source(gles, glow::FRAGMENT_SHADER, fragment_src),
+        )?;
         unsafe {
-            let vertex = compile(gl, glow::VERTEX_SHADER, vertex_src)?;
-            let fragment = compile(gl, glow::FRAGMENT_SHADER, fragment_src)?;
-
             let program = gl.create_program()?;
             gl.attach_shader(program, vertex);
             gl.attach_shader(program, fragment);
@@ -68,7 +109,7 @@ impl Shader {
     }
 }
 
-unsafe fn compile(gl: &glow::Context, kind: u32, source: &str) -> Result<glow::Shader, String> {
+fn compile(gl: &glow::Context, kind: u32, source: &str) -> Result<glow::Shader, String> {
     unsafe {
         let shader = gl.create_shader(kind)?;
         gl.shader_source(shader, source);
@@ -79,5 +120,32 @@ unsafe fn compile(gl: &glow::Context, kind: u32, source: &str) -> Result<glow::S
             return Err(format!("error de compilación de shader: {log}"));
         }
         Ok(shader)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn las_cabeceras_se_eligen_por_perfil_y_etapa() {
+        assert_eq!(prefix(false, glow::VERTEX_SHADER), "#version 120\n");
+        assert_eq!(prefix(false, glow::FRAGMENT_SHADER), "#version 120\n");
+        assert_eq!(prefix(true, glow::VERTEX_SHADER), "#version 100\n");
+        assert_eq!(
+            prefix(true, glow::FRAGMENT_SHADER),
+            "#version 100\nprecision mediump float;\n"
+        );
+    }
+
+    #[test]
+    fn la_fuente_no_conserva_saltos_iniciales() {
+        let prepared = prepare_source(false, glow::FRAGMENT_SHADER, "\n\nvoid main() {}");
+        assert_eq!(prepared, "#version 120\nvoid main() {}");
+        let prepared = prepare_source(true, glow::FRAGMENT_SHADER, "\r\nvoid main() {}");
+        assert_eq!(
+            prepared,
+            "#version 100\nprecision mediump float;\nvoid main() {}"
+        );
     }
 }

@@ -138,7 +138,7 @@ impl Renderer {
         let post = post::PostProcess::new(gl)?;
         let grenade_shader = gl::Shader::new(
             gl,
-            r#"#version 120
+            r#"
 uniform mat4 u_vp;
 attribute vec3 a_pos;
 attribute vec4 a_color;
@@ -147,7 +147,7 @@ void main() {
     v_color = a_color;
     gl_Position = u_vp * vec4(a_pos, 1.0);
 }"#,
-            r#"#version 120
+            r#"
 varying vec4 v_color;
 void main() {
     gl_FragColor = v_color;

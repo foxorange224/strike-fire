@@ -129,6 +129,14 @@ impl MusicPlayer {
     pub fn stop(&mut self) {
         self.player = None;
     }
+
+    /// Detiene la música y cierra el dispositivo de salida. En Android el
+    /// stream debe soltarse al suspender la actividad; `play_base` lo vuelve a
+    /// abrir de forma perezosa al reanudar.
+    pub fn suspend(&mut self) {
+        self.player = None;
+        self.stream = None;
+    }
 }
 
 #[cfg(test)]

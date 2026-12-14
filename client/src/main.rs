@@ -1,29 +1,15 @@
-//! `sf-client` — ventana, entrada, render y (más adelante) red.
+//! `sf-client` — entrada de escritorio.
 //!
-//! Fase 1, Pasos 0-1: ventana con contexto OpenGL 2.1, cielo sólido,
-//! crosshair y contador de FPS con fuente bitmap propia.
+//! La lógica compartida con Android vive en `lib.rs`; este binario solo
+//! inicializa logs, interpreta `--connect` y lanza el bucle de eventos.
 
 // En Windows el juego se distribuye sin ventana de consola. Los logs van a
 // `sf-client.log` junto al ejecutable para poder diagnosticar fallos.
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
-mod app;
-mod chat;
-mod input;
-mod music;
-mod net;
-mod platform;
-mod ragdoll;
-mod render;
-mod settings;
-mod system;
-mod ui;
-mod view;
-mod voice;
-
 use std::env;
 
-use winit::event_loop::{ControlFlow, EventLoop};
+use winit::event_loop::EventLoop;
 
 #[cfg(target_os = "windows")]
 fn init_logging() {
@@ -80,13 +66,8 @@ fn main() {
             std::process::exit(1);
         }
     };
-    event_loop.set_control_flow(ControlFlow::Wait);
 
-    let mut app = app::App::new();
-    if let Some(addr) = connect_addr {
-        app.connect_to(addr);
-    }
-    if let Err(err) = event_loop.run_app(&mut app) {
+    if let Err(err) = sf_client::run(event_loop, connect_addr) {
         eprintln!("el bucle de eventos terminó con error: {err}");
         std::process::exit(1);
     }

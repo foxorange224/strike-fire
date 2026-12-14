@@ -1,21 +1,30 @@
 //! Comprobación de los requisitos gráficos mínimos.
 //!
-//! El renderer usa GLSL 1.20 (`#version 120`), así que el mínimo real es
-//! OpenGL 2.1 / GLSL 1.20. No basta con que el driver acepte crear el
-//! contexto: algunos drivers antiguos o emulados anuncian una versión y luego
-//! fallan al compilar shaders. Por eso se compila un shader de prueba antes de
-//! inicializar el renderer de verdad.
+//! En escritorio el renderer usa GLSL 1.20 (`#version 120`), así que el mínimo
+//! real es OpenGL 2.1 / GLSL 1.20. En Android usa GLSL ES 1.00 y el mínimo es
+//! GLES 2.0. No basta con que el driver acepte crear el contexto: algunos
+//! drivers antiguos o emulados anuncian una versión y luego fallan al compilar
+//! shaders. Por eso se compila un shader de prueba antes de inicializar el
+//! renderer de verdad.
 
 use glow::HasContext;
 
-/// Versión mínima de OpenGL para el renderer actual.
+/// Versión mínima de OpenGL de escritorio para el renderer actual.
 pub const MIN_OPENGL: (u32, u32) = (2, 1);
-/// Versión mínima de GLSL (`#version 120`).
+/// Versión mínima de GLSL de escritorio (`#version 120`).
 pub const MIN_GLSL: (u32, u32) = (1, 20);
+/// Versión mínima de OpenGL ES.
+pub const MIN_GLES: (u32, u32) = (2, 0);
+/// Versión mínima de GLSL ES (`#version 100`).
+pub const MIN_GLSL_ES: (u32, u32) = (1, 0);
 
 const TEST_VERTEX: &str =
     "#version 120\nattribute vec2 a_pos;\nvoid main(){gl_Position=vec4(a_pos,0.0,1.0);}\n";
 const TEST_FRAGMENT: &str = "#version 120\nvoid main(){gl_FragColor=vec4(1.0);}\n";
+const TEST_VERTEX_ES: &str =
+    "#version 100\nattribute vec2 a_pos;\nvoid main(){gl_Position=vec4(a_pos,0.0,1.0);}\n";
+const TEST_FRAGMENT_ES: &str =
+    "#version 100\nprecision mediump float;\nvoid main(){gl_FragColor=vec4(1.0);}\n";
 
 #[derive(Debug, Clone)]
 pub struct GlInfo {
@@ -23,6 +32,8 @@ pub struct GlInfo {
     pub glsl: String,
     pub renderer: String,
     pub vendor: String,
+    /// `true` para un contexto OpenGL ES (Android).
+    pub gles: bool,
 }
 
 impl GlInfo {
@@ -36,14 +47,18 @@ impl GlInfo {
     }
 }
 
-/// Extrae `mayor.menor` del principio de un string de versión de OpenGL/GLSL.
-/// Devuelve `None` para OpenGL ES, que no puede compilar GLSL 120 de
-/// escritorio, y para cadenas sin dígitos.
-pub fn parse_version(raw: &str) -> Option<(u32, u32)> {
+/// `true` si la cadena de versión pertenece a OpenGL ES.
+pub fn is_gles_version(raw: &str) -> bool {
+    raw.trim_start()
+        .to_ascii_lowercase()
+        .starts_with("opengl es")
+}
+
+/// Extrae `mayor.menor` sin distinguir OpenGL de OpenGL ES. Para GLES,
+/// `"OpenGL ES 3.2"` produce `(3, 2)` y `"OpenGL ES GLSL ES 1.00"` produce
+/// `(1, 0)`.
+pub fn parse_any_version(raw: &str) -> Option<(u32, u32)> {
     let text = raw.trim();
-    if text.to_ascii_lowercase().starts_with("opengl es") {
-        return None;
-    }
     let start = text.find(|c: char| c.is_ascii_digit())?;
     let rest = &text[start..];
     let end = rest
@@ -59,8 +74,8 @@ pub fn at_least(version: (u32, u32), required: (u32, u32)) -> bool {
     version.0 > required.0 || (version.0 == required.0 && version.1 >= required.1)
 }
 
-/// Comprueba versión de OpenGL, versión de GLSL y compilación real de un
-/// shader `#version 120`. Devuelve la información del driver si todo va bien.
+/// Comprueba versión de OpenGL/GLES, versión de GLSL y compilación real de un
+/// shader de prueba. Devuelve la información del driver si todo va bien.
 ///
 /// Se lee `GL_VERSION` antes que `GLSL` a propósito: en un contexto OpenGL 1.x
 /// la consulta de versión GLSL devuelve `NULL` y `glow` entra en pánico. Con
@@ -68,16 +83,30 @@ pub fn at_least(version: (u32, u32), required: (u32, u32)) -> bool {
 /// funciones de shaders que no existen.
 pub fn check(gl: &glow::Context) -> Result<GlInfo, String> {
     let version = unsafe { gl.get_parameter_string(glow::VERSION) };
-    let parsed = parse_version(&version).ok_or_else(|| {
-        format!(
-            "OpenGL no compatible (se requiere {}.{} de escritorio): {version}",
-            MIN_OPENGL.0, MIN_OPENGL.1
-        )
+    let gles = is_gles_version(&version);
+
+    let parsed = parse_any_version(&version).ok_or_else(|| {
+        if gles {
+            format!(
+                "OpenGL ES no compatible (se requiere {}.{}): {version}",
+                MIN_GLES.0, MIN_GLES.1
+            )
+        } else {
+            format!(
+                "OpenGL no compatible (se requiere {}.{} de escritorio): {version}",
+                MIN_OPENGL.0, MIN_OPENGL.1
+            )
+        }
     })?;
-    if !at_least(parsed, MIN_OPENGL) {
+    let (min_api, api_label) = if gles {
+        (MIN_GLES, "OpenGL ES")
+    } else {
+        (MIN_OPENGL, "OpenGL")
+    };
+    if !at_least(parsed, min_api) {
         return Err(format!(
-            "OpenGL {}.{} insuficiente; se requiere {}.{}",
-            parsed.0, parsed.1, MIN_OPENGL.0, MIN_OPENGL.1
+            "{api_label} {}.{} insuficiente; se requiere {}.{}",
+            parsed.0, parsed.1, min_api.0, min_api.1
         ));
     }
 
@@ -87,22 +116,34 @@ pub fn check(gl: &glow::Context) -> Result<GlInfo, String> {
             glsl: gl.get_parameter_string(glow::SHADING_LANGUAGE_VERSION),
             renderer: gl.get_parameter_string(glow::RENDERER),
             vendor: gl.get_parameter_string(glow::VENDOR),
+            gles,
         }
     };
-    let glsl = parse_version(&info.glsl).ok_or_else(|| {
+    let (min_glsl, glsl_label) = if gles {
+        (MIN_GLSL_ES, "GLSL ES")
+    } else {
+        (MIN_GLSL, "GLSL")
+    };
+    let glsl = parse_any_version(&info.glsl).ok_or_else(|| {
         format!(
-            "GLSL no compatible (se requiere {}.{}): {}",
-            MIN_GLSL.0, MIN_GLSL.1, info.glsl
+            "{glsl_label} no compatible (se requiere {}.{}): {}",
+            min_glsl.0, min_glsl.1, info.glsl
         )
     })?;
-    if !at_least(glsl, MIN_GLSL) {
+    if !at_least(glsl, min_glsl) {
         return Err(format!(
-            "GLSL {}.{} insuficiente; se requiere {}.{}",
-            glsl.0, glsl.1, MIN_GLSL.0, MIN_GLSL.1
+            "{glsl_label} {}.{} insuficiente; se requiere {}.{}",
+            glsl.0, glsl.1, min_glsl.0, min_glsl.1
         ));
     }
-    compile_test_shader(gl, glow::VERTEX_SHADER, TEST_VERTEX, "vértice")?;
-    compile_test_shader(gl, glow::FRAGMENT_SHADER, TEST_FRAGMENT, "fragmento")?;
+
+    if gles {
+        compile_test_shader(gl, glow::VERTEX_SHADER, TEST_VERTEX_ES, "vértice ES")?;
+        compile_test_shader(gl, glow::FRAGMENT_SHADER, TEST_FRAGMENT_ES, "fragmento ES")?;
+    } else {
+        compile_test_shader(gl, glow::VERTEX_SHADER, TEST_VERTEX, "vértice")?;
+        compile_test_shader(gl, glow::FRAGMENT_SHADER, TEST_FRAGMENT, "fragmento")?;
+    }
     Ok(info)
 }
 
@@ -137,21 +178,30 @@ mod tests {
 
     #[test]
     fn interpreta_versiones_de_escritorio() {
-        assert_eq!(parse_version("4.6.0 NVIDIA 560.94"), Some((4, 6)));
-        assert_eq!(parse_version("2.1 Mesa 24.1.2"), Some((2, 1)));
-        assert_eq!(parse_version("1.20"), Some((1, 20)));
-        assert_eq!(parse_version("OpenGL 3.3"), Some((3, 3)));
+        assert_eq!(parse_any_version("4.6.0 NVIDIA 560.94"), Some((4, 6)));
+        assert_eq!(parse_any_version("2.1 Mesa 24.1.2"), Some((2, 1)));
+        assert_eq!(parse_any_version("1.20"), Some((1, 20)));
+        assert_eq!(parse_any_version("OpenGL 3.3"), Some((3, 3)));
         assert_eq!(
-            parse_version("  1.20 NVIDIA via Cg compiler"),
+            parse_any_version("  1.20 NVIDIA via Cg compiler"),
             Some((1, 20))
         );
     }
 
     #[test]
-    fn rechaza_opengl_es_y_basura() {
-        assert_eq!(parse_version("OpenGL ES 3.2"), None);
-        assert_eq!(parse_version("OpenGL ES-CM 1.1"), None);
-        assert_eq!(parse_version("sin versión"), None);
+    fn rechaza_cadenas_sin_version() {
+        assert_eq!(parse_any_version("sin versión"), None);
+        assert!(!is_gles_version("4.6.0 NVIDIA"));
+    }
+
+    #[test]
+    fn interpreta_versiones_de_opengl_es() {
+        assert!(is_gles_version("OpenGL ES 3.2 Mesa"));
+        assert!(is_gles_version("OpenGL ES-CM 1.1"));
+        assert!(!is_gles_version("4.6.0 NVIDIA"));
+        assert_eq!(parse_any_version("OpenGL ES 3.2 Mesa"), Some((3, 2)));
+        assert_eq!(parse_any_version("OpenGL ES-CM 1.1"), Some((1, 1)));
+        assert_eq!(parse_any_version("OpenGL ES GLSL ES 1.00"), Some((1, 0)));
     }
 
     #[test]
@@ -172,6 +222,7 @@ mod tests {
             glsl: "4.50".into(),
             renderer: "llvmpipe (LLVM 18.1)".into(),
             vendor: "Mesa".into(),
+            gles: false,
         };
         assert!(info.software_hint());
         info.renderer = "NVIDIA GeForce".into();

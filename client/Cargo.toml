@@ -5,6 +5,16 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+# `cdylib` es la entrada de NativeActivity; `rlib` permite ejecutar los tests
+# unitarios y enlazar el binario de escritorio contra la misma lógica.
+[lib]
+name = "sf_client"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "sf-client"
+path = "src/main.rs"
+
 [dependencies]
 sf-common = { path = "../common" }
 glam = { workspace = true }
@@ -21,7 +31,6 @@ glutin = { workspace = true }
 glutin-winit = { workspace = true }
 glow = { workspace = true }
 bytemuck = { workspace = true }
-arboard = { workspace = true }
 
 # F3: CPU, memoria y GPU. Si el sistema no expone la GPU, se muestra N/D.
 sysinfo = { version = "0.40", default-features = false, features = [
@@ -43,8 +52,47 @@ rodio = { version = "0.23", default-features = false, features = [
 # Diálogos nativos con etiquetas de botón personalizadas. En Linux usa GTK3
 # (paquete libgtk-3-dev); en Windows, TaskDialogIndirect + manifiesto de
 # Common Controls v6. xdg-portal no permite etiquetas personalizadas.
+[target.'cfg(not(target_os = "android"))'.dependencies]
+arboard = { workspace = true }
+
 [target.'cfg(target_os = "linux")'.dependencies]
 rfd = { version = "0.15.4", default-features = false, features = ["gtk3"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 rfd = { version = "0.15.4", default-features = false, features = ["common-controls-v6"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+android_logger = "0.15"
+ndk = { version = "0.9", features = ["api-level-26"] }
+
+# Empaquetado con cargo-apk. `assets/` y `mods/` se copian a
+# `client/android-assets/` con `scripts/package-android-assets.sh`; el cliente
+# las extrae al almacenamiento interno en el primer arranque.
+[package.metadata.android]
+package = "com.strikefire.game"
+apk_name = "strike-fire"
+build_targets = ["aarch64-linux-android", "x86_64-linux-android"]
+assets = "android-assets"
+strip = "strip"
+
+[package.metadata.android.sdk]
+min_sdk_version = 26
+target_sdk_version = 37
+
+[package.metadata.android.application]
+label = "Strike Fire"
+has_code = false
+theme = "@android:style/Theme.DeviceDefault.NoActionBar.Fullscreen"
+
+[package.metadata.android.application.activity]
+orientation = "landscape"
+launch_mode = "singleTop"
+config_changes = "orientation|keyboardHidden|screenSize|screenLayout|smallestScreenSize|uiMode"
+exported = true
+
+[[package.metadata.android.uses_feature]]
+opengles_version = [2, 0]
+required = true
+
+[[package.metadata.android.uses_permission]]
+name = "android.permission.INTERNET"

@@ -18,7 +18,9 @@ use glutin_winit::{DisplayBuilder, GlWindow as GlWindowExt};
 use winit::dpi::LogicalSize;
 use winit::event_loop::ActiveEventLoop;
 use winit::raw_window_handle::HasWindowHandle;
-use winit::window::{CursorGrabMode, Fullscreen, Icon, Window, WindowAttributes};
+#[cfg(not(target_os = "android"))]
+use winit::window::{CursorGrabMode, Fullscreen};
+use winit::window::{Icon, Window, WindowAttributes};
 
 /// Icono pixel-art de 16×16 escalado a 32×32. Se usa tanto en la ventana como,
 /// en Windows, para generar el `.ico` del ejecutable.
@@ -86,11 +88,28 @@ fn config_score(config: &Config) -> (bool, i32) {
     (config.depth_size() >= 24, -(config.num_samples() as i32))
 }
 
+/// Elige la configuración con profundidad de 24 bits y menos muestras.
+/// `glutin-winit` entra en pánico si el iterador queda vacío.
+fn pick_config(configs: Box<dyn Iterator<Item = Config> + '_>) -> Config {
+    configs
+        .reduce(|best, candidate| {
+            if config_score(&candidate) > config_score(&best) {
+                candidate
+            } else {
+                best
+            }
+        })
+        .expect("el driver no ofreció ninguna configuración OpenGL")
+}
+
 pub struct GlWindow {
-    pub window: Arc<Window>,
-    pub gl: glow::Context,
-    pub context: PossiblyCurrentContext,
+    /// La superficie debe soltarse antes que el contexto y que la ventana
+    /// nativa. Rust destruye los campos en orden de declaración; en Android
+    /// destruir la ventana con EGL todavía vivo puede tumbar el proceso.
     pub surface: Surface<WindowSurface>,
+    pub context: PossiblyCurrentContext,
+    pub gl: glow::Context,
+    pub window: Arc<Window>,
 }
 
 impl GlWindow {
@@ -134,28 +153,38 @@ impl GlWindow {
         // entra en pánico si el driver no ofrece ninguna. Se captura ese caso
         // para convertirlo en un error normal y poder mostrar el diálogo
         // nativo en vez de abortar el proceso.
-        let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            DisplayBuilder::new()
-                .with_window_attributes(Some(attributes))
-                .build(event_loop, template, |configs| {
-                    configs
-                        .reduce(|best, candidate| {
-                            if config_score(&candidate) > config_score(&best) {
-                                candidate
-                            } else {
-                                best
-                            }
-                        })
-                        .expect("el driver no ofreció ninguna configuración OpenGL")
-                })
-        }));
+        let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+            || -> Result<(Window, Config), String> {
+                // En Android la ventana nativa todavía no está disponible
+                // cuando se buscan las configuraciones; se crea después con
+                // `finalize_window`. En escritorio se mantiene la ruta que
+                // necesita WGL para exponer OpenGL moderno.
+                #[cfg(target_os = "android")]
+                {
+                    let (_, gl_config) = DisplayBuilder::new()
+                        .build(event_loop, template, pick_config)
+                        .map_err(|err| format!("no se pudo crear la plataforma GL: {err}"))?;
+                    let window = glutin_winit::finalize_window(event_loop, attributes, &gl_config)
+                        .map_err(|err| format!("no se pudo crear la ventana nativa: {err}"))?;
+                    Ok((window, gl_config))
+                }
+                #[cfg(not(target_os = "android"))]
+                {
+                    let (window, gl_config) = DisplayBuilder::new()
+                        .with_window_attributes(Some(attributes))
+                        .build(event_loop, template, pick_config)
+                        .map_err(|err| {
+                            format!("no se pudo crear la ventana / plataforma GL: {err}")
+                        })?;
+                    let window = window
+                        .ok_or_else(|| "la plataforma GL no devolvió una ventana".to_string())?;
+                    Ok((window, gl_config))
+                }
+            },
+        ));
         let (window, gl_config) = match built {
             Ok(Ok(pair)) => pair,
-            Ok(Err(err)) => {
-                return Err(format!(
-                    "no se pudo crear la ventana / plataforma GL: {err}"
-                ));
-            }
+            Ok(Err(err)) => return Err(err),
             Err(_) => {
                 return Err(
                     "el driver no ofreció ninguna configuración OpenGL compatible".to_string(),
@@ -163,17 +192,22 @@ impl GlWindow {
             }
         };
 
-        let window =
-            Arc::new(window.ok_or_else(|| "la plataforma GL no devolvió una ventana".to_string())?);
+        let window = Arc::new(window);
 
         let raw_window_handle = window.window_handle().ok().map(|handle| handle.as_raw());
         let display = gl_config.display();
 
-        // Pedimos un contexto compatible GL 2.1 (el mismo subconjunto que GLES
-        // 2.0). Si el driver solo ofrece core profiles, caemos al default.
-        let requested = ContextAttributesBuilder::new()
-            .with_context_api(ContextApi::OpenGl(Some(Version::new(2, 1))))
-            .build(raw_window_handle);
+        // En escritorio se pide GL 2.1 (el mismo subconjunto que GLES 2.0); en
+        // Android, GLES 2.0 explícito. Si el driver solo ofrece core profiles
+        // o una versión por defecto, se cae al contexto sin restricciones.
+        let context_builder = ContextAttributesBuilder::new();
+        #[cfg(target_os = "android")]
+        let context_builder =
+            context_builder.with_context_api(ContextApi::Gles(Some(Version::new(2, 0))));
+        #[cfg(not(target_os = "android"))]
+        let context_builder =
+            context_builder.with_context_api(ContextApi::OpenGl(Some(Version::new(2, 1))));
+        let requested = context_builder.build(raw_window_handle);
         let fallback = ContextAttributesBuilder::new().build(raw_window_handle);
 
         let not_current = unsafe {
@@ -181,7 +215,7 @@ impl GlWindow {
                 .create_context(&gl_config, &requested)
                 .or_else(|_| display.create_context(&gl_config, &fallback))
         }
-        .map_err(|err| format!("no se pudo crear el contexto OpenGL: {err}"))?;
+        .map_err(|err| format!("no se pudo crear el contexto gráfico: {err}"))?;
 
         let surface_attributes = window
             .build_surface_attributes(Default::default())
@@ -256,24 +290,40 @@ impl GlWindow {
     }
 
     /// Captura el ratón (movimiento relativo). Devuelve `false` si la
-    /// plataforma lo impide (algunos compositores Wayland).
+    /// plataforma lo impide (algunos compositores Wayland) o si no hay ratón.
     pub fn grab_cursor(&self) -> bool {
-        let grabbed = self
-            .window
-            .set_cursor_grab(CursorGrabMode::Locked)
-            .or_else(|_| self.window.set_cursor_grab(CursorGrabMode::Confined))
-            .is_ok();
-        self.window.set_cursor_visible(false);
-        grabbed
+        #[cfg(target_os = "android")]
+        {
+            false
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let grabbed = self
+                .window
+                .set_cursor_grab(CursorGrabMode::Locked)
+                .or_else(|_| self.window.set_cursor_grab(CursorGrabMode::Confined))
+                .is_ok();
+            self.window.set_cursor_visible(false);
+            grabbed
+        }
     }
 
     pub fn release_cursor(&self) {
-        let _ = self.window.set_cursor_grab(CursorGrabMode::None);
-        self.window.set_cursor_visible(true);
+        #[cfg(not(target_os = "android"))]
+        {
+            let _ = self.window.set_cursor_grab(CursorGrabMode::None);
+            self.window.set_cursor_visible(true);
+        }
     }
 
-    /// Activa o desactiva la pantalla completa sin bordes.
+    /// Activa o desactiva la pantalla completa sin bordes. Android ya ocupa
+    /// toda la actividad; el ajuste de escritorio no se aplica.
     pub fn set_fullscreen(&self, enabled: bool) -> Result<(), String> {
+        #[cfg(target_os = "android")]
+        {
+            let _ = enabled;
+        }
+        #[cfg(not(target_os = "android"))]
         if enabled {
             if self.window.fullscreen().is_none() {
                 let monitor = self

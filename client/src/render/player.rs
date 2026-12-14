@@ -65,7 +65,6 @@ struct ModelVertex {
 }
 
 const VERTEX_SHADER: &str = r#"
-#version 120
 uniform mat4 u_vp;
 uniform mat4 u_model;
 attribute vec3 a_pos;
@@ -81,7 +80,6 @@ void main() {
 "#;
 
 const FRAGMENT_SHADER: &str = r#"
-#version 120
 uniform sampler2D u_tex;
 varying vec2 v_uv;
 varying vec3 v_color;
