@@ -23,6 +23,19 @@ abierto a OpenGL ES 2.0 / Android.
 | **Scripts Lua** (intérprete `mlua`, puente `print`/`sf.log`, errores en rojo) | ✅ |
 | **Combate por zonas** (cabeza/torso/brazos/piernas, cooldown y ragdoll visual) | ✅ |
 | **TDM y servidor dedicado** (equipos equilibrados, sin fuego amigo, `--dedicated`) | ✅ |
+| **Mods Lua puros** (manifiesto `mod.lua`, texturas por clave, `SF_MODS_DIR`) | ✅ |
+
+## Próximo bloque
+
+Diseño ya redactado, todavía **sin implementar**:
+
+- [Netcode v6](docs/v6-red.md): inputs con `seq`/ack, snapshots a 30 Hz con
+  interpolación, revisión del mundo y resincronización por `WorldState`.
+- [Android](docs/android.md): spike con `NativeActivity`, ciclo de vida,
+  OpenGL ES 2.0, assets y rutas internas.
+
+El bloque PC actual sigue en el protocolo v5. Estos documentos describen el
+siguiente salto y no cambian el comportamiento del código actual.
 
 ## Requisitos
 
@@ -508,7 +521,9 @@ Cliente y servidor buscan los mods en este orden: la carpeta indicada por
 directorio de trabajo. El servidor ejecuta solo los mods que declaran
 `server = true`; los de solo cliente se ignoran sin error. Los cambios
 autoritativos de `sf.world.set_block` se reenvían a cada cliente al conectar y
-se repiten periódicamente para recuperar paquetes perdidos.
+se repiten periódicamente para recuperar paquetes perdidos. El diseño de v6
+sustituye ese reenvío por una revisión del mundo y una resincronización
+explícita ([Netcode v6](docs/v6-red.md)).
 
 ### Empaquetado para distribución
 
