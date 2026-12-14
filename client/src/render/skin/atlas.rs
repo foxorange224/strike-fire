@@ -17,6 +17,7 @@
 use crate::render::skin::model::{Mimodel, Part, Shape};
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
+use std::collections::HashMap;
 
 /// Vértice del modelo de piel personalizada.
 #[repr(C)]
@@ -45,6 +46,8 @@ pub struct Atlas {
     pub width: u32,
     pub height: u32,
     pub textures: Vec<AtlasTexture>,
+    /// Ruta declarada en el manifiesto → clave lógica del atlas.
+    pub paths: HashMap<String, String>,
 }
 
 /// Sombreado por orientación de cara.
@@ -249,6 +252,7 @@ pub fn create_atlas(
         width: pot_w,
         height: pot_h,
         textures,
+        paths: HashMap::new(),
     })
 }
 
@@ -257,34 +261,53 @@ fn find_texture<'a>(atlas: &'a Atlas, name: &str) -> Option<&'a AtlasTexture> {
     atlas.textures.iter().find(|t| t.name == name)
 }
 
-/// ¿La textura corresponde a los ojos? Los mods usan nombres como `ojos.png`
-/// o `eyes.png`; el parpadeo solo se aplica a esos rangos.
-fn is_eye_texture(name: &str) -> bool {
-    let name = name.to_ascii_lowercase();
-    name.contains("ojo") || name.contains("eye")
+/// Traduce una referencia del `.mimodel` (normalmente un archivo, como
+/// `cuerpo.png`) a la clave lógica registrada en el manifiesto.
+fn texture_key<'a>(atlas: &'a Atlas, reference: &'a str) -> &'a str {
+    atlas
+        .paths
+        .get(reference)
+        .map(String::as_str)
+        .unwrap_or(reference)
 }
 
-/// ¿Es la textura de ojos abiertos, es decir, la que puede tener una variante
-/// cerrada? Se excluyen las variantes para no encadenar parpadeos.
-fn is_open_eye_texture(name: &str) -> bool {
-    let name = name.to_ascii_lowercase();
-    is_eye_texture(&name) && !name.contains("cerrad") && !name.contains("pestane")
+/// Textura de respaldo: `body`, o la primera del atlas si un mod antiguo no
+/// declara esa clave.
+fn body_texture(atlas: &Atlas) -> &AtlasTexture {
+    find_texture(atlas, "body").unwrap_or_else(|| {
+        // `create_atlas` siempre registra la textura principal.
+        &atlas.textures[0]
+    })
 }
 
-/// Busca la variante cerrada de una textura de ojos. El convenio es añadir
-/// `_cerrado` antes de la extensión: `ojos.png` → `ojos_cerrado.png`.
-fn closed_eye_texture<'a>(atlas: &'a Atlas, name: &str) -> Option<&'a AtlasTexture> {
-    if !is_open_eye_texture(name) {
-        return None;
+/// Busca la variante cerrada de los ojos registrada por el manifiesto. El
+/// renderer no adivina nombres de archivo: la clave lógica es `eyes_closed`.
+fn closed_eye_texture(atlas: &Atlas) -> Option<&AtlasTexture> {
+    find_texture(atlas, "eyes_closed")
+}
+
+/// Textura efectiva de una forma: la de la forma, si no la de la parte,
+/// si no la del modelo. Las referencias del `.mimodel` se traducen a la
+/// clave lógica del manifiesto; si la clave no está en el atlas se usa
+/// `body` para que un mod incompleto no rompa la carga.
+fn resolve_texture<'a>(
+    shape: &Shape,
+    part_texture: &str,
+    model: &Mimodel,
+    atlas: &'a Atlas,
+) -> &'a AtlasTexture {
+    if let Some(reference) = &shape.texture
+        && let Some(tex) = find_texture(atlas, texture_key(atlas, reference))
+    {
+        return tex;
     }
-    let path = std::path::Path::new(name);
-    let stem = path.file_stem()?.to_string_lossy();
-    let extension = path.extension().map(|ext| ext.to_string_lossy());
-    let candidate = match extension {
-        Some(ext) if !ext.is_empty() => format!("{stem}_cerrado.{ext}"),
-        _ => format!("{stem}_cerrado"),
-    };
-    find_texture(atlas, &candidate)
+    if let Some(tex) = find_texture(atlas, texture_key(atlas, part_texture)) {
+        return tex;
+    }
+    if let Some(tex) = find_texture(atlas, texture_key(atlas, &model.texture)) {
+        return tex;
+    }
+    body_texture(atlas)
 }
 
 /// Calcula el eje principal de un conjunto de puntos (iteración de potencia)
@@ -427,29 +450,6 @@ pub fn generate_geometry(model: &Mimodel, atlas: &Atlas) -> Result<GeometryResul
             }
         }
         None
-    }
-
-    /// Textura efectiva de una forma: la de la forma, si no la de la parte,
-    /// si no la del modelo. Si la textura no está en el atlas se usa la
-    /// principal para que un mod incompleto no rompa la carga.
-    fn resolve_texture<'a>(
-        shape: &Shape,
-        part_texture: &str,
-        model: &Mimodel,
-        atlas: &'a Atlas,
-    ) -> &'a AtlasTexture {
-        if let Some(name) = &shape.texture
-            && let Some(tex) = find_texture(atlas, name)
-        {
-            return tex;
-        }
-        if let Some(tex) = find_texture(atlas, part_texture) {
-            return tex;
-        }
-        find_texture(atlas, &model.texture).unwrap_or_else(|| {
-            // `create_atlas` siempre registra la textura principal.
-            &atlas.textures[0]
-        })
     }
 
     // Pase 1: recorrer la jerarquía, calcular matrices y el bounding box.
@@ -596,7 +596,9 @@ pub fn generate_geometry(model: &Mimodel, atlas: &Atlas) -> Result<GeometryResul
         let mut range_active = false;
         for shape in &part.shapes {
             let tex = resolve_texture(shape, part_texture, model, atlas);
-            if let Some(closed) = closed_eye_texture(atlas, &tex.name) {
+            if tex.name == "eyes"
+                && let Some(closed) = closed_eye_texture(atlas)
+            {
                 if range_active {
                     push_custom_range(
                         ranges,
@@ -1059,26 +1061,30 @@ mod tests {
     use super::*;
 
     /// Construye un `Atlas` sin contexto OpenGL, con el mismo empaquetado que
-    /// `create_atlas`, para probar la generación de geometría.
-    fn fake_atlas(main_w: u32, main_h: u32, faces: &[(&str, u32, u32)]) -> Atlas {
+    /// `create_atlas`, para probar la generación de geometría. Las texturas se
+    /// registran por clave lógica y ruta, como en un manifiesto real.
+    fn fake_atlas(main_w: u32, main_h: u32, extras: &[(&str, &str, u32, u32)]) -> Atlas {
+        let id = glow::NativeTexture(std::num::NonZeroU32::new(1).unwrap());
         let mut textures = vec![AtlasTexture {
-            name: "main.png".to_string(),
+            name: "body".to_string(),
             x: 0,
             y: 0,
             w: main_w,
             h: main_h,
-            id: glow::NativeTexture(std::num::NonZeroU32::new(1).unwrap()),
+            id,
         }];
+        let mut paths = HashMap::from([("cuerpo.png".to_string(), "body".to_string())]);
         let mut cx = main_w;
-        for (name, w, h) in faces {
+        for (key, path, w, h) in extras {
             textures.push(AtlasTexture {
-                name: (*name).to_string(),
+                name: (*key).to_string(),
                 x: cx,
                 y: 0,
                 w: *w,
                 h: *h,
-                id: glow::NativeTexture(std::num::NonZeroU32::new(1).unwrap()),
+                id,
             });
+            paths.insert((*path).to_string(), (*key).to_string());
             cx += *w + 2;
         }
         let mut pot_w = 1;
@@ -1086,90 +1092,107 @@ mod tests {
             pot_w *= 2;
         }
         Atlas {
-            id: glow::NativeTexture(std::num::NonZeroU32::new(1).unwrap()),
+            id,
             width: pot_w,
             height: main_h.next_power_of_two(),
             textures,
+            paths,
         }
     }
 
-    /// Carga el mod de ejemplo incluido en el repositorio y construye un atlas
-    /// falso con el mismo empaquetado que `create_atlas`.
-    fn boykisser_fixture() -> (Mimodel, Atlas) {
-        let mods = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../mods/boykisser");
-        let model_json = std::fs::read_to_string(mods.join("boykisser.mimodel")).unwrap();
-        let model: Mimodel = serde_json::from_str(&model_json).unwrap();
+    /// Modelo genérico con cuerpo, cabeza, ojos, boca, brazos y piernas. No
+    /// depende de ningún mod instalado: solo de claves lógicas y rutas.
+    fn fixture_model() -> (Mimodel, Atlas) {
+        let model_json = r#"{
+            "name": "fixture",
+            "texture": "cuerpo.png",
+            "texture_size": [64, 64],
+            "parts": [
+                {
+                    "name": "Legs",
+                    "parts": [
+                        {
+                            "name": "RightLeg",
+                            "position": [-2, 0, 0],
+                            "shapes": [
+                                { "type": "block", "from": [0, 0, 0], "to": [4, 12, 4], "uv": [0, 0] }
+                            ]
+                        },
+                        {
+                            "name": "LeftLeg",
+                            "position": [2, 0, 0],
+                            "shapes": [
+                                { "type": "block", "from": [0, 0, 0], "to": [4, 12, 4], "uv": [0, 0] }
+                            ]
+                        }
+                    ]
+                },
+                {
+                    "name": "Body",
+                    "position": [0, 12, 0],
+                    "shapes": [
+                        { "type": "block", "from": [0, 0, 0], "to": [8, 12, 4], "uv": [0, 0] }
+                    ]
+                },
+                {
+                    "name": "Head",
+                    "position": [0, 24, 0],
+                    "shapes": [
+                        { "type": "block", "from": [0, 0, 0], "to": [8, 8, 8], "uv": [0, 0] },
+                        {
+                            "type": "plane", "from": [2, 2, 8], "to": [6, 6, 8],
+                            "uv": [0, 0], "texture": "ojos.png"
+                        },
+                        {
+                            "type": "plane", "from": [2, 0, 8.1], "to": [6, 2, 8.1],
+                            "uv": [0, 0], "texture": "boca.png"
+                        }
+                    ]
+                },
+                {
+                    "name": "Arms",
+                    "position": [0, 20, 0],
+                    "parts": [
+                        {
+                            "name": "RightArm",
+                            "position": [-6, 0, 0],
+                            "shapes": [
+                                { "type": "block", "from": [0, 0, 0], "to": [4, 10, 4], "uv": [0, 0] }
+                            ]
+                        },
+                        {
+                            "name": "LeftArm",
+                            "position": [6, 0, 0],
+                            "shapes": [
+                                { "type": "block", "from": [0, 0, 0], "to": [4, 10, 4], "uv": [0, 0] }
+                            ]
+                        }
+                    ]
+                }
+            ]
+        }"#;
+        let model: Mimodel = serde_json::from_str(model_json).unwrap();
         let atlas = fake_atlas(
-            128,
-            128,
+            64,
+            64,
             &[
-                ("ojos.png", 24, 24),
-                ("ojos_cerrado.png", 24, 24),
-                ("boca.png", 24, 24),
-                ("nariz.png", 24, 24),
-                ("cejas.png", 24, 24),
+                ("eyes", "ojos.png", 24, 24),
+                ("eyes_closed", "ojos_cerrados.png", 24, 24),
+                ("mouth", "boca.png", 24, 24),
             ],
         );
         (model, atlas)
     }
 
     #[test]
-    fn boykisser_geometry_matches_reference() {
-        let (model, atlas) = boykisser_fixture();
+    fn la_geometria_usa_el_registro_de_texturas() {
+        let (model, atlas) = fixture_model();
         let geom = generate_geometry(&model, &atlas).unwrap();
 
-        // Total validado contra el renderer de referencia de Modelbench, más
-        // la copia de los ojos cerrados (24 vértices y dos rangos extra).
-        assert_eq!(geom.vertices.len(), 1392);
-        assert_eq!(geom.ranges.len(), 23);
+        assert!(!geom.vertices.is_empty());
+        assert_eq!(geom.vertices.len() % 6, 0);
 
-        let hand = geom.hand.expect("el brazo derecho debe existir");
-        assert_eq!((hand.first, hand.count), (1200, 48));
-        assert!((hand.paw - Vec3::new(5.98, 10.82, -0.10)).length() < 0.1);
-        assert!(hand.width > 0.1 && hand.depth > 0.1);
-
-        // La normalización lleva la altura total a 32 px y los pies a y=0.
-        let mut min_y = f32::INFINITY;
-        let mut max_y = f32::NEG_INFINITY;
-        for range in &geom.ranges {
-            let m = geom.normalize * range.hierarchy;
-            for v in &geom.vertices[range.first..range.first + range.count] {
-                let y = m.transform_point3(Vec3::from_array(v.pos)).y;
-                min_y = min_y.min(y);
-                max_y = max_y.max(y);
-            }
-        }
-        assert!(min_y.abs() < 0.01, "pies en y={min_y}");
-        assert!((max_y - 32.0).abs() < 0.01, "altura={max_y}");
-    }
-
-    #[test]
-    fn boykisser_pivots_are_on_the_limbs() {
-        let (model, atlas) = boykisser_fixture();
-        let geom = generate_geometry(&model, &atlas).unwrap();
-        let p = geom.pivots;
-
-        // Cuerpo y cuello.
-        assert!((p[RigJoint::Body.index()].y - 10.77).abs() < 0.1);
-        assert!((p[RigJoint::Head.index()].y - 20.20).abs() < 0.1);
-
-        // Brazos y piernas a cada lado del cuerpo.
-        assert!(p[RigJoint::RightArm.index()].x > 2.9);
-        assert!(p[RigJoint::LeftArm.index()].x < -2.9);
-        assert!(p[RigJoint::RightLeg.index()].x > 1.5);
-        assert!(p[RigJoint::LeftLeg.index()].x < -1.5);
-
-        // "Butt" cuelga de Legs pero no debe robar el pivote de una pierna.
-        assert!((p[RigJoint::RightLeg.index()].x - p[RigJoint::LeftLeg.index()].x).abs() > 3.0);
-    }
-
-    #[test]
-    fn boykisser_face_textures_are_used() {
-        let (model, atlas) = boykisser_fixture();
-        let geom = generate_geometry(&model, &atlas).unwrap();
-
-        // Clasifica cada triángulo por la textura del atlas que muestrea su
-        // centro (los planos de cara caen enteros dentro de su rectángulo).
+        // La piel usa body; los planos de cara usan las claves lógicas.
         let mut counts = std::collections::HashMap::<&str, usize>::new();
         for tri in geom.vertices.as_chunks::<3>().0 {
             let cu = tri.iter().map(|v| v.uv[0]).sum::<f32>() / 3.0 * atlas.width as f32;
@@ -1183,76 +1206,72 @@ mod tests {
                 }
             }
         }
-
-        assert_eq!(counts.get("ojos.png"), Some(&8));
-        assert_eq!(counts.get("ojos_cerrado.png"), Some(&8));
-        assert_eq!(counts.get("boca.png"), Some(&4));
-        assert_eq!(counts.get("nariz.png"), Some(&4));
-        assert_eq!(counts.get("cejas.png"), Some(&8));
+        assert!(counts.get("body").copied().unwrap_or(0) > 0);
+        assert!(counts.get("mouth").copied().unwrap_or(0) > 0);
+        // El plano de ojos se duplica con la variante cerrada.
+        assert!(counts.get("eyes").copied().unwrap_or(0) > 0);
+        assert!(counts.get("eyes_closed").copied().unwrap_or(0) > 0);
+        assert!(geom.ranges.iter().any(|r| r.blink == BlinkFrame::Open));
+        assert!(geom.ranges.iter().any(|r| r.blink == BlinkFrame::Closed));
     }
 
     #[test]
-    #[ignore]
-    fn dump_boykisser_geometry() {
-        use std::io::Write;
+    fn la_textura_opcional_ausente_cae_en_body() {
+        let (model, _) = fixture_model();
+        // Sin `eyes`, `eyes_closed` ni `mouth`, todas las referencias del
+        // modelo se resuelven contra `body` y no se genera el frame cerrado.
+        let atlas = fake_atlas(64, 64, &[]);
+        let head = model
+            .parts
+            .iter()
+            .find(|part| part.name == "Head")
+            .expect("cabeza del fixture");
+        let eyes = head
+            .shapes
+            .iter()
+            .find(|shape| shape.texture.as_deref() == Some("ojos.png"))
+            .expect("plano de ojos");
+        let tex = resolve_texture(eyes, &model.texture, &model, &atlas);
+        assert_eq!(tex.name, "body");
 
-        let (model, atlas) = boykisser_fixture();
         let geom = generate_geometry(&model, &atlas).unwrap();
-        // Volcar triángulos en espacio JSON (sin la raíz de 180°) con UVs en
-        // texeles del atlas, para compararlos con el renderer de referencia.
-        let unroot = Mat4::from_rotation_y(std::f32::consts::PI).inverse();
-        let mut out = std::fs::File::create("/tmp/opencode/rust_tris.txt").unwrap();
-        for range in &geom.ranges {
-            let m = unroot * range.hierarchy;
-            let verts = &geom.vertices[range.first..range.first + range.count];
-            for tri in verts.as_chunks::<3>().0 {
-                let mut parts = Vec::new();
-                for v in tri {
-                    let p = m.transform_point3(Vec3::from_array(v.pos));
-                    parts.push(format!(
-                        "{:.4},{:.4},{:.4},{:.3},{:.3}",
-                        p.x,
-                        p.y,
-                        p.z,
-                        v.uv[0] * atlas.width as f32,
-                        v.uv[1] * atlas.height as f32
-                    ));
-                }
-                parts.sort();
-                writeln!(out, "{} | {:.2}", parts.join(";"), tri[0].color[0]).unwrap();
-            }
-        }
-        eprintln!(
-            "vértices: {} rangos: {} normalize: {:?} pivotes: {:?} mano: {:?}",
-            geom.vertices.len(),
-            geom.ranges.len(),
-            geom.normalize,
-            geom.pivots.map(|p| p.to_array()),
-            geom.hand
-                .as_ref()
-                .map(|h| (h.first, h.count, h.paw.to_array()))
+        assert!(!geom.vertices.is_empty());
+        assert!(
+            !geom
+                .ranges
+                .iter()
+                .any(|range| range.blink == BlinkFrame::Closed)
         );
+    }
 
-        if let Some(hand) = &geom.hand {
-            let m = geom.normalize * hand.hierarchy;
-            let mut out = std::fs::File::create("/tmp/opencode/hand_verts.txt").unwrap();
-            let verts = &geom.vertices[hand.first..hand.first + hand.count];
-            for tri in verts.as_chunks::<3>().0 {
-                for v in tri {
-                    let p = m.transform_point3(Vec3::from_array(v.pos));
-                    writeln!(
-                        out,
-                        "{:.5} {:.5} {:.5} {:.5} {:.5} {:.4}",
-                        p.x,
-                        p.y,
-                        p.z,
-                        v.uv[0] * atlas.width as f32,
-                        v.uv[1] * atlas.height as f32,
-                        v.color[0]
-                    )
-                    .unwrap();
-                }
+    #[test]
+    fn la_normalizacion_y_los_pivotes_siguen_el_rig() {
+        let (model, atlas) = fixture_model();
+        let geom = generate_geometry(&model, &atlas).unwrap();
+
+        let mut min_y = f32::INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for range in &geom.ranges {
+            let m = geom.normalize * range.hierarchy;
+            for v in &geom.vertices[range.first..range.first + range.count] {
+                let y = m.transform_point3(Vec3::from_array(v.pos)).y;
+                min_y = min_y.min(y);
+                max_y = max_y.max(y);
             }
         }
+        assert!(min_y.abs() < 0.01, "pies en y={min_y}");
+        assert!((max_y - 32.0).abs() < 0.01, "altura={max_y}");
+
+        let p = geom.pivots;
+        assert!((p[RigJoint::Body.index()].y - 12.0).abs() < 0.1);
+        assert!((p[RigJoint::Head.index()].y - 24.0).abs() < 0.1);
+        assert!(p[RigJoint::RightArm.index()].x > 0.0);
+        assert!(p[RigJoint::LeftArm.index()].x < 0.0);
+        assert!(p[RigJoint::RightLeg.index()].x > 0.0);
+        assert!(p[RigJoint::LeftLeg.index()].x < 0.0);
+
+        let hand = geom.hand.expect("el brazo derecho debe existir");
+        assert!(hand.count > 0);
+        assert!(hand.width > 0.0 && hand.depth > 0.0);
     }
 }

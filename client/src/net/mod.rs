@@ -140,7 +140,9 @@ impl NetClient {
                         if let Ok(msg) = postcard::from_bytes::<ServerMsg>(&buf[..n]) {
                             match &msg {
                                 ServerMsg::Welcome { id: wid, name, .. } => {
-                                    *id2.lock().unwrap() = Some(*wid);
+                                    if let Ok(mut id) = id2.lock() {
+                                        *id = Some(*wid);
+                                    }
                                     if let Ok(mut assigned) = welcome_name2.lock() {
                                         *assigned = Some(name.clone());
                                     }
@@ -158,7 +160,9 @@ impl NetClient {
                                     // Además se ignoran ticks viejos o
                                     // duplicados para que el estado no retroceda.
                                     if should_accept_snapshot(last_snapshot_tick, s.tick) {
-                                        *latest2.lock().unwrap() = Some(s.clone());
+                                        if let Ok(mut latest) = latest2.lock() {
+                                            *latest = Some(s.clone());
+                                        }
                                         last_snapshot_tick = s.tick;
                                         last_snapshot = Instant::now();
                                     }
@@ -178,7 +182,9 @@ impl NetClient {
                                     }
                                 }
                                 ServerMsg::Reject { reason } => {
-                                    *reject2.lock().unwrap() = Some(reason.clone());
+                                    if let Ok(mut reject) = reject2.lock() {
+                                        *reject = Some(reason.clone());
+                                    }
                                     if let Ok(mut id) = id2.lock() {
                                         *id = None;
                                     }
@@ -319,11 +325,14 @@ impl NetClient {
     }
 
     pub fn latest_snapshot(&self) -> Option<sf_common::protocol::Snapshot> {
-        self.latest.lock().unwrap().clone()
+        self.latest
+            .lock()
+            .ok()
+            .and_then(|snapshot| snapshot.clone())
     }
 
     pub fn id(&self) -> Option<u32> {
-        *self.id.lock().unwrap()
+        self.id.lock().ok().and_then(|id| *id)
     }
 
     /// Nombre que asignó el servidor (saneado y sin duplicados).

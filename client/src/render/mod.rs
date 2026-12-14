@@ -2586,13 +2586,11 @@ void main() {
                             .lua
                             .as_ref()
                             .map(|lua| lua.version.as_str())
-                            .or_else(|| entry.manifest.as_ref().map(|m| m.version.as_str()))
                             .unwrap_or("1.0.0");
                         let author = entry
                             .lua
                             .as_ref()
                             .and_then(|lua| lua.author.as_deref())
-                            .or_else(|| entry.manifest.as_ref().and_then(|m| m.author.as_deref()))
                             .unwrap_or("sin autor");
                         let kind = entry.kind().label();
                         if entry.has_hooks() {
@@ -2777,48 +2775,6 @@ void main() {
                     if !lua.description.trim().is_empty() {
                         cursor_y += 4.0 * px;
                         for line in wrap_words(&lua.description, detail_chars)
-                            .into_iter()
-                            .take(6)
-                        {
-                            lines.push((line, [0.82, 0.88, 0.96, 1.0]));
-                        }
-                    }
-                } else if let Some(manifest) = &entry.manifest {
-                    let is_active = active_id == Some(manifest.id.as_str());
-                    lines.push((
-                        if is_active {
-                            "Estado: activa".to_string()
-                        } else {
-                            "Estado: lista para aplicar".to_string()
-                        },
-                        if is_active {
-                            [0.95, 0.82, 0.45, 1.0]
-                        } else {
-                            [0.62, 0.82, 0.68, 1.0]
-                        },
-                    ));
-                    lines.push((format!("ID: {}", manifest.id), [0.68, 0.74, 0.84, 1.0]));
-                    lines.push((
-                        format!("Versión: {}", manifest.version),
-                        [0.68, 0.74, 0.84, 1.0],
-                    ));
-                    lines.push((
-                        format!(
-                            "Autor: {}",
-                            manifest.author.as_deref().unwrap_or("sin autor")
-                        ),
-                        [0.68, 0.74, 0.84, 1.0],
-                    ));
-                    lines.push((
-                        format!(
-                            "Licencia: {}",
-                            manifest.license.as_deref().unwrap_or("sin licencia")
-                        ),
-                        [0.68, 0.74, 0.84, 1.0],
-                    ));
-                    if !manifest.description.trim().is_empty() {
-                        cursor_y += 4.0 * px;
-                        for line in wrap_words(&manifest.description, detail_chars)
                             .into_iter()
                             .take(6)
                         {

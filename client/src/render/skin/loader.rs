@@ -1,35 +1,22 @@
-//! Descubrimiento y carga de mods de piel desde la carpeta `mods/`.
+//! Descubrimiento y carga de mods desde la carpeta `mods/`.
 //!
-//! Cada mod es una subcarpeta de `mods/` que contiene un `skin.json`. El
-//! catálogo separa el escaneo (sin OpenGL) de la carga real de texturas, para
-//! que el gestor del menú pueda listar también los mods inválidos y explicar
-//! por qué no se pueden usar.
+//! Cada mod es una subcarpeta de `mods/` con un `mod.lua` como manifiesto
+//! principal. El catálogo separa el escaneo (sin OpenGL) de la carga real de
+//! texturas, para que el gestor del menú pueda listar también los mods
+//! inválidos y explicar por qué no se pueden usar.
 
 use crate::render::skin::Skin;
 use crate::render::skin::model::Mimodel;
-use serde::Deserialize;
-use sf_common::lua::{LuaModMeta, ModHost, ModKind, ModRuntime};
-use std::collections::HashSet;
+use sf_common::lua::{LuaModMeta, ModHost, ModKind, ModRuntime, validate_relative_path};
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
-/// Manifiesto de un mod de piel (`skin.json`).
-#[derive(Debug, Clone, Deserialize)]
-#[allow(dead_code)]
+/// Datos de piel de un mod: modelo y texturas por clave lógica.
+#[derive(Debug, Clone)]
 pub struct SkinManifest {
-    pub id: String,
-    pub name: String,
-    pub description: String,
-    pub version: String,
     pub model: String,
-    pub texture: String,
-    #[serde(default)]
-    pub texture_size: [i32; 2],
-    #[serde(default)]
-    pub face_textures: std::collections::HashMap<String, String>,
-    #[serde(default)]
-    pub author: Option<String>,
-    #[serde(default)]
-    pub license: Option<String>,
+    /// Clave lógica (`body`, `eyes`, `eyes_closed`, ...) → ruta relativa.
+    pub textures: BTreeMap<String, String>,
 }
 
 /// Un mod encontrado en `mods/`, válido o no.
@@ -39,10 +26,9 @@ pub struct ModEntry {
     pub folder: String,
     /// Ruta absoluta a la carpeta del mod.
     pub dir: PathBuf,
-    /// Manifiesto de piel. Procede de `mod.lua` o, en mods antiguos, de
-    /// `skin.json`. Es `None` en addons sin modelo.
+    /// Datos de piel si el `mod.lua` declara modelo y textura `body`.
     pub manifest: Option<SkinManifest>,
-    /// Manifiesto/behavior de `mod.lua`. `None` en mods de solo `skin.json`.
+    /// Manifiesto y comportamiento leídos de `mod.lua`.
     pub lua: Option<LuaModMeta>,
     /// Motivo por el que el mod no se puede usar; `None` si es válido.
     pub error: Option<String>,
@@ -54,36 +40,20 @@ impl ModEntry {
     }
 
     pub fn id(&self) -> Option<&str> {
-        self.lua
-            .as_ref()
-            .map(|lua| lua.id.as_str())
-            .or_else(|| self.manifest.as_ref().map(|manifest| manifest.id.as_str()))
+        self.lua.as_ref().map(|lua| lua.id.as_str())
     }
 
     pub fn name(&self) -> &str {
         self.lua
             .as_ref()
             .map(|lua| lua.name.as_str())
-            .or_else(|| {
-                self.manifest
-                    .as_ref()
-                    .map(|manifest| manifest.name.as_str())
-            })
             .filter(|name| !name.is_empty())
             .unwrap_or(self.folder.as_str())
     }
 
-    /// Tipo declarado en `mod.lua`; los mods antiguos con `skin.json` son
-    /// pieles.
+    /// Tipo declarado en `mod.lua`.
     pub fn kind(&self) -> ModKind {
-        self.lua
-            .as_ref()
-            .map(|lua| lua.kind)
-            .unwrap_or(if self.manifest.is_some() {
-                ModKind::Skin
-            } else {
-                ModKind::Addon
-            })
+        self.lua.as_ref().map(|lua| lua.kind).unwrap_or_default()
     }
 
     /// Tiene geometría/textura de piel.
@@ -120,9 +90,7 @@ impl ModCatalog {
     /// Busca cualquier mod por `id`, aunque sea inválido. Sirve para explicar
     /// por qué una selección guardada ya no se puede cargar.
     pub fn find_any(&self, id: &str) -> Option<&ModEntry> {
-        self.mods
-            .iter()
-            .find(|entry| entry.manifest.as_ref().is_some_and(|m| m.id == id))
+        self.mods.iter().find(|entry| entry.id() == Some(id))
     }
 
     /// Índice dentro de `mods`, solo para entradas válidas.
@@ -169,25 +137,16 @@ impl LoadedSkin {
 }
 
 impl SkinManifest {
-    /// Convierte el manifiesto Lua al formato que ya consume el cargador de
-    /// pieles. Los addons sin modelo no generan `SkinManifest`.
-    fn from_lua(meta: &LuaModMeta) -> Self {
-        Self {
-            id: meta.id.clone(),
-            name: meta.name.clone(),
-            description: meta.description.clone(),
-            version: meta.version.clone(),
-            model: meta.model.clone().unwrap_or_default(),
-            texture: meta.texture.clone().unwrap_or_default(),
-            texture_size: meta.texture_size,
-            face_textures: meta
-                .face_textures
-                .iter()
-                .map(|(file, name)| (file.clone(), name.clone()))
-                .collect(),
-            author: meta.author.clone(),
-            license: meta.license.clone(),
+    /// Proyecta el manifiesto Lua al cargador de pieles. Los addons sin
+    /// modelo o sin textura `body` no generan `SkinManifest`.
+    fn from_lua(meta: &LuaModMeta) -> Option<Self> {
+        if !meta.is_skin() {
+            return None;
         }
+        Some(Self {
+            model: meta.model.clone()?,
+            textures: meta.textures.clone(),
+        })
     }
 }
 
@@ -254,78 +213,36 @@ fn scan_mods_in(mods_dir: &Path) -> ModCatalog {
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| "mod".to_string());
         let lua_path = dir.join(sf_common::lua::MOD_FILE);
-        if lua_path.is_file() {
-            match LuaModMeta::read(&dir) {
-                Ok(meta) => {
-                    let error = validate_lua_manifest(&dir, &meta).err();
-                    let manifest = meta.is_skin().then(|| SkinManifest::from_lua(&meta));
-                    mods.push(ModEntry {
-                        folder,
-                        dir,
-                        manifest,
-                        lua: Some(meta),
-                        error,
-                    });
-                }
-                Err(e) => mods.push(ModEntry {
-                    folder,
-                    dir,
-                    manifest: None,
-                    lua: None,
-                    error: Some(format!("mod.lua inválido: {e}")),
-                }),
-            }
-            continue;
-        }
-
-        let manifest_path = dir.join("skin.json");
-        if !manifest_path.is_file() {
+        if !lua_path.is_file() {
             mods.push(ModEntry {
                 folder,
                 dir,
                 manifest: None,
                 lua: None,
-                error: Some("falta mod.lua (o skin.json en mods antiguos)".to_string()),
+                error: Some("falta mod.lua".to_string()),
             });
             continue;
         }
-
-        let manifest_data = match std::fs::read_to_string(&manifest_path) {
-            Ok(data) => data,
-            Err(e) => {
+        match LuaModMeta::read(&dir) {
+            Ok(meta) => {
+                let error = validate_lua_manifest(&dir, &meta).err();
+                let manifest = SkinManifest::from_lua(&meta);
                 mods.push(ModEntry {
                     folder,
                     dir,
-                    manifest: None,
-                    lua: None,
-                    error: Some(format!("no se pudo leer skin.json: {e}")),
+                    manifest,
+                    lua: Some(meta),
+                    error,
                 });
-                continue;
             }
-        };
-
-        let manifest: SkinManifest = match serde_json::from_str(&manifest_data) {
-            Ok(manifest) => manifest,
-            Err(e) => {
-                mods.push(ModEntry {
-                    folder,
-                    dir,
-                    manifest: None,
-                    lua: None,
-                    error: Some(format!("skin.json inválido: {e}")),
-                });
-                continue;
-            }
-        };
-
-        let error = validate_manifest(&dir, &manifest).err();
-        mods.push(ModEntry {
-            folder,
-            dir,
-            manifest: Some(manifest),
-            lua: None,
-            error,
-        });
+            Err(e) => mods.push(ModEntry {
+                folder,
+                dir,
+                manifest: None,
+                lua: None,
+                error: Some(format!("mod.lua inválido: {e}")),
+            }),
+        }
     }
 
     // Dos mods con el mismo id harían ambigua la selección guardada. El
@@ -348,7 +265,8 @@ fn scan_mods_in(mods_dir: &Path) -> ModCatalog {
 }
 
 /// Valida un manifiesto `mod.lua`. Los addons no necesitan modelo; las
-/// pieles y los mods mixtos sí, y sus archivos deben existir.
+/// pieles y los mods mixtos sí, y la textura `body` debe existir. El resto de
+/// texturas son opcionales: si faltan, el render usa `body` y avisa.
 fn validate_lua_manifest(mod_dir: &Path, meta: &LuaModMeta) -> Result<(), String> {
     if meta.id.trim().is_empty() {
         return Err("id vacío".to_string());
@@ -359,84 +277,48 @@ fn validate_lua_manifest(mod_dir: &Path, meta: &LuaModMeta) -> Result<(), String
     if !meta.client && !meta.server {
         return Err("el mod no se ejecuta ni en cliente ni en servidor".to_string());
     }
+    if meta.model.is_some() && !meta.textures.contains_key("body") {
+        return Err("falta la textura lógica 'body'".to_string());
+    }
+    if meta.model.is_none() && meta.textures.contains_key("body") {
+        return Err("hay textura 'body' pero falta model".to_string());
+    }
     if meta.kind != ModKind::Addon && !meta.is_skin() {
-        return Err("faltan model/texture para una piel o mod mixto".to_string());
+        return Err("faltan model y textura 'body' para una piel o mod mixto".to_string());
     }
-    if meta.model.is_some() != meta.texture.is_some() {
-        return Err("model y texture deben declararse juntos".to_string());
-    }
-    if let (Some(model), Some(texture)) = (&meta.model, &meta.texture) {
-        let faces: std::collections::HashMap<String, String> = meta
-            .face_textures
-            .iter()
-            .map(|(file, name)| (file.clone(), name.clone()))
-            .collect();
-        validate_skin_files(mod_dir, model, texture, &faces)?;
-    } else {
-        for file in meta.face_textures.keys() {
-            if !mod_dir.join(file).is_file() {
-                return Err(format!("textura de cara no encontrada: {file}"));
+    for (key, path) in &meta.textures {
+        if key.is_empty()
+            || !key
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        {
+            return Err(format!("clave de textura inválida: '{key}'"));
+        }
+        validate_relative_path(path).map_err(|e| format!("textura '{key}': {e}"))?;
+        if key == "body" {
+            if !mod_dir.join(path).is_file() {
+                return Err(format!("textura body no encontrada: {path}"));
             }
+        } else if !mod_dir.join(path).is_file() {
+            log::warn!(
+                "mod {}: falta la textura '{}' ({}), se usará body",
+                meta.id,
+                key,
+                path
+            );
         }
     }
-    Ok(())
-}
-
-fn validate_skin_files(
-    mod_dir: &Path,
-    model: &str,
-    texture: &str,
-    face_textures: &std::collections::HashMap<String, String>,
-) -> Result<(), String> {
-    let model_path = mod_dir.join(model);
-    if !model_path.is_file() {
-        return Err(format!("modelo no encontrado: {model}"));
-    }
-    let model_data = std::fs::read_to_string(&model_path)
-        .map_err(|e| format!("no se pudo leer {model}: {e}"))?;
-    serde_json::from_str::<Mimodel>(&model_data)
-        .map_err(|e| format!("modelo inválido ({model}): {e}"))?;
-    if !mod_dir.join(texture).is_file() {
-        return Err(format!("textura no encontrada: {texture}"));
-    }
-    for file in face_textures.keys() {
-        if !mod_dir.join(file).is_file() {
-            return Err(format!("textura de cara no encontrada: {file}"));
+    if let Some(model) = &meta.model {
+        validate_relative_path(model).map_err(|e| format!("modelo: {e}"))?;
+        let model_path = mod_dir.join(model);
+        if !model_path.is_file() {
+            return Err(format!("modelo no encontrado: {model}"));
         }
+        let model_data = std::fs::read_to_string(&model_path)
+            .map_err(|e| format!("no se pudo leer {model}: {e}"))?;
+        serde_json::from_str::<Mimodel>(&model_data)
+            .map_err(|e| format!("modelo inválido ({model}): {e}"))?;
     }
-    Ok(())
-}
-
-/// Comprueba que el manifiesto apunta a archivos reales y que el modelo se
-/// puede parsear. No sube texturas a OpenGL: eso se hace al aplicar el mod.
-fn validate_manifest(mod_dir: &Path, manifest: &SkinManifest) -> Result<(), String> {
-    if manifest.id.trim().is_empty() {
-        return Err("id vacío".to_string());
-    }
-    if manifest.name.trim().is_empty() {
-        return Err("nombre vacío".to_string());
-    }
-
-    let model_path = mod_dir.join(&manifest.model);
-    if !model_path.is_file() {
-        return Err(format!("modelo no encontrado: {}", manifest.model));
-    }
-    let model_data = std::fs::read_to_string(&model_path)
-        .map_err(|e| format!("no se pudo leer {}: {e}", manifest.model))?;
-    serde_json::from_str::<Mimodel>(&model_data)
-        .map_err(|e| format!("modelo inválido ({}): {e}", manifest.model))?;
-
-    let texture_path = mod_dir.join(&manifest.texture);
-    if !texture_path.is_file() {
-        return Err(format!("textura no encontrada: {}", manifest.texture));
-    }
-
-    for file in manifest.face_textures.keys() {
-        if !mod_dir.join(file).is_file() {
-            return Err(format!("textura de cara no encontrada: {file}"));
-        }
-    }
-
     Ok(())
 }
 
@@ -452,13 +334,6 @@ pub fn load_skin(gl: &glow::Context, entry: &ModEntry) -> Result<Skin, String> {
     Skin::load(gl, &entry.dir, manifest)
 }
 
-/// Carga la piel guardada en la configuración.
-///
-/// - Campo ausente (`None`): comportamiento histórico, primer mod válido que
-///   se pueda cargar; si no hay ninguno, piel procedimental.
-/// - `Some("")`: piel procedimental.
-/// - `Some(id)`: ese mod; si ya no existe o falla, piel procedimental y aviso.
-///
 /// Carga una entrada concreta del catálogo: piel si la declara y runtime de
 /// `mod.lua` si tiene scripts. Un addon sin piel devuelve `skin: None`.
 pub fn load_entry(gl: &glow::Context, entry: &ModEntry) -> Result<LoadedSkin, String> {
@@ -485,6 +360,11 @@ pub fn load_entry(gl: &glow::Context, entry: &ModEntry) -> Result<LoadedSkin, St
 
 /// Resuelve la selección guardada al arrancar. Si el `id` ya no existe o el
 /// mod falla, se cae a la piel predeterminada con un aviso para la UI.
+///
+/// - Campo ausente (`None`): comportamiento histórico, primer mod válido que
+///   se pueda cargar; si no hay ninguno, piel procedimental.
+/// - `Some("")`: piel procedimental.
+/// - `Some(id)`: ese mod; si ya no existe o falla, piel procedimental y aviso.
 pub fn load_selected(gl: &glow::Context, catalog: &ModCatalog, saved: Option<&str>) -> LoadedSkin {
     match saved {
         None => {
@@ -553,91 +433,48 @@ mod tests {
     fn valid_model_json() -> &'static str {
         r#"{
             "name": "test",
-            "texture": "texture.png",
+            "texture": "cuerpo.png",
             "texture_size": [64, 64],
             "parts": []
         }"#
     }
 
-    fn write_manifest(dir: &Path, id: &str, model: &str) {
-        let json = format!(
-            r#"{{
-                "id": "{id}",
-                "name": "{id}",
-                "description": "prueba",
-                "version": "1.0.0",
-                "model": "{model}",
-                "texture": "texture.png"
-            }}"#
+    fn write_lua_manifest(dir: &Path, id: &str, model: bool) {
+        let skin = if model {
+            r#"
+    kind = "both",
+    model = "model.mimodel",
+    textures = { body = "cuerpo.png", eyes = "ojos.png", eyes_closed = "ojos_cerrados.png" },
+"#
+        } else {
+            r#"
+    kind = "addon",
+"#
+        };
+        let lua = format!(
+            r#"
+mod = {{
+    id = "{id}",
+    name = "{id}",
+    description = "prueba",
+    version = "1.0.0",
+{skin}
+    client = true,
+    server = false,
+}}
+"#
         );
-        fs::write(dir.join("skin.json"), json).expect("escribe manifiesto");
+        fs::write(dir.join("mod.lua"), lua).expect("escribe mod.lua");
     }
 
     fn make_mod(root: &Path, folder: &str, id: &str, model_valid: bool) {
         let dir = root.join(folder);
         fs::create_dir_all(&dir).expect("crea mod");
-        write_manifest(&dir, id, "model.mimodel");
+        write_lua_manifest(&dir, id, true);
         if model_valid {
             fs::write(dir.join("model.mimodel"), valid_model_json()).expect("escribe modelo");
         }
-        fs::write(dir.join("texture.png"), b"png").expect("escribe textura");
-    }
-
-    #[test]
-    fn test_parse_skin_manifest() {
-        let json = r#"{
-            "id": "boykisser",
-            "name": "Boykisser",
-            "description": "Piel de gato",
-            "version": "1.0.0",
-            "model": "boykisser.mimodel",
-            "texture": "texture128.png",
-            "texture_size": [128, 128],
-            "face_textures": {
-                "ojos.png": "ojos",
-                "boca.png": "boca"
-            },
-            "author": "test",
-            "license": "MIT"
-        }"#;
-
-        let manifest: SkinManifest = serde_json::from_str(json).unwrap();
-        assert_eq!(manifest.id, "boykisser");
-        assert_eq!(manifest.name, "Boykisser");
-        assert_eq!(manifest.model, "boykisser.mimodel");
-        assert_eq!(manifest.texture, "texture128.png");
-        assert_eq!(manifest.texture_size, [128, 128]);
-        assert_eq!(manifest.face_textures.len(), 2);
-        assert_eq!(
-            manifest.face_textures.get("ojos.png"),
-            Some(&"ojos".to_string())
-        );
-        assert_eq!(manifest.author, Some("test".to_string()));
-        assert_eq!(manifest.license, Some("MIT".to_string()));
-    }
-
-    #[test]
-    fn test_parse_skin_manifest_minimal() {
-        let json = r#"{
-            "id": "test",
-            "name": "Test",
-            "description": "",
-            "version": "1.0",
-            "model": "model.mimodel",
-            "texture": "texture.png"
-        }"#;
-
-        let manifest: SkinManifest = serde_json::from_str(json).unwrap();
-        assert_eq!(manifest.face_textures.len(), 0);
-        assert_eq!(manifest.author, None);
-        assert_eq!(manifest.license, None);
-    }
-
-    #[test]
-    fn test_parse_invalid_manifest() {
-        let json = "no es json";
-        let result: Result<SkinManifest, _> = serde_json::from_str(json);
-        assert!(result.is_err());
+        fs::write(dir.join("cuerpo.png"), b"png").expect("escribe textura");
     }
 
     #[test]
@@ -653,6 +490,14 @@ mod tests {
 
         let bueno = catalog.find("bueno").expect("mod válido");
         assert_eq!(bueno.name(), "bueno");
+        assert_eq!(
+            bueno
+                .manifest
+                .as_ref()
+                .and_then(|m| m.textures.get("body"))
+                .map(String::as_str),
+            Some("cuerpo.png")
+        );
 
         let roto = catalog.find_any("roto").expect("mod listado");
         assert!(roto.error.as_deref().unwrap_or("").contains("modelo"));
@@ -664,45 +509,167 @@ mod tests {
             .expect("mod sin manifiesto");
         assert!(!sin_manifest.is_valid());
         assert!(sin_manifest.manifest.is_none());
+        assert!(
+            sin_manifest
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("mod.lua")
+        );
 
         let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
-    fn mod_lua_tiene_prioridad_sobre_skin_json() {
-        let root = temp_dir("prioridad");
-        make_mod(&root, "mixto", "viejo", true);
+    fn el_manifiesto_lua_define_metadatos_y_texturas() {
+        let root = temp_dir("metadatos");
+        make_mod(&root, "mod", "nuevo", true);
+
+        let catalog = scan_mods_in(&root);
+        let entry = catalog.find("nuevo").expect("mod válido");
+        assert!(entry.is_valid());
+        assert_eq!(entry.name(), "nuevo");
+        assert_eq!(
+            entry.lua.as_ref().map(|lua| lua.version.as_str()),
+            Some("1.0.0")
+        );
+        assert_eq!(entry.kind(), ModKind::Both);
+        let manifest = entry.manifest.as_ref().expect("piel");
+        assert_eq!(manifest.model, "model.mimodel");
+        assert_eq!(
+            manifest.textures.get("eyes").map(String::as_str),
+            Some("ojos.png")
+        );
+        assert_eq!(
+            manifest.textures.get("eyes_closed").map(String::as_str),
+            Some("ojos_cerrados.png")
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn una_textura_opcional_ausente_no_invalida_el_mod() {
+        let root = temp_dir("textura_opcional");
+        make_mod(&root, "mod", "opcional", true);
+        // `ojos.png` y `ojos_cerrados.png` no se crean: deben ser opcionales.
+        let catalog = scan_mods_in(&root);
+        let entry = catalog.find("opcional").expect("mod válido");
+        assert!(entry.is_valid(), "{:?}", entry.error);
+        assert!(entry.has_skin());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn el_formato_antiguo_de_texturas_se_traduce_al_mapa_nuevo() {
+        let root = temp_dir("texturas_compat");
+        let dir = root.join("mod");
+        fs::create_dir_all(&dir).unwrap();
         fs::write(
-            root.join("mixto/mod.lua"),
+            dir.join("mod.lua"),
             r#"
 mod = {
-    id = "nuevo",
-    name = "Nuevo",
-    description = "Manifiesto Lua.",
-    version = "2.0.0",
-    kind = "both",
+    id = "compat", name = "Compat", kind = "skin",
     model = "model.mimodel",
-    texture = "texture.png",
-    client = true,
-    server = false,
+    texture = "cuerpo.png",
+    face_textures = { ["ojos.png"] = "eyes" },
+    client = true, server = false,
 }
 "#,
         )
-        .expect("escribe mod.lua");
+        .unwrap();
+        fs::write(dir.join("model.mimodel"), valid_model_json()).unwrap();
+        fs::write(dir.join("cuerpo.png"), b"png").unwrap();
 
         let catalog = scan_mods_in(&root);
-        let entry = catalog.find("nuevo").expect("el id de mod.lua manda");
-        assert!(entry.is_valid());
-        assert_eq!(entry.name(), "Nuevo");
+        let entry = catalog.find("compat").expect("mod válido");
+        let manifest = entry.manifest.as_ref().expect("piel");
         assert_eq!(
-            entry.lua.as_ref().map(|lua| lua.version.as_str()),
-            Some("2.0.0")
+            manifest.textures.get("body").map(String::as_str),
+            Some("cuerpo.png")
         );
-        assert_eq!(entry.kind(), ModKind::Both);
         assert_eq!(
-            entry.manifest.as_ref().map(|m| m.id.as_str()),
-            Some("nuevo")
+            manifest.textures.get("eyes").map(String::as_str),
+            Some("ojos.png")
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sin_textura_body_el_mod_es_invalido() {
+        let root = temp_dir("sin_body");
+        let dir = root.join("mod");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("mod.lua"),
+            r#"
+mod = {
+    id = "sin_body", name = "Sin body", kind = "skin",
+    model = "model.mimodel",
+    textures = { eyes = "ojos.png" },
+    client = true, server = false,
+}
+"#,
+        )
+        .unwrap();
+        fs::write(dir.join("model.mimodel"), valid_model_json()).unwrap();
+        let catalog = scan_mods_in(&root);
+        let entry = catalog.find_any("sin_body").expect("mod listado");
+        assert!(
+            entry.error.as_deref().unwrap_or("").contains("body"),
+            "{:?}",
+            entry.error
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn una_ruta_de_textura_que_escapa_invalida_el_mod() {
+        let root = temp_dir("ruta_textura");
+        let dir = root.join("mod");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("mod.lua"),
+            r#"
+mod = {
+    id = "ruta", name = "Ruta", kind = "skin",
+    model = "model.mimodel",
+    textures = { body = "../fuera.png" },
+    client = true, server = false,
+}
+"#,
+        )
+        .unwrap();
+        fs::write(dir.join("model.mimodel"), valid_model_json()).unwrap();
+        let catalog = scan_mods_in(&root);
+        let entry = catalog.find_any("ruta").expect("mod listado");
+        assert!(
+            entry
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("no permitida"),
+            "{:?}",
+            entry.error
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn un_addon_sin_modelo_es_valido() {
+        let root = temp_dir("addon");
+        let dir = root.join("mod");
+        fs::create_dir_all(&dir).unwrap();
+        write_lua_manifest(&dir, "addon", false);
+        let catalog = scan_mods_in(&root);
+        let entry = catalog.find("addon").expect("addon válido");
+        assert!(entry.is_valid(), "{:?}", entry.error);
+        assert!(!entry.has_skin());
+        assert_eq!(entry.kind(), ModKind::Addon);
 
         let _ = fs::remove_dir_all(&root);
     }

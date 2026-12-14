@@ -1,8 +1,8 @@
 //! Carga de skins de jugador desde mods (`mods/`).
 //!
-//! Cada mod de piel es una carpeta dentro de `mods/` con un archivo
-//! `skin.json` que nombra el modelo (`.mimodel`) y sus texturas. El loader
-//! escanea `mods/`, valida cada mod y se queda con el primero válido.
+//! Cada mod de piel es una carpeta dentro de `mods/` con un `mod.lua` que
+//! declara el modelo (`.mimodel`) y sus texturas por clave lógica. El loader
+//! escanea `mods/`, valida cada mod y se queda con el activo.
 //! Si no hay ningún mod válido, se usa la piel procedimental actual.
 
 pub mod atlas;

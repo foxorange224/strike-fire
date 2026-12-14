@@ -1,12 +1,14 @@
 //! Intérprete Lua mínimo (vía `mlua`) para ejecutar scripts `.lua`.
 //!
 //! El runtime carga el subconjunto seguro de las std libs, define el puente
-//! Lua (`print` y `sf.log`) y ejecuta cada archivo con `load` + `pcall`, de
-//! modo que un error de sintaxis o una excepción en el script se convierte
-//! en un [`ScriptLog`] de nivel `error` en lugar de tumbar el proceso.
+//! Lua (`print` y `sf.log`) y ejecuta cada archivo con un presupuesto de
+//! instrucciones y un límite de memoria, de modo que un error de sintaxis,
+//! una excepción o un bucle infinito se conviertan en un [`ScriptLog`] de
+//! nivel `error` en lugar de tumbar o congelar el proceso.
 //!
-//! Los logs se acumulan en `sf_logs` y se pueden drenar con
-//! [`ScriptRuntime::take_logs`]. Los scripts típicos son:
+//! Los mods reciben además un `require` restringido a los `.lua` de su propia
+//! carpeta (sin rutas absolutas ni `..`). Los logs se acumulan en `sf_logs` y
+//! se pueden drenar con [`ScriptRuntime::take_logs`]. Los scripts típicos son:
 //!
 //! ```lua
 //! print("hola desde el script")
@@ -43,28 +45,10 @@ function sf._drain()
 end
 "##;
 
-/// Ejecuta un script de archivo protegido por `pcall`. Un error de sintaxis
-/// (`load` devuelve nil + mensaje) o una excepción en el chunk se registra
-/// como un log de nivel `error` con el nombre del archivo.
-const WRAPPER: &str = r##"
-local f, err = load(script_source)
-if not f then
-  sf.log("error", script_name .. ": " .. tostring(err))
-  return
-end
-local ok, err = pcall(f)
-if not ok then
-  local msg = tostring(err)
-  if type(debug) == "table" and debug.traceback then
-    msg = debug.traceback(msg, 2)
-  end
-  sf.log("error", script_name .. ": " .. msg)
-end
-"##;
-
 /// Intérprete Lua con el puente `sf`/`print` ya instalado.
 pub struct ScriptRuntime {
     lua: Lua,
+    budget: InstructionBudget,
 }
 
 impl Default for ScriptRuntime {
@@ -75,12 +59,19 @@ impl Default for ScriptRuntime {
 
 impl ScriptRuntime {
     /// Crea un runtime con el puente Lua listo (`sf`, `print`, `sf_logs`).
+    /// Los scripts comparten los límites del mod: sin `io`/`os` y con un
+    /// presupuesto acotado por archivo.
     pub fn new() -> Self {
-        let lua = Lua::new();
+        let (lua, budget) =
+            new_limited_lua().unwrap_or_else(|e| panic!("no se pudo crear el intérprete Lua: {e}"));
+        if let Err(err) = sandbox(&lua) {
+            eprintln!("no se pudo aislar el intérprete Lua: {err}");
+        }
+        budget.reset(HOOK_INSTRUCTION_BUDGET);
         if let Err(err) = lua.load(PRELUDE).exec() {
             eprintln!("no se pudo instalar el puente Lua: {err}");
         }
-        Self { lua }
+        Self { lua, budget }
     }
 
     /// Lee un archivo `.lua`, lo ejecuta protegido y devuelve los logs que
@@ -89,19 +80,18 @@ impl ScriptRuntime {
         let source =
             std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let name = path.display().to_string();
-        self.lua
-            .globals()
-            .set("script_source", source)
-            .map_err(|e| format!("script_source: {e}"))?;
-        self.lua
-            .globals()
-            .set("script_name", name.clone())
-            .map_err(|e| format!("script_name: {e}"))?;
-        self.lua
-            .load(WRAPPER)
-            .exec()
-            .map_err(|e| format!("{name}: {e}"))?;
-        Ok(self.drain_logs_with(name))
+        self.budget.reset(HOOK_INSTRUCTION_BUDGET);
+        let failure = self.lua.load(&source).set_name(name.clone()).exec().err();
+        self.budget.reset(HOOK_INSTRUCTION_BUDGET);
+        let mut logs = self.drain_logs_with(name.clone());
+        if let Some(error) = failure {
+            logs.push(ScriptLog::new(
+                ScriptLogLevel::Error,
+                name,
+                error.to_string(),
+            ));
+        }
+        Ok(logs)
     }
 
     /// Carga todos los `*.lua` de un directorio (orden alfabético) y devuelve
@@ -126,6 +116,7 @@ impl ScriptRuntime {
 
     /// Vacía la cola de logs acumulada y devuelve los [`ScriptLog`].
     pub fn take_logs(&mut self) -> Vec<ScriptLog> {
+        self.budget.reset(HOOK_INSTRUCTION_BUDGET);
         let drained: String = match self.lua.load("return sf._drain()").eval() {
             Ok(value) => value,
             Err(_) => return Vec::new(),
@@ -135,6 +126,7 @@ impl ScriptRuntime {
 
     /// Drena los logs acumulados asignandoles el `source` dado.
     fn drain_logs_with(&mut self, source: String) -> Vec<ScriptLog> {
+        self.budget.reset(HOOK_INSTRUCTION_BUDGET);
         let drained: String = match self.lua.load("return sf._drain()").eval() {
             Ok(value) => value,
             Err(_) => return Vec::new(),
@@ -171,15 +163,15 @@ fn parse_logs(drained: &str) -> Vec<ScriptLog> {
 // Mods (`mod.lua`): manifiesto + comportamiento
 // ===========================================================================
 //
-// Un mod puede ser una piel, un addon o ambas cosas. `mod.lua` es el
-// manifiesto principal y sustituye a `skin.json`; este último se sigue
-// aceptando como compatibilidad. El manifiesto declara permisos y hooks:
+// Un mod puede ser una piel, un addon o ambas cosas. `mod.lua` es el único
+// manifiesto. El manifiesto declara permisos, texturas y hooks:
 //
 // ```lua
 // mod = {
 //   id = "mi_mod", name = "Mi mod", version = "1.0.0",
 //   kind = "both",             -- "skin" | "addon" | "both"
-//   model = "modelo.mimodel", texture = "textura.png",
+//   model = "modelo.mimodel",
+//   textures = { body = "textura.png", eyes = "ojos.png" },
 //   permissions = { "skin.animate", "camera", "player.read" },
 //   client = true, server = false,
 // }
@@ -193,15 +185,232 @@ fn parse_logs(drained: &str) -> Vec<ScriptLog> {
 // única autoridad que puede solicitar cambios de mundo (`world.write`). Las
 // funciones `sf.*` acumulan acciones que el anfitrión aplica tras el hook.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashSet};
 use std::rc::Rc;
 
 use glam::Vec3;
-use mlua::{Table, Value};
+use mlua::{HookTriggers, Table, Value, VmState};
 
 /// Nombre del manifiesto Lua dentro de cada carpeta de mod.
 pub const MOD_FILE: &str = "mod.lua";
+
+/// Memoria máxima de un intérprete de mod. Un mod normal usa unos pocos KiB;
+/// 8 MiB dejan margen para tablas de datos sin permitir agotar la RAM.
+const LUA_MEMORY_LIMIT: usize = 8 * 1024 * 1024;
+
+/// Instrucciones máximas por llamada a un hook. Evita que un `while true`
+/// congele el cliente o el servidor.
+const HOOK_INSTRUCTION_BUDGET: u64 = 2_000_000;
+
+/// Presupuesto mucho menor para escanear manifiestos: solo deben construir
+/// una tabla pequeña. Así un `mod.lua` abusivo no bloquea el arranque.
+const MANIFEST_INSTRUCTION_BUDGET: u64 = 200_000;
+
+/// Cada cuántas instrucciones el intérprete consulta el presupuesto. Un valor
+/// alto reduce el coste del hook; el exceso máximo es este mismo número.
+const INSTRUCTION_CHECK_STEP: u32 = 10_000;
+
+/// Tamaño máximo de un archivo cargado con `require`.
+const MAX_LUA_FILE_BYTES: u64 = 1024 * 1024;
+
+/// Profundidad máxima de `require` anidados (también corta cadenas cíclicas).
+const MAX_REQUIRE_DEPTH: usize = 32;
+
+/// Clave del registro Lua donde vive la caché de `require`.
+const REQUIRE_CACHE: &str = "sf_require_cache";
+
+/// Presupuesto de instrucciones compartido con el hook del intérprete. Se
+/// reinicia antes de cada entrada de Lua (hook, script o manifiesto).
+#[derive(Clone)]
+struct InstructionBudget(Rc<Cell<u64>>);
+
+impl Default for InstructionBudget {
+    fn default() -> Self {
+        Self(Rc::new(Cell::new(HOOK_INSTRUCTION_BUDGET)))
+    }
+}
+
+impl InstructionBudget {
+    fn reset(&self, budget: u64) {
+        self.0.set(budget);
+    }
+
+    /// Descuenta un tramo del presupuesto. Devuelve `false` si ya no queda
+    /// margen para otro tramo completo.
+    fn spend(&self, instructions: u64) -> bool {
+        let remaining = self.0.get();
+        if remaining <= instructions {
+            self.0.set(0);
+            return false;
+        }
+        self.0.set(remaining - instructions);
+        true
+    }
+}
+
+/// Crea un intérprete con el límite de memoria y el hook de instrucciones ya
+/// instalados. El hook comparte el presupuesto con el anfitrión para poder
+/// reiniciarlo antes de cada hook público.
+fn new_limited_lua() -> Result<(Lua, InstructionBudget), String> {
+    let lua = Lua::new();
+    lua.set_memory_limit(LUA_MEMORY_LIMIT)
+        .map_err(|e| format!("límite de memoria Lua: {e}"))?;
+    let budget = InstructionBudget::default();
+    let hook_budget = budget.clone();
+    lua.set_hook(
+        HookTriggers::new().every_nth_instruction(INSTRUCTION_CHECK_STEP),
+        move |_, _| {
+            if !hook_budget.spend(u64::from(INSTRUCTION_CHECK_STEP)) {
+                return Err(mlua::Error::RuntimeError(
+                    "límite de instrucciones del script excedido".to_string(),
+                ));
+            }
+            Ok(VmState::Continue)
+        },
+    )
+    .map_err(|e| format!("hook de instrucciones Lua: {e}"))?;
+    Ok((lua, budget))
+}
+
+/// Carga `require` restringida a los `.lua` de la carpeta del mod.
+#[derive(Clone)]
+struct ModLoader {
+    root: PathBuf,
+    depth: Rc<Cell<usize>>,
+}
+
+/// Restaura la profundidad de `require` aunque la carga falle.
+struct RequireDepth(Rc<Cell<usize>>);
+
+impl RequireDepth {
+    fn enter(depth: Rc<Cell<usize>>) -> Result<Self, String> {
+        let current = depth.get();
+        if current >= MAX_REQUIRE_DEPTH {
+            return Err(format!(
+                "require: demasiados archivos anidados (máximo {MAX_REQUIRE_DEPTH})"
+            ));
+        }
+        depth.set(current + 1);
+        Ok(Self(depth))
+    }
+}
+
+impl Drop for RequireDepth {
+    fn drop(&mut self) {
+        self.0.set(self.0.get().saturating_sub(1));
+    }
+}
+
+impl ModLoader {
+    /// Instala `require` en el intérprete. La raíz se canoniza al cargar el
+    /// mod para que luego no pueda cambiar con un enlace simbólico.
+    fn install(lua: &Lua, dir: &Path) -> Result<(), String> {
+        let root = dir
+            .canonicalize()
+            .map_err(|e| format!("mod {}: {e}", dir.display()))?;
+        let loader = Self {
+            root,
+            depth: Rc::new(Cell::new(0)),
+        };
+        let cache = lua.create_table().map_err(lua_err)?;
+        lua.set_named_registry_value(REQUIRE_CACHE, cache)
+            .map_err(lua_err)?;
+        let require = lua
+            .create_function(move |lua, name: String| {
+                loader
+                    .require(lua, &name)
+                    .map_err(mlua::Error::RuntimeError)
+            })
+            .map_err(lua_err)?;
+        lua.globals().set("require", require).map_err(lua_err)?;
+        Ok(())
+    }
+
+    fn require(&self, lua: &Lua, name: &str) -> Result<Value, String> {
+        let path = resolve_module(&self.root, name)?;
+        let key = path.display().to_string();
+        let cache: Table = lua
+            .named_registry_value(REQUIRE_CACHE)
+            .map_err(|e| format!("require: {e}"))?;
+        let cached: Value = cache.get(key.as_str()).map_err(lua_err)?;
+        if !matches!(cached, Value::Nil) {
+            return Ok(cached);
+        }
+        // El guardia libera la profundidad también si el archivo falla.
+        let _depth = RequireDepth::enter(self.depth.clone())?;
+        let size = std::fs::metadata(&path)
+            .map_err(|e| format!("require '{name}': {e}"))?
+            .len();
+        if size > MAX_LUA_FILE_BYTES {
+            return Err(format!(
+                "require '{name}': el archivo ocupa {size} bytes (máximo {MAX_LUA_FILE_BYTES})"
+            ));
+        }
+        let source =
+            std::fs::read_to_string(&path).map_err(|e| format!("require '{name}': {e}"))?;
+        // Un módulo en carga devuelve `true` a los ciclos; al terminar se
+        // sustituye por su valor real.
+        cache.set(key.as_str(), true).map_err(lua_err)?;
+        let returned: Value = match lua.load(&source).set_name(key.clone()).eval() {
+            Ok(value) => value,
+            Err(error) => {
+                let _ = cache.set(key.as_str(), Value::Nil);
+                return Err(format!("require '{name}': {error}"));
+            }
+        };
+        let value = match returned {
+            Value::Nil => Value::Boolean(true),
+            value => value,
+        };
+        cache.set(key.as_str(), value.clone()).map_err(lua_err)?;
+        Ok(value)
+    }
+}
+
+/// Valida una ruta relativa simple (texturas, modelos y `require`). Rechaza
+/// rutas absolutas, `..`, separadores de Windows y componentes vacíos.
+pub fn validate_relative_path(value: &str) -> Result<(), String> {
+    if value.is_empty()
+        || value.starts_with('/')
+        || value.contains('\\')
+        || value.contains(':')
+        || value.contains('\0')
+    {
+        return Err(format!("ruta no permitida '{value}'"));
+    }
+    for part in value.split('/') {
+        if part.is_empty() || part == "." || part == ".." {
+            return Err(format!("ruta no permitida '{value}'"));
+        }
+    }
+    Ok(())
+}
+
+/// Resuelve un nombre de `require` dentro de la carpeta del mod. Rechaza
+/// rutas absolutas, `..`, separadores de Windows y cualquier resultado que,
+/// tras canonizar, caiga fuera de la raíz (enlaces simbólicos incluidos).
+fn resolve_module(root: &Path, name: &str) -> Result<PathBuf, String> {
+    let name = name.trim();
+    validate_relative_path(name)?;
+    let mut relative = PathBuf::new();
+    for part in name.split('/') {
+        relative.push(part);
+    }
+    if !name.ends_with(".lua") {
+        let mut file = relative.into_os_string();
+        file.push(".lua");
+        relative = PathBuf::from(file);
+    }
+    let canonical = root
+        .join(relative)
+        .canonicalize()
+        .map_err(|e| format!("require '{name}': {e}"))?;
+    if !canonical.starts_with(root) {
+        return Err(format!("require: '{name}' sale de la carpeta del mod"));
+    }
+    Ok(canonical)
+}
 
 /// Dónde se ejecuta el mod. El servidor tiene autoridad sobre el mundo; el
 /// cliente solo puede producir efectos visuales.
@@ -244,7 +453,11 @@ pub struct LuaModMeta {
     pub license: Option<String>,
     pub kind: ModKind,
     pub model: Option<String>,
+    /// Ruta de la textura principal (clave lógica `body`), por compatibilidad.
     pub texture: Option<String>,
+    /// Texturas del mod por clave lógica (`body`, `eyes`, `eyes_closed`, ...)
+    /// y ruta relativa a la carpeta del mod.
+    pub textures: BTreeMap<String, String>,
     pub texture_size: [i32; 2],
     pub face_textures: BTreeMap<String, String>,
     pub permissions: Vec<String>,
@@ -261,9 +474,9 @@ pub struct LuaModMeta {
 }
 
 impl LuaModMeta {
-    /// Un mod es piel si declara modelo y textura.
+    /// Un mod es piel si declara modelo y la textura lógica `body`.
     pub fn is_skin(&self) -> bool {
-        self.model.is_some() && self.texture.is_some()
+        self.model.is_some() && self.textures.contains_key("body")
     }
 
     pub fn is_addon(&self) -> bool {
@@ -279,13 +492,15 @@ impl LuaModMeta {
     /// `mods/`; la ejecución real crea un [`ModRuntime`].
     pub fn read(dir: &Path) -> Result<Self, String> {
         let (path, source) = read_mod_file(dir)?;
-        let lua = Lua::new();
+        let (lua, budget) = new_limited_lua()?;
         sandbox(&lua)?;
         let permissions = Rc::new(RefCell::new(HashSet::new()));
         let logs = Rc::new(RefCell::new(Vec::new()));
         let actions = Rc::new(RefCell::new(Vec::new()));
         let pose = Rc::new(RefCell::new(ModPose::default()));
         install_api(&lua, permissions, logs, actions, pose, ModHost::Client)?;
+        ModLoader::install(&lua, dir)?;
+        budget.reset(MANIFEST_INSTRUCTION_BUDGET);
         let table = eval_mod(&lua, &source, &path)?;
         Ok(parse_meta(&table))
     }
@@ -388,6 +603,7 @@ pub struct ModRuntime {
     logs: Rc<RefCell<Vec<ScriptLog>>>,
     actions: Rc<RefCell<Vec<ModAction>>>,
     pose: Rc<RefCell<ModPose>>,
+    budget: InstructionBudget,
     source: String,
     host: ModHost,
 }
@@ -397,7 +613,7 @@ impl ModRuntime {
     /// ejecutan todavía; solo se registran.
     pub fn load(dir: &Path, host: ModHost) -> Result<Self, String> {
         let (path, source) = read_mod_file(dir)?;
-        let lua = Lua::new();
+        let (lua, budget) = new_limited_lua()?;
         sandbox(&lua)?;
         let permissions = Rc::new(RefCell::new(HashSet::new()));
         let logs = Rc::new(RefCell::new(Vec::new()));
@@ -411,6 +627,8 @@ impl ModRuntime {
             pose.clone(),
             host,
         )?;
+        ModLoader::install(&lua, dir)?;
+        budget.reset(HOOK_INSTRUCTION_BUDGET);
         let table = eval_mod(&lua, &source, &path)?;
         let meta = parse_meta(&table);
         if host == ModHost::Server && !meta.server {
@@ -429,6 +647,7 @@ impl ModRuntime {
             logs,
             actions,
             pose,
+            budget,
             source: path.display().to_string(),
             host,
         })
@@ -462,6 +681,7 @@ impl ModRuntime {
             let func: mlua::Function = table
                 .get("on_animate")
                 .map_err(|e| format!("on_animate: {e}"))?;
+            self.budget.reset(HOOK_INSTRUCTION_BUDGET);
             let value: Value = func
                 .call(state_table.clone())
                 .map_err(|e| self.lua_error("on_animate", e))?;
@@ -473,6 +693,7 @@ impl ModRuntime {
             let func: mlua::Function = table
                 .get("on_camera")
                 .map_err(|e| format!("on_camera: {e}"))?;
+            self.budget.reset(HOOK_INSTRUCTION_BUDGET);
             let value: Value = func
                 .call(state_table)
                 .map_err(|e| self.lua_error("on_camera", e))?;
@@ -496,6 +717,7 @@ impl ModRuntime {
             .get("on_blink")
             .map_err(|e| format!("on_blink: {e}"))?;
         let state_table = self.state_table(state)?;
+        self.budget.reset(HOOK_INSTRUCTION_BUDGET);
         let value: Value = func
             .call(state_table)
             .map_err(|e| self.lua_error("on_blink", e))?;
@@ -522,6 +744,7 @@ impl ModRuntime {
             .get("on_server_tick")
             .map_err(|e| format!("on_server_tick: {e}"))?;
         let state_table = self.state_table(state)?;
+        self.budget.reset(HOOK_INSTRUCTION_BUDGET);
         func.call::<()>(state_table)
             .map_err(|e| self.lua_error("on_server_tick", e))
     }
@@ -539,6 +762,7 @@ impl ModRuntime {
             .get("on_server_start")
             .map_err(|e| format!("on_server_start: {e}"))?;
         let state_table = self.state_table(state)?;
+        self.budget.reset(HOOK_INSTRUCTION_BUDGET);
         func.call::<()>(state_table)
             .map_err(|e| self.lua_error("on_server_start", e))
     }
@@ -1178,12 +1402,31 @@ fn parse_meta(table: &Table) -> LuaModMeta {
             meta.texture_size = [values[0], values[1]];
         }
     }
+    if let Ok(Value::Table(textures)) = table.get::<Value>("textures") {
+        let _ = textures.for_each(|key: String, path: String| {
+            meta.textures.insert(key, path);
+            Ok(())
+        });
+    }
     if let Ok(Value::Table(faces)) = table.get::<Value>("face_textures") {
         let _ = faces.for_each(|file: String, name: String| {
             meta.face_textures.insert(file, name);
             Ok(())
         });
     }
+    // Compatibilidad: `texture = "..."` registra la clave `body`; los
+    // `face_textures` antiguos (archivo -> clave) se traducen a la inversa.
+    if !meta.textures.contains_key("body")
+        && let Some(texture) = meta.texture.clone()
+    {
+        meta.textures.insert("body".to_string(), texture);
+    }
+    for (file, name) in &meta.face_textures {
+        meta.textures
+            .entry(name.clone())
+            .or_insert_with(|| file.clone());
+    }
+    meta.texture = meta.textures.get("body").cloned();
     if let Ok(Value::Table(permissions)) = table.get::<Value>("permissions") {
         meta.permissions = permissions.sequence_values::<String>().flatten().collect();
     }
@@ -1193,7 +1436,7 @@ fn parse_meta(table: &Table) -> LuaModMeta {
     meta.has_server_tick = has_function(table, "on_server_tick");
     meta.has_server_start = has_function(table, "on_server_start");
 
-    let has_skin = meta.model.is_some() && meta.texture.is_some();
+    let has_skin = meta.is_skin();
     let has_hooks = meta.has_animate
         || meta.has_camera
         || meta.has_blink
@@ -1381,6 +1624,14 @@ mod tests {
         assert_eq!(meta.kind, ModKind::Both);
         assert!(meta.is_skin());
         assert!(meta.client && !meta.server);
+        assert_eq!(
+            meta.textures.get("body").map(String::as_str),
+            Some("texture128.png")
+        );
+        assert_eq!(
+            meta.textures.get("eyes").map(String::as_str),
+            Some("ojos.png")
+        );
         let mut runtime = ModRuntime::load(&dir, ModHost::Client).unwrap();
         let state = ModState {
             time: 1.0,
@@ -1483,6 +1734,184 @@ end
         assert_eq!(logs.len(), 2);
         assert!(logs.iter().any(|l| l.message == "a"));
         assert!(logs.iter().any(|l| l.message == "b"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn temp_mod(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("sf_mod_{name}_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn require_carga_archivos_del_mod_y_cachea() {
+        let dir = temp_mod("require_ok");
+        fs::create_dir_all(dir.join("lib")).unwrap();
+        fs::write(
+            dir.join("lib/suma.lua"),
+            "sf_require_count = (sf_require_count or 0) + 1\nreturn { value = 2.5 }\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join(MOD_FILE),
+            r#"
+mod = {
+    id = "con_require", name = "Con require", kind = "addon",
+    permissions = { "skin.animate" }, client = true, server = false,
+}
+local a = require("lib/suma")
+local b = require("lib/suma")
+assert(a == b, "require debe cachear el módulo")
+mod.on_animate = function(_state)
+    return { offset = { x = a.value, y = 0, z = 0 } }
+end
+"#,
+        )
+        .unwrap();
+        let mut runtime = ModRuntime::load(&dir, ModHost::Client).unwrap();
+        let pose = runtime
+            .animate(&ModState::default())
+            .unwrap()
+            .expect("pose");
+        assert_eq!(pose.offset.x, 2.5);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn require_rechaza_rutas_fuera_del_mod() {
+        for name in ["../secreto", "/etc/passwd", "lib/../../secreto"] {
+            let dir = temp_mod("require_escape");
+            fs::write(
+                dir.join(MOD_FILE),
+                format!(
+                    "mod = {{ id = \"escape\", name = \"Escape\", client = true, server = false }}\nrequire(\"{name}\")\n"
+                ),
+            )
+            .unwrap();
+            let error = ModRuntime::load(&dir, ModHost::Client)
+                .err()
+                .expect("debe rechazar la ruta");
+            assert!(
+                error.contains("no permitida") || error.contains("sale de la carpeta"),
+                "ruta {name}: {error}"
+            );
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn require_rechaza_archivos_demasiado_grandes() {
+        let dir = temp_mod("require_grande");
+        let content = "x".repeat(MAX_LUA_FILE_BYTES as usize + 1);
+        fs::write(dir.join("grande.lua"), content).unwrap();
+        fs::write(
+            dir.join(MOD_FILE),
+            r#"
+mod = { id = "grande", name = "Grande", client = true, server = false }
+require("grande")
+"#,
+        )
+        .unwrap();
+        let error = ModRuntime::load(&dir, ModHost::Client)
+            .err()
+            .expect("la carga debe fallar");
+        assert!(error.contains("máximo"), "{error}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn require_no_sigue_enlaces_fuera_del_mod() {
+        let dir = temp_mod("require_symlink");
+        let outside = std::env::temp_dir().join(format!(
+            "sf_mod_fuera_{}_{}.lua",
+            std::process::id(),
+            "symlink"
+        ));
+        fs::write(&outside, "return 42\n").unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join("escape.lua")).unwrap();
+        fs::write(
+            dir.join(MOD_FILE),
+            r#"
+mod = { id = "symlink", name = "Symlink", client = true, server = false }
+require("escape")
+"#,
+        )
+        .unwrap();
+        let error = ModRuntime::load(&dir, ModHost::Client)
+            .err()
+            .expect("la carga debe fallar");
+        assert!(error.contains("sale de la carpeta"), "{error}");
+        let _ = fs::remove_file(&outside);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn el_hook_infinito_agota_el_presupuesto() {
+        let dir = temp_mod("hook_infinito");
+        fs::write(
+            dir.join(MOD_FILE),
+            r#"
+mod = {
+    id = "infinito", name = "Infinito", kind = "addon",
+    permissions = { "skin.animate" }, client = true, server = false,
+}
+function mod.on_animate(_state)
+    while true do end
+end
+"#,
+        )
+        .unwrap();
+        let mut runtime = ModRuntime::load(&dir, ModHost::Client).unwrap();
+        let error = runtime.animate(&ModState::default()).unwrap_err();
+        assert!(error.contains("límite de instrucciones"), "{error}");
+        // El intérprete sigue siendo utilizable tras agotar un hook.
+        assert!(runtime.animate(&ModState::default()).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn el_manifiesto_usa_menos_presupuesto_que_el_runtime() {
+        let dir = temp_mod("manifiesto_presupuesto");
+        fs::write(
+            dir.join(MOD_FILE),
+            r#"
+mod = { id = "lento", name = "Lento", kind = "addon", client = true, server = false }
+local x = 0
+for i = 1, 300000 do x = x + i end
+"#,
+        )
+        .unwrap();
+        let error = LuaModMeta::read(&dir).unwrap_err();
+        assert!(error.contains("límite de instrucciones"), "{error}");
+        assert!(
+            ModRuntime::load(&dir, ModHost::Client).is_ok(),
+            "el runtime debe tener más margen que el escaneo del manifiesto"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn el_limite_de_memoria_frena_una_tabla_gigante() {
+        let dir = temp_mod("memoria");
+        fs::write(
+            dir.join(MOD_FILE),
+            r#"
+mod = { id = "memoria", name = "Memoria", client = true, server = false }
+local t = {}
+for i = 1, 100000 do t[i] = string.rep("x", 1024) end
+"#,
+        )
+        .unwrap();
+        let error = ModRuntime::load(&dir, ModHost::Client)
+            .err()
+            .expect("la carga debe fallar");
+        let lower = error.to_lowercase();
+        assert!(
+            lower.contains("memory") || lower.contains("memoria"),
+            "{error}"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

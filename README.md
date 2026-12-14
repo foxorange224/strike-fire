@@ -324,21 +324,20 @@ Dentro de `common/src`:
 
 ## Mods: pieles y addons
 
-Un mod es un subdirectorio de `mods/`. Su manifiesto principal es `mod.lua`,
-que declara metadatos, tipo (`skin`, `addon` o `both`), permisos y hooks de
-comportamiento. Los mods antiguos con `skin.json` siguen funcionando como
-pieles sin scripts. El mod activo se elige desde **MODS** o **APARIENCIA** en
-el menú principal.
+Un mod es un subdirectorio de `mods/`. Su manifiesto principal y único es
+`mod.lua`, que declara metadatos, tipo (`skin`, `addon` o `both`), texturas,
+permisos y hooks de comportamiento. El mod activo se elige desde **MODS** o
+**APARIENCIA** en el menú principal.
 
 ### Formato de un mod
 
 ```
 mods/<nombre-del-mod>/
-  mod.lua            # manifiesto + comportamiento (recomendado)
+  mod.lua            # manifiesto + comportamiento (obligatorio)
   modelo.mimodel     # geometría del modelo (Modelbench, solo pieles)
-  textura.png        # atlas de texturas del cuerpo
-  ojos.png           # textura de ojos abiertos (opcional)
-  ojos_cerrado.png   # variante de ojos cerrados (opcional)
+  textura.png        # textura principal del cuerpo (`body`, obligatoria en pieles)
+  ojos.png           # textura de ojos abiertos (opcional, clave `eyes`)
+  ojos_cerrado.png   # variante de ojos cerrados (opcional, clave `eyes_closed`)
   boca.png           # textura de boca (opcional)
   nariz.png          # textura de nariz (opcional)
   cejas.png          # textura de cejas (opcional)
@@ -356,11 +355,12 @@ mod = {
     license = "MIT",
     kind = "both",              -- "skin" | "addon" | "both"
     model = "modelo.mimodel",
-    texture = "textura.png",
-    texture_size = { 128, 128 },
-    face_textures = {
-        ["ojos.png"] = "ojos",
-        ["ojos_cerrado.png"] = "ojos_cerrado",
+    -- Texturas por clave lógica y ruta relativa a la carpeta del mod.
+    -- `body` es obligatoria; el resto son opcionales.
+    textures = {
+        body = "textura.png",
+        eyes = "ojos.png",
+        eyes_closed = "ojos_cerrado.png",
     },
     permissions = { "skin.animate", "skin.blink", "camera", "player.read" },
     client = true,
@@ -390,10 +390,10 @@ disponibles son:
 - `on_animate(state)` y `on_camera(state)` → devuelven una tabla con `bones`,
   `offset`, `scale`, `blink` y/o `camera`.
 - `on_blink(state)` → número 0..1 (0 = ojos abiertos, 1 = cerrados). El
-  renderer alterna entre dos estados discretos, sin deformar la geometría: si
-  la textura de ojos se llama `ojos.png` (o contiene `ojo`/`eye`), busca la
-  variante `ojos_cerrado.png` y dibuja una u otra según el umbral 0,5. Las
-  texturas sin variante cerrada no cambian.
+  renderer alterna entre dos estados discretos, sin deformar la geometría:
+  la forma que usa la clave `eyes` se dibuja también con `eyes_closed` cuando
+  el parpadeo cruza 0,5. Si el mod no declara `eyes`/`eyes_closed`, los ojos
+  simplemente no cambian.
 - `on_server_start(state)` y `on_server_tick(state)` → solo se ejecutan en el
   servidor. El estado incluye `player` (id, nombre, posición, velocidad,
   guiñada, pitch, vida) y `world` (tiempo, jugadores y bloques).
@@ -407,38 +407,25 @@ funcionan con los permisos `world.write` y `player.write`; el servidor valida
 materiales, tamaños y coordenadas antes de difundir el cambio. El cliente
 nunca puede modificar el mundo: sus acciones de escritura se descartan.
 
-#### `skin.json` (compatibilidad)
+#### Texturas, rutas y `require`
 
-Los mods antiguos pueden seguir usando `skin.json`; se cargan igual que antes,
-sin hooks. Si existe `mod.lua`, tiene prioridad.
-
-```json
-{
-  "id": "boykisser",
-  "name": "Boykisser",
-  "description": "Piel de gato (boykisser) como modelo del jugador",
-  "version": "1.0.0",
-  "model": "boykisser.mimodel",
-  "texture": "texture128.png",
-  "texture_size": [128, 128],
-  "face_textures": {
-    "ojos.png": "ojos",
-    "ojos_cerrado.png": "ojos_cerrado",
-    "boca.png": "boca",
-    "nariz.png": "nariz",
-    "cejas.png": "cejas"
-  },
-  "author": "tu-nombre",
-  "license": "MIT"
-}
-```
-
-- `model`: archivo `.mimodel` relativo a la carpeta del mod.
-- `texture`: atlas principal (textura del cuerpo), relativo a la carpeta del mod.
-- `texture_size`: `[ancho, alto]` del atlas principal en texeles.
-- `face_textures`: mapeo de archivo PNG → etiqueta. Las formas del modelo que
-  referencean una textura por nombre (ej. `"texture": "cejas.png"`) usarán la
-  textura asociada a esa etiqueta.
+- Las texturas se registran por **clave lógica** (`body`, `eyes`,
+  `eyes_closed`, `mouth`, `nose`, `eyebrows`, ...) y una ruta relativa. Las
+  formas del `.mimodel` referencian el archivo (`"texture": "ojos.png"`); el
+  renderer traduce esa ruta a la clave del manifiesto.
+- `body` es obligatoria en una piel o mod mixto. Si falta una textura opcional
+  o no se puede leer, el renderer usa `body` y deja un aviso en el log; el mod
+  sigue siendo válido. Solo se invalida el mod si falta `body` o la ruta es
+  insegura (absoluta, `..`, `\` o `:`).
+- Las rutas de modelo y texturas deben ser relativas a la carpeta del mod.
+- `mod.lua` puede dividirse en otros archivos `.lua` con `require("ruta")` o
+  `require("ruta.lua")`. Solo se permiten archivos dentro de la carpeta del
+  mod, con una profundidad máxima de 32 y 1 MiB por archivo; las rutas
+  absolutas y `..` se rechazan. El resultado se cachea y los ciclos no se
+  vuelven a ejecutar.
+- Cada intérprete de mod tiene **8 MiB** de memoria y **2 000 000** de
+  instrucciones por hook. El escaneo del manifiesto tiene un presupuesto menor
+  (**200 000**) para que un `mod.lua` abusivo no bloquee el arranque.
 
 ### Cómo funciona
 
@@ -494,10 +481,10 @@ El repositorio incluye el mod `mods/boykisser/` con el modelo de gato
 (boykisser) de Modelbench. Para usarlo, coloca la carpeta `mods/` junto al
 ejecutable o en el directorio de trabajo al lanzar el cliente: aparecerá en
 la pantalla **MODS**; selecciónalo y pulsa **APLICAR** (o `Enter`). El
-parpadeo usa `ojos.png` para los ojos abiertos y `ojos_cerrado.png` para los
-cerrados; no comprime ni desplaza los píxeles de la cara. En primera persona
-el brazo custom usa la misma ancla, longitud y orientación que la mano
-predeterminada.
+parpadeo usa la clave lógica `eyes` (`ojos.png`) para los ojos abiertos y
+`eyes_closed` (`ojos_cerrado.png`) para los cerrados; no comprime ni desplaza
+los píxeles de la cara. En primera persona el brazo custom usa la misma ancla,
+longitud y orientación que la mano predeterminada.
 
 ### Empaquetado para distribución
 

@@ -321,11 +321,12 @@ impl VoiceChat {
         self.master_gain = settings.master_volume;
         self.positional = settings.voice_positional;
         {
-            let mut mixer = self.mixer.lock().unwrap();
-            mixer.positional = self.positional;
-            mixer.master = self.master_gain;
-            mixer.voice = self.playback_gain;
-            mixer.recompute_gains();
+            if let Ok(mut mixer) = self.mixer.lock() {
+                mixer.positional = self.positional;
+                mixer.master = self.master_gain;
+                mixer.voice = self.playback_gain;
+                mixer.recompute_gains();
+            }
         }
 
         let key = (
@@ -371,8 +372,12 @@ impl VoiceChat {
         self.resample_pos = 0.0;
         self.resample_last = 0.0;
         self.open_mic_active = false;
-        self.capture.lock().unwrap().samples.clear();
-        self.mixer.lock().unwrap().speakers.clear();
+        if let Ok(mut capture) = self.capture.lock() {
+            capture.samples.clear();
+        }
+        if let Ok(mut mixer) = self.mixer.lock() {
+            mixer.speakers.clear();
+        }
         self.mic_level.store(0, Ordering::Relaxed);
     }
 
@@ -431,7 +436,9 @@ impl VoiceChat {
             .play()
             .map_err(|e| format!("iniciar micrófono: {e}"))?;
         self.input_stream = Some(stream);
-        self.capture.lock().unwrap().samples.clear();
+        if let Ok(mut capture) = self.capture.lock() {
+            capture.samples.clear();
+        }
         Ok(())
     }
 
@@ -454,9 +461,10 @@ impl VoiceChat {
         let config: cpal::StreamConfig = supported.into();
         let rate = config.sample_rate.max(1);
         {
-            let mut mixer = self.mixer.lock().unwrap();
-            mixer.rate = rate;
-            mixer.speakers.clear();
+            if let Ok(mut mixer) = self.mixer.lock() {
+                mixer.rate = rate;
+                mixer.speakers.clear();
+            }
         }
         let mixer = self.mixer.clone();
         let err_fn = |err: cpal::Error| log::warn!("stream de salida: {err}");
@@ -473,14 +481,18 @@ impl VoiceChat {
 
     /// Posición/oído del jugador local para el audio posicional.
     pub fn set_listener(&mut self, pos: Vec3, yaw: f32) {
-        let mut mixer = self.mixer.lock().unwrap();
+        let Ok(mut mixer) = self.mixer.lock() else {
+            return;
+        };
         mixer.listener = pos;
         mixer.yaw = yaw;
         mixer.recompute_gains();
     }
 
     pub fn update_speaker(&mut self, id: u32, pos: Vec3, alive: bool) {
-        let mut mixer = self.mixer.lock().unwrap();
+        let Ok(mut mixer) = self.mixer.lock() else {
+            return;
+        };
         let speaker = mixer.speakers.entry(id).or_default();
         speaker.pos = pos;
         speaker.alive = alive;
@@ -489,7 +501,9 @@ impl VoiceChat {
     }
 
     pub fn retain_speakers(&mut self, alive: &[u32]) {
-        let mut mixer = self.mixer.lock().unwrap();
+        let Ok(mut mixer) = self.mixer.lock() else {
+            return;
+        };
         mixer.speakers.retain(|id, _| alive.contains(id));
     }
 
@@ -508,10 +522,9 @@ impl VoiceChat {
             .iter()
             .map(|b| i16::from_le_bytes(*b) as f32 / 32768.0)
             .collect();
-        self.mixer
-            .lock()
-            .unwrap()
-            .push_mono(from, &samples, VOICE_SAMPLE_RATE);
+        if let Ok(mut mixer) = self.mixer.lock() {
+            mixer.push_mono(from, &samples, VOICE_SAMPLE_RATE);
+        }
     }
 
     /// Nivel suavizado del micrófono, 0..1, para la barra de prueba.
@@ -533,9 +546,9 @@ impl VoiceChat {
         if !self.enabled || self.input_stream.is_none() {
             return out;
         }
-        let captured: Vec<f32> = {
-            let mut capture = self.capture.lock().unwrap();
-            capture.samples.drain(..).collect()
+        let captured: Vec<f32> = match self.capture.lock() {
+            Ok(mut capture) => capture.samples.drain(..).collect(),
+            Err(_) => Vec::new(),
         };
         if !captured.is_empty() {
             self.resample_capture(&captured);
@@ -624,7 +637,9 @@ fn feed_input<T: Copy>(
     convert: impl Fn(T) -> f32,
 ) {
     let channels = channels.max(1);
-    let mut buffer = capture.lock().unwrap();
+    let Ok(mut buffer) = capture.lock() else {
+        return;
+    };
     let mut sum = 0.0f32;
     let mut count = 0usize;
     for frame in data.chunks(channels) {
@@ -661,7 +676,9 @@ where
             config,
             move |data: &mut [T], _: &_| {
                 let mut values = vec![0.0f32; data.len()];
-                mixer.lock().unwrap().write_stereo(&mut values, channels);
+                if let Ok(mut mixer) = mixer.lock() {
+                    mixer.write_stereo(&mut values, channels);
+                }
                 for (dst, src) in data.iter_mut().zip(values) {
                     *dst = T::from_sample(src);
                 }

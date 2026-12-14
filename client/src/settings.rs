@@ -8,6 +8,8 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io;
+use std::io::Write;
+use std::path::Path;
 use winit::keyboard::KeyCode;
 
 /// Acciones que el jugador puede reasignar. El melee con clic izquierdo se
@@ -424,7 +426,7 @@ pub struct Settings {
     /// Si es true, la voz se atenúa/panea según la posición del hablante.
     pub voice_positional: bool,
     pub recent_server: String,
-    /// Mod de piel activo, por el `id` de su `skin.json`.
+    /// Mod de piel activo, por el `id` de su `mod.lua`.
     ///
     /// - `None`: campo ausente en un `settings.json` antiguo. Se conserva el
     ///   comportamiento histórico de cargar el primer mod válido.
@@ -724,7 +726,34 @@ pub fn load() -> Settings {
 
 pub fn save(settings: &Settings) -> io::Result<()> {
     let json = serde_json::to_string_pretty(settings).map_err(io::Error::other)?;
-    fs::write("settings.json", json)
+    write_atomic(Path::new("settings.json"), json.as_bytes())
+}
+
+/// Escribe a un temporal completo y sincronizado y luego lo renombra. En
+/// Unix el renombrado sustituye el destino de forma atómica; en Windows, si
+/// el destino ya existe, se borra justo antes del renombrado.
+fn write_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
+    let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
+    tmp_name.push(".tmp");
+    let tmp = path.with_file_name(tmp_name);
+    {
+        let mut file = fs::File::create(&tmp)?;
+        file.write_all(contents)?;
+        file.sync_all()?;
+    }
+    match fs::rename(&tmp, path) {
+        Ok(()) => Ok(()),
+        #[cfg(windows)]
+        Err(_) => {
+            // `rename` de Windows no reemplaza un archivo existente.
+            let _ = fs::remove_file(path);
+            fs::rename(&tmp, path)
+        }
+        Err(error) => {
+            let _ = fs::remove_file(&tmp);
+            Err(error)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -936,5 +965,23 @@ mod tests {
         assert_eq!(editor.draft_x, Settings::default().minimap_x);
         assert_eq!(editor.draft_y, Settings::default().minimap_y);
         assert_eq!(s.minimap_x, 0.2);
+    }
+
+    #[test]
+    fn el_guardado_sustituye_el_archivo_sin_dejar_temporales() {
+        let dir = std::env::temp_dir().join(format!(
+            "strike-fire-settings-{}-{}",
+            std::process::id(),
+            "atomico"
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        write_atomic(&path, b"{\"fov\":90}").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "{\"fov\":90}");
+        write_atomic(&path, b"{\"fov\":100}").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "{\"fov\":100}");
+        assert!(!path.with_extension("json.tmp").exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

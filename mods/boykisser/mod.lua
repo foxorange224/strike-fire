@@ -1,9 +1,9 @@
 -- Manifiesto y comportamiento del mod Boykisser.
 --
--- `mod.lua` sustituye a `skin.json` como manifiesto principal y añade
--- comportamiento. La piel sigue siendo del jugador; los hooks reciben un
--- estado de solo lectura y devuelven una pose cosmética. El servidor no
--- ejecuta este mod (`server = false`): todo lo que hace es visual.
+-- `mod.lua` es el manifiesto del mod y añade comportamiento. La piel sigue
+-- siendo del jugador; los hooks reciben un estado de solo lectura y devuelven
+-- una pose cosmética. El servidor no ejecuta este mod (`server = false`):
+-- todo lo que hace es visual.
 mod = {
     id = "boykisser",
     name = "Boykisser",
@@ -13,14 +13,15 @@ mod = {
     license = "MIT",
     kind = "both",
     model = "boykisser.mimodel",
-    texture = "texture128.png",
-    texture_size = { 128, 128 },
-    face_textures = {
-        ["ojos.png"] = "ojos",
-        ["ojos_cerrado.png"] = "ojos_cerrado",
-        ["boca.png"] = "boca",
-        ["nariz.png"] = "nariz",
-        ["cejas.png"] = "cejas",
+    -- Texturas por clave lógica. `body` es obligatoria; el resto son
+    -- opcionales y, si faltan, el renderer usa `body` y deja un aviso.
+    textures = {
+        body = "texture128.png",
+        eyes = "ojos.png",
+        eyes_closed = "ojos_cerrado.png",
+        mouth = "boca.png",
+        nose = "nariz.png",
+        eyebrows = "cejas.png",
     },
     permissions = { "skin.animate", "skin.blink", "camera", "player.read", "world.read" },
     client = true,
