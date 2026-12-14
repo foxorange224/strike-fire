@@ -3,6 +3,7 @@ use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use sf_common::protocol::{DeathInfo, Team};
+use sf_common::seq::is_newer;
 
 /// Sin paquetes durante este tiempo, la sesión se considera desconectada.
 /// El cliente envía un `Ping` cada 2 s como keepalive.
@@ -20,11 +21,11 @@ pub const MANUAL_RESPAWN_DELAY: Duration = Duration::from_millis(500);
 /// y no revive por su cuenta: espera a que el servidor le devuelva vida.
 pub const AUTO_RESPAWN_DELAY: Duration = Duration::from_secs(3);
 
-/// Límites de paquetes por sesión. El cliente envía input a la frecuencia de
-/// su render (hasta 144 Hz); el servidor acepta 240/s para no descartar nada
-/// legítimo, pero corta una inundación.
-pub const INPUT_RATE_PER_SEC: f32 = 240.0;
-pub const INPUT_BURST: f32 = 60.0;
+/// Límites de paquetes por sesión. El cliente envía como máximo un input por
+/// tick de simulación (60 Hz); el servidor acepta 120/s para cubrir el
+/// catch-up sin descartar intención legítima, pero corta una inundación.
+pub const INPUT_RATE_PER_SEC: f32 = 120.0;
+pub const INPUT_BURST: f32 = 30.0;
 
 /// El chat es humano: 3 mensajes/s con ráfaga de 5.
 pub const CHAT_RATE_PER_SEC: f32 = 3.0;
@@ -88,6 +89,11 @@ impl TokenBucket {
 #[derive(Clone, Debug)]
 pub struct Session {
     pub id: u32,
+    /// Instancia del cliente que abrió esta sesión. Cambia si el puerto UDP
+    /// se reutiliza con un proceso nuevo.
+    pub session: u64,
+    /// Último `Input.seq` aceptado. `None` antes del primer input.
+    pub input_seq: Option<u32>,
     pub name: String,
     pub last_seen: Instant,
     pub dead_since: Option<Instant>,
@@ -129,6 +135,38 @@ pub fn spawn_for(world: &sf_common::world::World, id: u32) -> glam::Vec3 {
 impl Session {
     pub fn is_dead(&self) -> bool {
         self.state.health <= 0.0
+    }
+
+    /// Registra la instancia del cliente. Devuelve `true` si cambió y por
+    /// tanto hay que reiniciar la secuencia de inputs (Welcome nuevo).
+    pub fn set_client_session(&mut self, session: u64) -> bool {
+        if self.session == session {
+            return false;
+        }
+        self.session = session;
+        self.input_seq = None;
+        true
+    }
+
+    /// `true` si el input puede aplicarse según la secuencia. No consume
+    /// fichas de rate limit: los duplicados se descartan antes.
+    pub fn input_is_newer(&self, seq: u32) -> bool {
+        self.input_seq.is_none_or(|last| is_newer(seq, last))
+    }
+
+    /// Acepta un input secuenciado y lo sanea. Devuelve `false` si es viejo o
+    /// duplicado.
+    pub fn accept_input(
+        &mut self,
+        seq: u32,
+        command: &sf_common::physics::input::InputCommand,
+    ) -> bool {
+        if !self.input_is_newer(seq) {
+            return false;
+        }
+        self.input_seq = Some(seq);
+        self.input = command.sanitized();
+        true
     }
 
     /// Marca la muerte una sola vez. Si ya estaba muerto no reinicia el reloj
@@ -212,6 +250,8 @@ impl SessionTable {
             addr,
             Session {
                 id,
+                session: 0,
+                input_seq: None,
                 name: format!("p{}", id),
                 last_seen: Instant::now(),
                 dead_since: None,
@@ -232,6 +272,14 @@ impl SessionTable {
             },
         );
         (id, true)
+    }
+
+    /// Asocia una instancia de cliente a la sesión existente en `addr`.
+    /// Devuelve `true` si era distinta y se reinició la secuencia de inputs.
+    pub fn set_client_session(&mut self, addr: SocketAddr, session: u64) -> bool {
+        self.sessions
+            .get_mut(&addr)
+            .is_some_and(|s| s.set_client_session(session))
     }
 
     /// Asigna equipo a una sesión nueva equilibrando los tamaños. Los
@@ -350,6 +398,60 @@ mod tests {
         for (port, team) in (1..=4).zip(teams.iter()) {
             assert_eq!(table.assign_team(addr(port), true), *team);
         }
+    }
+
+    #[test]
+    fn los_inputs_se_aceptan_solo_si_son_nuevos() {
+        let world = sf_common::world::World::test_map();
+        let mut table = SessionTable::new();
+        let addr = SocketAddr::from(([127, 0, 0, 1], 20));
+        table.get_or_create(addr, &world);
+        let session = table.sessions.get_mut(&addr).unwrap();
+        let mut cmd = sf_common::physics::input::InputCommand::default();
+
+        assert!(session.accept_input(1, &cmd));
+        cmd.forward = 1.0;
+        assert!(session.accept_input(2, &cmd));
+        cmd.forward = 0.5;
+        assert!(session.accept_input(5, &cmd));
+        assert!(!session.accept_input(4, &cmd), "un input viejo se descarta");
+        let stale = sf_common::physics::input::InputCommand {
+            forward: -1.0,
+            ..Default::default()
+        };
+        assert!(!session.accept_input(2, &stale), "un duplicado se descarta");
+        assert_eq!(
+            session.input.forward, 0.5,
+            "un duplicado no pisa la intención más reciente"
+        );
+        assert!(!session.accept_input(1, &stale));
+        assert_eq!(session.input_seq, Some(5));
+
+        // Wrap: tras el máximo, 0 es el siguiente.
+        session.input_seq = Some(u32::MAX);
+        assert!(session.accept_input(0, &cmd));
+        assert_eq!(session.input_seq, Some(0));
+    }
+
+    #[test]
+    fn una_instancia_nueva_de_cliente_reinicia_los_inputs() {
+        let world = sf_common::world::World::test_map();
+        let mut table = SessionTable::new();
+        let addr = SocketAddr::from(([127, 0, 0, 1], 21));
+        table.get_or_create(addr, &world);
+        assert!(table.set_client_session(addr, 7));
+        let cmd = sf_common::physics::input::InputCommand::default();
+        let session = table.sessions.get_mut(&addr).unwrap();
+        assert!(session.accept_input(90, &cmd));
+
+        assert!(!table.set_client_session(addr, 7), "repetir no reinicia");
+        assert_eq!(table.sessions[&addr].input_seq, Some(90));
+        assert!(table.set_client_session(addr, 8));
+        assert_eq!(table.sessions[&addr].input_seq, None);
+        assert!(
+            table.sessions.get_mut(&addr).unwrap().accept_input(1, &cmd),
+            "la secuencia empieza de cero en la instancia nueva"
+        );
     }
 
     #[test]

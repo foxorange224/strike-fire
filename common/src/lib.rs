@@ -15,6 +15,7 @@ pub mod nickname;
 pub mod physics;
 pub mod protocol;
 pub mod script;
+pub mod seq;
 pub mod settings;
 pub mod tick;
 pub mod tuning;

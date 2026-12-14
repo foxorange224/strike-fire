@@ -45,4 +45,47 @@ pub const COLLISION_EPSILON: f32 = 1e-3;
 pub const STEP_HEIGHT: f32 = 0.6;
 
 /// Versión del protocolo de red.
-pub const PROTOCOL_VERSION: u8 = 5;
+pub const PROTOCOL_VERSION: u8 = 6;
+
+/// Snapshots por segundo. Debe dividir [`TICK_HZ`] para que el servidor no
+/// acumule restos entre rondas.
+pub const SNAPSHOT_HZ: u32 = 30;
+
+/// Ticks que pasan entre dos snapshots consecutivos (2 a 60 Hz).
+pub const SNAPSHOT_EVERY_TICKS: u64 = (TICK_HZ / SNAPSHOT_HZ) as u64;
+
+/// Historial de inputs del cliente para medir el RTT con el acuse del servidor.
+pub const INPUT_HISTORY: usize = 128;
+
+/// Snapshots que conserva el cliente para interpolar.
+pub const SNAPSHOT_BUFFER: usize = 6;
+
+/// Retraso de render respecto al reloj del servidor, en segundos.
+pub const INTERPOLATION_DELAY: f32 = 0.100;
+
+/// Extrapolación máxima cuando todavía no ha llegado el siguiente snapshot.
+pub const MAX_EXTRAPOLATION: f32 = 0.100;
+
+/// Ventana en la que se guarda el offset máximo de reloj. Un pico de latencia
+/// no debe retrasar el render de forma permanente.
+pub const CLOCK_OFFSET_WINDOW: f64 = 2.0;
+
+/// Margen para esperar un `BlockChanged` contiguo antes de pedir el mundo
+/// completo.
+pub const WORLD_CHANGE_GRACE: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Cadencia mínima entre peticiones de resincronización del mundo.
+pub const WORLD_RESYNC_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Cambios de bloque adelantados que el cliente conserva en cola.
+pub const WORLD_CHANGE_QUEUE: usize = 32;
+
+/// Tamaño objetivo de un fragmento `WorldState` serializado. El margen hasta
+/// el MTU práctico (~1200 bytes) absorbe la cabecera IP/UDP.
+pub const WORLD_STATE_TARGET_BYTES: usize = 1000;
+
+/// Tope de validación para un datagrama `WorldState` serializado.
+pub const WORLD_STATE_MAX_BYTES: usize = 1200;
+
+/// Límite de fragmentos aceptados de un mismo `WorldState`.
+pub const WORLD_STATE_MAX_PARTS: u16 = 1024;

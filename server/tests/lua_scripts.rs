@@ -43,6 +43,7 @@ impl Probe {
         let hello = ClientMsg::Hello {
             name: "probe".into(),
             version: PROTOCOL_VERSION,
+            session: 1,
         };
         let bytes = postcard::to_allocvec(&hello).unwrap();
         self.sock.send_to(&bytes, self.server_addr).unwrap();

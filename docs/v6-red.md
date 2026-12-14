@@ -1,8 +1,9 @@
 # Netcode v6 — diseño
 
-Estado: **diseño, sin implementar**. El bloque PC actual sigue en el protocolo
-v5; este documento describe el siguiente salto y no cambia nada del
-comportamiento actual.
+Estado: **implementado**. El protocolo v6 está activo en cliente y servidor:
+inputs secuenciados, snapshots a 30 Hz con interpolación, revisión del mundo y
+resincronización por `WorldState`. Este documento queda como referencia del
+diseño y de los criterios de aceptación.
 
 ## Objetivos
 
@@ -103,7 +104,7 @@ pub enum ServerMsg {
 
 pub struct WorldStateChunk {
     pub revision: u32,
-    /// 0..parts; el fragmento 0 lleva suelo y huecos.
+    /// 0..parts; el fragmento 0 lleva el suelo.
     pub part: u16,
     pub parts: u16,
     pub floor: Option<NetFloor>,
@@ -198,8 +199,9 @@ impl SnapshotBuffer {
 
 - El reloj local es monotónico (`Instant` desde que se creó `NetClient`).
   Para cada snapshot se calcula `server_time - local_time`; el offset es el
-  **mínimo** de los últimos 2 s, porque el jitter de red solo puede añadir
-  retraso. Así un pico de latencia no retrasa el render de forma permanente.
+  **máximo** de los últimos 2 s, porque un paquete retrasado llega con más
+  reloj local y hace más pequeño ese valor. Así un pico de latencia no
+  retrasa el render de forma permanente.
 - `render_time = local_time + offset - INTERPOLATION_DELAY`. Con 30 Hz y
   100 ms se interpola entre 3 snapshots, suficiente para perder uno sin
   congelar.
@@ -338,7 +340,8 @@ Manual:
 
 - Dos clientes durante 5 minutos: los remotos se mueven suaves a 30 Hz, sin
   rubber-banding ni saltos en respawn.
-- TAB muestra ping; F3 muestra snapshots/s, pérdida y correcciones.
+- TAB muestra el ping medido por ack. El panel F3 conserva las métricas de
+  sistema; los contadores de snapshots/pérdida/correcciones quedan para v6.1.
 - Un bloque de mod aparece también tras reconectar y tras un reinicio de
   servidor.
 

@@ -1,9 +1,14 @@
-use sf_common::consts::PROTOCOL_VERSION;
+pub mod snapshot;
+
+use self::snapshot::{SnapshotBuffer, SnapshotSample};
+use sf_common::consts::{INPUT_HISTORY, PROTOCOL_VERSION};
 use sf_common::protocol::{ClientMsg, ServerMsg};
+use sf_common::seq::is_newer;
+use std::collections::VecDeque;
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Fragmento de voz recibido: `(jugador, secuencia, PCM)`.
 type VoiceFrame = (u32, u32, Vec<u8>);
@@ -14,18 +19,61 @@ fn is_expected_server(from: SocketAddr, server: SocketAddr) -> bool {
     from == server
 }
 
-/// Un snapshot solo avanza el estado si su tick es estrictamente mayor. Así un
-/// datagrama viejo o duplicado no puede hacer retroceder vida, posición ni
-/// muerte. El Welcome reinicia el contador porque un servidor reiniciado puede
-/// empezar otra vez en un tick bajo.
-fn should_accept_snapshot(last_tick: u64, incoming_tick: u64) -> bool {
-    incoming_tick > last_tick
+/// Identidad de esta instancia del cliente. El puerto UDP puede reutilizarse
+/// tras reiniciar el proceso; el servidor usa este valor para reiniciar la
+/// secuencia de inputs sin confundirla con la sesión anterior.
+fn new_session_id(socket: &UdpSocket) -> u64 {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let pid = u64::from(std::process::id());
+    let port = socket
+        .local_addr()
+        .map(|addr| u64::from(addr.port()))
+        .unwrap_or(0);
+    let id = nanos ^ pid.rotate_left(32) ^ port.rotate_left(17) ^ nanos.rotate_left(29);
+    if id == 0 { 1 } else { id }
+}
+
+/// Descarta del historial los inputs ya confirmados y devuelve el RTT del más
+/// reciente. La cola está ordenada por envío y solo crece cuando `send_input`
+/// avanza la secuencia.
+fn take_acked_rtt(
+    history: &mut VecDeque<(u32, Instant)>,
+    acked: u32,
+    now: Instant,
+) -> Option<Duration> {
+    let mut rtt = None;
+    while let Some(&(seq, sent)) = history.front() {
+        if seq == acked || is_newer(acked, seq) {
+            rtt = Some(now.saturating_duration_since(sent));
+            history.pop_front();
+        } else {
+            break;
+        }
+    }
+    rtt
+}
+
+/// Media exponencial para que un pico de RTT no haga oscilar el ping de TAB.
+fn smooth_rtt(current: f32, sample: f32) -> f32 {
+    if current <= 0.0 {
+        sample
+    } else {
+        current * 0.75 + sample * 0.25
+    }
 }
 
 pub struct NetClient {
     pub socket: UdpSocket,
     pub server: SocketAddr,
     pub latest: Arc<Mutex<Option<sf_common::protocol::Snapshot>>>,
+    /// Ventana de snapshots para interpolar a 30 Hz.
+    snapshots: Arc<Mutex<SnapshotBuffer>>,
+    /// Inputs enviados y todavía no confirmados, para medir el RTT por ack.
+    input_history: Arc<Mutex<VecDeque<(u32, Instant)>>>,
+    next_input_seq: AtomicU32,
     pub id: Arc<Mutex<Option<u32>>>,
     /// Nombre definitivo asignado por el servidor; puede llevar sufijo si el
     /// elegido ya estaba en uso.
@@ -62,6 +110,9 @@ impl NetClient {
         let socket = UdpSocket::bind("0.0.0.0:0")?;
         socket.set_nonblocking(true)?;
         let latest = Arc::new(Mutex::new(None));
+        let snapshots = Arc::new(Mutex::new(SnapshotBuffer::new()));
+        let input_history = Arc::new(Mutex::new(VecDeque::new()));
+        let session_id = new_session_id(&socket);
         let id = Arc::new(Mutex::new(None));
         let welcome_name = Arc::new(Mutex::new(None));
         let events = Arc::new(Mutex::new(Vec::new()));
@@ -75,6 +126,8 @@ impl NetClient {
         let started = Instant::now();
         let sock = socket.try_clone()?;
         let latest2 = latest.clone();
+        let snapshots2 = snapshots.clone();
+        let input_history2 = input_history.clone();
         let id2 = id.clone();
         let welcome_name2 = welcome_name.clone();
         let events2 = events.clone();
@@ -92,13 +145,18 @@ impl NetClient {
             let hello = ClientMsg::Hello {
                 name: hello_name,
                 version: PROTOCOL_VERSION,
+                session: session_id,
             };
             let hello_bytes = postcard::to_allocvec(&hello).unwrap_or_default();
-            let start = Instant::now();
+            let start = started;
             let mut last_hello = start - Duration::from_secs(1);
             let mut last_ping = start;
             let mut last_snapshot = start;
-            let mut last_snapshot_tick: u64 = 0;
+            let mut last_snapshot_seq: u32 = 0;
+            let mut rtt_ema_ms: f32 = 0.0;
+            let mut welcomed = false;
+            let mut last_welcome_tick: u64 = 0;
+            let mut last_welcome_at: Option<Instant> = None;
             let mut buf = [0u8; 65535];
             while !stop2.load(Ordering::Relaxed) {
                 if reject2.lock().map(|r| r.is_some()).unwrap_or(false) {
@@ -139,38 +197,89 @@ impl NetClient {
                         }
                         if let Ok(msg) = postcard::from_bytes::<ServerMsg>(&buf[..n]) {
                             match &msg {
-                                ServerMsg::Welcome { id: wid, name, .. } => {
+                                ServerMsg::Welcome {
+                                    id: wid,
+                                    name,
+                                    tick: welcome_tick,
+                                    ..
+                                } => {
                                     if let Ok(mut id) = id2.lock() {
                                         *id = Some(*wid);
                                     }
                                     if let Ok(mut assigned) = welcome_name2.lock() {
                                         *assigned = Some(name.clone());
                                     }
-                                    // Un servidor reiniciado vuelve a empezar en
-                                    // un tick bajo; el Welcome es la señal para
-                                    // aceptar de nuevo su numeración.
-                                    last_snapshot_tick = 0;
-                                    generation2.fetch_add(1, Ordering::Relaxed);
+                                    // Un Hello repetido (Welcome perdido) no
+                                    // debe reiniciar la interpolación ni la
+                                    // secuencia de inputs. Solo se considera
+                                    // sesión nueva el primer Welcome, uno con
+                                    // el tick hacia atrás (servidor reiniciado)
+                                    // o una reconexión tras un silencio largo.
+                                    let restarted = !welcomed
+                                        || *welcome_tick < last_welcome_tick
+                                        || last_welcome_at.is_some_and(|at| {
+                                            at.elapsed() >= Duration::from_secs(3)
+                                        });
+                                    welcomed = true;
+                                    last_welcome_tick = *welcome_tick;
+                                    last_welcome_at = Some(Instant::now());
+                                    if restarted {
+                                        last_snapshot_seq = 0;
+                                        if let Ok(mut buffer) = snapshots2.lock() {
+                                            buffer.reset();
+                                        }
+                                        if let Ok(mut history) = input_history2.lock() {
+                                            history.clear();
+                                        }
+                                        // El último snapshot puede ser del
+                                        // servidor anterior; no debe usarse
+                                        // para alinear al jugador en la
+                                        // sesión nueva.
+                                        if let Ok(mut latest) = latest2.lock() {
+                                            *latest = None;
+                                        }
+                                        rtt_ema_ms = 0.0;
+                                        generation2.fetch_add(1, Ordering::Relaxed);
+                                    }
                                     attempts2.store(0, Ordering::Relaxed);
                                     was_connected2.store(true, Ordering::Relaxed);
                                 }
                                 ServerMsg::Snapshot(s) => {
                                     // Los snapshots son estado, no eventos: se
                                     // guarda el último y se descarta el resto.
-                                    // Además se ignoran ticks viejos o
-                                    // duplicados para que el estado no retroceda.
-                                    if should_accept_snapshot(last_snapshot_tick, s.tick) {
+                                    // La secuencia (no el tick) decide qué es
+                                    // nuevo, con wrap de u32.
+                                    if is_newer(s.seq, last_snapshot_seq) {
+                                        last_snapshot_seq = s.seq;
+                                        let now = Instant::now();
+                                        if let Ok(mut buffer) = snapshots2.lock() {
+                                            buffer.push(s.clone(), start.elapsed().as_secs_f64());
+                                        }
+                                        if let Ok(mut history) = input_history2.lock()
+                                            && let Some(rtt) =
+                                                take_acked_rtt(&mut history, s.acked_input, now)
+                                        {
+                                            rtt_ema_ms =
+                                                smooth_rtt(rtt_ema_ms, rtt.as_secs_f32() * 1000.0);
+                                            ping_ms2.store(
+                                                rtt_ema_ms.round().clamp(0.0, 999.0) as u32,
+                                                Ordering::Relaxed,
+                                            );
+                                        }
                                         if let Ok(mut latest) = latest2.lock() {
                                             *latest = Some(s.clone());
                                         }
-                                        last_snapshot_tick = s.tick;
-                                        last_snapshot = Instant::now();
+                                        last_snapshot = now;
                                     }
                                 }
                                 ServerMsg::Pong { t } => {
                                     let now = start.elapsed().as_millis() as u64;
                                     let rtt = now.saturating_sub(*t).min(u32::MAX as u64);
-                                    ping_ms2.store(rtt as u32, Ordering::Relaxed);
+                                    rtt_ema_ms = smooth_rtt(rtt_ema_ms, rtt as f32);
+                                    ping_ms2.store(
+                                        rtt_ema_ms.round().clamp(0.0, 999.0) as u32,
+                                        Ordering::Relaxed,
+                                    );
                                     // El servidor no puede medir el RTT por sí
                                     // solo con UDP; se lo devolvemos para que lo
                                     // reparta en el snapshot y TAB lo muestre.
@@ -224,6 +333,9 @@ impl NetClient {
             socket,
             server,
             latest,
+            snapshots,
+            input_history,
+            next_input_seq: AtomicU32::new(0),
             id,
             welcome_name,
             events,
@@ -249,11 +361,39 @@ impl NetClient {
         self.started.elapsed()
     }
 
+    /// Envía una intención de movimiento con el siguiente número de secuencia.
+    /// El llamador debe invocarlo como máximo una vez por tick de simulación.
     pub fn send_input(&self, cmd: &sf_common::physics::input::InputCommand) {
-        let msg = ClientMsg::Input(*cmd);
+        let seq = self
+            .next_input_seq
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_add(1);
+        let msg = ClientMsg::Input { seq, command: *cmd };
+        if let Ok(b) = postcard::to_allocvec(&msg)
+            && self.socket.send_to(&b, self.server).is_ok()
+            && let Ok(mut history) = self.input_history.lock()
+        {
+            if history.len() >= INPUT_HISTORY {
+                history.pop_front();
+            }
+            history.push_back((seq, Instant::now()));
+        }
+    }
+
+    /// Pide al servidor el mundo completo tras detectar un hueco de revisión.
+    pub fn request_world(&self, known_revision: u32) {
+        let msg = ClientMsg::RequestWorld { known_revision };
         if let Ok(b) = postcard::to_allocvec(&msg) {
             let _ = self.socket.send_to(&b, self.server);
         }
+    }
+
+    /// Estado remoto interpolado en el instante de render actual.
+    pub fn sample_snapshot(&self) -> Option<SnapshotSample> {
+        self.snapshots
+            .lock()
+            .ok()
+            .and_then(|buffer| buffer.sample(self.started.elapsed().as_secs_f64()))
     }
 
     pub fn send_melee(&self, origin: glam::Vec3, dir: glam::Vec3) {
@@ -509,11 +649,41 @@ mod tests {
     }
 
     #[test]
-    fn descarta_snapshots_viejos_o_duplicados() {
-        assert!(should_accept_snapshot(10, 11));
-        assert!(!should_accept_snapshot(10, 10));
-        assert!(!should_accept_snapshot(10, 9));
-        assert!(should_accept_snapshot(0, 1));
+    fn el_ack_descarta_los_inputs_confirmados_y_mide_el_rtt() {
+        let base = Instant::now();
+        let mut history = VecDeque::from([
+            (1, base),
+            (2, base + Duration::from_millis(10)),
+            (3, base + Duration::from_millis(20)),
+        ]);
+        let now = base + Duration::from_millis(50);
+        let rtt = take_acked_rtt(&mut history, 2, now).expect("ack de 2");
+        assert_eq!(rtt, Duration::from_millis(40));
+        assert_eq!(history.len(), 1, "solo queda el input 3");
+        assert!(take_acked_rtt(&mut history, 0, now).is_none());
+        assert!(take_acked_rtt(&mut history, 2, now).is_none());
+    }
+
+    #[test]
+    fn el_ack_funciona_al_dar_la_vuelta_la_secuencia() {
+        let base = Instant::now();
+        let mut history = VecDeque::from([(u32::MAX - 1, base), (u32::MAX, base)]);
+        let rtt = take_acked_rtt(&mut history, 0, base + Duration::from_millis(5));
+        assert_eq!(rtt, Some(Duration::from_millis(5)));
+        assert!(history.is_empty());
+    }
+
+    #[test]
+    fn la_identidad_de_sesion_no_es_cero() {
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        assert_ne!(new_session_id(&socket), 0);
+    }
+
+    #[test]
+    fn la_media_de_rtt_suaviza_los_picos() {
+        let smoothed = smooth_rtt(20.0, 100.0);
+        assert!(smoothed > 20.0 && smoothed < 100.0, "{smoothed}");
+        assert_eq!(smooth_rtt(0.0, 42.0), 42.0);
     }
 
     #[test]

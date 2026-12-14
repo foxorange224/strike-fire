@@ -1,8 +1,10 @@
 use crate::chat::{ChatLine, ServerAction};
 use crate::combat::HitZone;
+use crate::consts::WORLD_STATE_MAX_PARTS;
 use crate::physics::MovementFlags;
 use crate::physics::input::InputCommand;
 use crate::script::ScriptLog;
+use crate::world::{Block, Hole, Material};
 use serde::{Deserialize, Serialize};
 
 /// Información autoritativa de una muerte. El cliente la usa para arrancar el
@@ -61,7 +63,119 @@ impl Team {
     }
 }
 
-/// Estado de un jugador que viaja en cada snapshot (60 Hz).
+/// Bloque serializable de un `WorldState` o `BlockChanged`. El material viaja
+/// como nombre estable (`"stone"`, `"grass"`, `"metal"`) para no atar el
+/// protocolo al enum interno.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NetBlock {
+    pub min: glam::Vec3,
+    pub max: glam::Vec3,
+    pub material: String,
+}
+
+impl NetBlock {
+    /// Valida coordenadas, tamaño y material antes de tocar el mundo.
+    pub fn is_valid(&self) -> bool {
+        let size = self.max - self.min;
+        self.min.is_finite()
+            && self.max.is_finite()
+            && size.x > 0.0
+            && size.y > 0.0
+            && size.z > 0.0
+            && size.max_element() <= 32.0
+            && self.min.length_squared() < 512.0 * 512.0
+            && Material::from_name(&self.material).is_some()
+    }
+
+    /// Convierte a bloque de simulación; `None` si el paquete es inválido.
+    pub fn to_block(&self) -> Option<Block> {
+        if !self.is_valid() {
+            return None;
+        }
+        Some(Block::new(
+            self.min,
+            self.max,
+            Material::from_name(&self.material)?,
+        ))
+    }
+}
+
+impl From<&Block> for NetBlock {
+    fn from(block: &Block) -> Self {
+        Self {
+            min: block.min,
+            max: block.max,
+            material: block.material.name().to_string(),
+        }
+    }
+}
+
+/// Rectángulo del piso en coordenadas XZ.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NetFloor {
+    pub min: glam::Vec2,
+    pub max: glam::Vec2,
+}
+
+impl NetFloor {
+    pub fn is_valid(&self) -> bool {
+        self.min.is_finite()
+            && self.max.is_finite()
+            && self.max.x > self.min.x
+            && self.max.y > self.min.y
+            && self.min.length_squared() < 512.0 * 512.0
+            && self.max.length_squared() < 512.0 * 512.0
+    }
+}
+
+/// Hueco rectangular del piso en coordenadas XZ.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NetHole {
+    pub min: glam::Vec2,
+    pub max: glam::Vec2,
+}
+
+impl NetHole {
+    pub fn is_valid(&self) -> bool {
+        self.min.is_finite()
+            && self.max.is_finite()
+            && self.max.x > self.min.x
+            && self.max.y > self.min.y
+            && self.min.length_squared() < 512.0 * 512.0
+            && self.max.length_squared() < 512.0 * 512.0
+    }
+
+    pub fn to_hole(self) -> Option<Hole> {
+        self.is_valid().then_some(Hole {
+            min: self.min,
+            max: self.max,
+        })
+    }
+}
+
+/// Fragmento de una resincronización completa del mundo.
+///
+/// El fragmento 0 lleva el suelo; los huecos y bloques se reparten en orden
+/// sin partir una entrada. El cliente aplica el mundo cuando ha recibido todos
+/// los fragmentos de la misma `revision`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WorldStateChunk {
+    pub revision: u32,
+    pub part: u16,
+    pub parts: u16,
+    pub floor: Option<NetFloor>,
+    pub holes: Vec<NetHole>,
+    pub blocks: Vec<NetBlock>,
+}
+
+impl WorldStateChunk {
+    /// Forma del fragmento, independiente de que el contenido sea válido.
+    pub fn has_valid_shape(&self) -> bool {
+        self.parts > 0 && self.parts <= WORLD_STATE_MAX_PARTS && self.part < self.parts
+    }
+}
+
+/// Estado de un jugador que viaja en cada snapshot (30 Hz).
 ///
 /// `movement` sustituye a los antiguos booleanos sueltos (`sneaking`,
 /// `sprinting`, `on_ground`): es un byte de flags que describe todas las
@@ -103,8 +217,16 @@ pub enum ClientMsg {
     Hello {
         name: String,
         version: u8,
+        /// Instancia del cliente. Un puerto UDP reutilizado por otro proceso
+        /// no debe heredar la secuencia de inputs de la sesión anterior.
+        session: u64,
     },
-    Input(InputCommand),
+    /// `seq` empieza en 1 y no se repite mientras viva la sesión. El servidor
+    /// descarta duplicados y paquetes viejos con [`crate::seq::is_newer`].
+    Input {
+        seq: u32,
+        command: InputCommand,
+    },
     Ping {
         t: u64,
     },
@@ -112,6 +234,12 @@ pub enum ClientMsg {
     /// el snapshot para que la tabla de TAB pueda mostrar la latencia de todos.
     ReportPing {
         ping_ms: u16,
+    },
+    /// El cliente detectó un hueco en la revisión del mundo y pide una
+    /// resincronización completa. `known_revision` permite al servidor saber
+    /// qué fragmentos necesita.
+    RequestWorld {
+        known_revision: u32,
     },
     /// El cliente quiere reaparecer ya (revivir manualmente). El servidor solo
     /// lo acepta si está muerto; así no sirve para teletransportarse.
@@ -124,10 +252,6 @@ pub enum ClientMsg {
         dir: glam::Vec3,
     },
     ThrowGrenade {
-        origin: glam::Vec3,
-        dir: glam::Vec3,
-    },
-    GrenadeThrow {
         origin: glam::Vec3,
         dir: glam::Vec3,
     },
@@ -159,6 +283,9 @@ pub enum ServerMsg {
         /// Nombre definitivo asignado por el servidor tras sanear y resolver
         /// duplicados. Puede no coincidir con el que pidió el cliente.
         name: String,
+        /// Revisión autoritativa del mundo en el momento de entrar. Si es
+        /// mayor que 0, al Welcome le siguen los fragmentos de `WorldState`.
+        world_revision: u32,
     },
     Snapshot(Snapshot),
     Pong {
@@ -199,10 +326,6 @@ pub enum ServerMsg {
         id: u32,
         pos: glam::Vec3,
     },
-    GrenadeExplosion {
-        id: u32,
-        pos: glam::Vec3,
-    },
     /// El servidor rechaza la conexión (por ejemplo, aforo completo). El
     /// cliente deja de reintentar y muestra el motivo.
     Reject {
@@ -227,13 +350,16 @@ pub enum ServerMsg {
         seq: u32,
         data: Vec<u8>,
     },
-    /// Un mod autoritativo del servidor cambió un bloque. El cliente aplica
-    /// el mismo cambio antes de reconstruir la malla del mundo.
+    /// Un mod autoritativo del servidor cambió un bloque. La revisión es
+    /// contigua a la última aplicada; un paquete adelantado se guarda en cola.
     BlockChanged {
+        revision: u32,
         min: glam::Vec3,
         max: glam::Vec3,
         material: String,
     },
+    /// Resincronización completa del mundo, troceada para no superar el MTU.
+    WorldState(WorldStateChunk),
     /// Teletransporte autoritativo pedido por un mod del servidor.
     Teleport {
         id: u32,
@@ -243,26 +369,16 @@ pub enum ServerMsg {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Snapshot {
+    /// Secuencia global del servidor, una por ronda de snapshots. Permite
+    /// rechazar duplicados y paquetes viejos sin mirar el tick.
+    pub seq: u32,
     pub tick: u64,
     pub server_time: f64,
+    /// Último `Input.seq` aplicado para este destinatario.
+    pub acked_input: u32,
+    /// Revisión autoritativa del mundo en este tick.
+    pub world_revision: u32,
     pub players: Vec<PlayerState>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub enum Msg {
-    Fire {
-        from: u32,
-        origin: glam::Vec3,
-        dir: glam::Vec3,
-    },
-    Hit {
-        target: u32,
-        dmg: f32,
-    },
-    RoundState {
-        round: u32,
-        state: u8,
-    },
 }
 
 #[cfg(test)]
@@ -278,5 +394,50 @@ mod tests {
         // En FFA nadie comparte equipo: `None` no es amigo de `None`.
         assert!(!Team::None.is_friendly(Team::None));
         assert!(!Team::None.is_friendly(Team::Red));
+    }
+
+    #[test]
+    fn valida_bloques_y_materiales_del_mundo() {
+        let good = NetBlock {
+            min: glam::Vec3::new(-1.0, 0.0, -1.0),
+            max: glam::Vec3::new(1.0, 1.0, 1.0),
+            material: "stone".into(),
+        };
+        assert!(good.is_valid());
+        assert_eq!(good.to_block().unwrap().material, Material::Stone);
+
+        let mut bad = good.clone();
+        bad.material = "desconocido".into();
+        assert!(!bad.is_valid());
+        assert!(bad.to_block().is_none());
+
+        let mut bad = good.clone();
+        bad.max.x = bad.min.x;
+        assert!(!bad.is_valid());
+
+        let mut bad = good;
+        bad.max.y = 64.0;
+        assert!(!bad.is_valid(), "un lado mayor de 32 se rechaza");
+    }
+
+    #[test]
+    fn valida_la_forma_de_un_fragmento_de_mundo() {
+        let chunk = WorldStateChunk {
+            revision: 3,
+            part: 0,
+            parts: 2,
+            floor: None,
+            holes: Vec::new(),
+            blocks: Vec::new(),
+        };
+        assert!(chunk.has_valid_shape());
+        assert!(
+            !WorldStateChunk {
+                part: 2,
+                ..chunk.clone()
+            }
+            .has_valid_shape()
+        );
+        assert!(!WorldStateChunk { parts: 0, ..chunk }.has_valid_shape());
     }
 }

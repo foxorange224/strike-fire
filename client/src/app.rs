@@ -17,15 +17,19 @@ use sf_common::chat::{COMMANDS, ChatCommand, ChatLine, parse_command};
 use sf_common::combat::raycast_player;
 use sf_common::consts::{
     MAX_CATCHUP_STEPS, PLAYER_EYE_HEIGHT, PLAYER_SNEAK_EYE_HEIGHT, TICK_DT, TICK_HZ,
+    WORLD_CHANGE_GRACE, WORLD_CHANGE_QUEUE, WORLD_RESYNC_COOLDOWN, WORLD_STATE_MAX_PARTS,
 };
 use sf_common::grenade::Grenade;
 use sf_common::lua::{ModAction, ModPose, ModRuntime, ModState};
 use sf_common::math::{look_dir, wrap_yaw};
 use sf_common::physics::{InputCommand, PlayerState};
-use sf_common::protocol::{PlayerState as NetPlayerState, ServerMsg};
+use sf_common::protocol::{
+    NetBlock, NetFloor, NetHole, PlayerState as NetPlayerState, ServerMsg, WorldStateChunk,
+};
+use sf_common::seq::is_newer;
 use sf_common::tick::{FixedStepper, StepInfo};
 use sf_common::tuning::WALK_SPEED;
-use sf_common::world::{Block, Material, World};
+use sf_common::world::{Block, Floor, Material, World};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
@@ -315,6 +319,50 @@ struct RemotePose {
     death: f32,
 }
 
+/// Acumulador de un `WorldState` troceado. Solo se aplica cuando han llegado
+/// todos los fragmentos de la misma revisión.
+#[derive(Default)]
+struct WorldStateAccumulator {
+    revision: u32,
+    parts: u16,
+    floor: Option<NetFloor>,
+    holes: Vec<NetHole>,
+    blocks: Vec<NetBlock>,
+    seen: Vec<bool>,
+    received: usize,
+}
+
+impl WorldStateAccumulator {
+    fn reset(&mut self, revision: u32, parts: u16) {
+        self.revision = revision;
+        self.parts = parts;
+        self.floor = None;
+        self.holes.clear();
+        self.blocks.clear();
+        self.seen = vec![false; parts as usize];
+        self.received = 0;
+    }
+
+    /// Incorpora un fragmento. Devuelve `true` cuando ya están todos.
+    fn push(&mut self, chunk: WorldStateChunk) -> bool {
+        let index = chunk.part as usize;
+        if self.parts != chunk.parts || self.seen.len() != chunk.parts as usize {
+            self.reset(chunk.revision, chunk.parts);
+        }
+        if self.seen[index] {
+            return false;
+        }
+        self.seen[index] = true;
+        self.received += 1;
+        if let Some(floor) = chunk.floor {
+            self.floor = Some(floor);
+        }
+        self.holes.extend(chunk.holes);
+        self.blocks.extend(chunk.blocks);
+        self.received == self.parts as usize
+    }
+}
+
 pub struct App {
     gl_window: Option<GlWindow>,
     renderer: Option<Renderer>,
@@ -326,6 +374,17 @@ pub struct App {
     pending_resize: Option<(u32, u32)>,
     grabbed: bool,
     world: World,
+    /// Revisión local del mundo. Solo avanza con `BlockChanged` contiguos o
+    /// al aplicar un `WorldState` completo.
+    world_revision: u32,
+    /// Fragmentos de un `WorldState` en curso, si hay una resync pendiente.
+    world_state: Option<WorldStateAccumulator>,
+    /// Cambios de bloque adelantados, acotados por `WORLD_CHANGE_QUEUE`.
+    pending_world_changes: Vec<(u32, Vec3, Vec3, String)>,
+    /// Instante en que se detectó un hueco entre la revisión local y la del
+    /// snapshot. Se usa para esperar `WORLD_CHANGE_GRACE` antes de pedir todo.
+    world_gap_since: Option<Instant>,
+    world_resync_requested_at: Option<Instant>,
     player: PlayerState,
     camera: Camera,
     view_mode: ViewMode,
@@ -548,6 +607,11 @@ impl App {
             pending_resize: None,
             grabbed: false,
             world,
+            world_revision: 0,
+            world_state: None,
+            pending_world_changes: Vec::new(),
+            world_gap_since: None,
+            world_resync_requested_at: None,
             player,
             camera,
             view_mode: ViewMode::FirstPerson,
@@ -877,6 +941,7 @@ impl App {
         self.net_generation = 0;
         self.assigned_name = None;
         self.net_needs_realign = false;
+        self.reset_world();
         self.dead = false;
         self.death_timer = 0.0;
         self.chat.close();
@@ -2489,17 +2554,205 @@ impl App {
         self.release_cursor();
     }
 
-    /// Consume el último snapshot: alinea el spawn local una vez y actualiza
-    /// la lista de jugadores remotos. Los snapshots son estado, así que solo
-    /// interesa el más reciente.
-    fn sync_net(&mut self) {
-        let (snapshot, my_id, generation, welcome_name) = match &self.net {
-            Some(net) => (
-                net.latest_snapshot(),
-                net.id(),
-                net.generation(),
-                net.welcome_name(),
-            ),
+    /// Vuelve al mapa base. Se usa al desconectar y cuando el servidor
+    /// reinicia su numeración; los bloques de mods de la sesión anterior no
+    /// deben quedar pegados.
+    fn reset_world(&mut self) {
+        self.world = World::test_map();
+        self.world_revision = 0;
+        self.world_state = None;
+        self.pending_world_changes.clear();
+        self.world_gap_since = None;
+        self.world_resync_requested_at = None;
+        self.rebuild_world_mesh();
+    }
+
+    fn rebuild_world_mesh(&mut self) {
+        if let (Some(gl_window), Some(renderer)) = (self.gl_window.as_ref(), self.renderer.as_mut())
+            && let Err(err) = renderer.replace_world(&gl_window.gl, &self.world)
+        {
+            log::error!("no se pudo reconstruir el mundo: {err}");
+        }
+    }
+
+    /// Pide el mundo completo, con un límite de una petición por segundo para
+    /// que un hueco persistente no genere tráfico infinito.
+    fn request_world_if_due(&mut self) {
+        if self
+            .world_resync_requested_at
+            .is_some_and(|at| at.elapsed() < WORLD_RESYNC_COOLDOWN)
+        {
+            return;
+        }
+        if let Some(net) = &self.net {
+            log::debug!(
+                "hueco de mundo: pido resync con revisión local {}",
+                self.world_revision
+            );
+            net.request_world(self.world_revision);
+            self.world_resync_requested_at = Some(Instant::now());
+        }
+    }
+
+    /// Aplica los `BlockChanged` contiguos de la cola. La revisión es
+    /// idempotente: un paquete viejo o duplicado nunca duplica geometría.
+    fn apply_pending_world_changes(&mut self) {
+        let mut changed = false;
+        loop {
+            let next = self.world_revision.wrapping_add(1);
+            let Some(index) = self
+                .pending_world_changes
+                .iter()
+                .position(|(revision, ..)| *revision == next)
+            else {
+                break;
+            };
+            let (revision, min, max, material) = self.pending_world_changes.remove(index);
+            let size = max - min;
+            let valid = min.is_finite()
+                && max.is_finite()
+                && size.x > 0.0
+                && size.y > 0.0
+                && size.z > 0.0
+                && size.max_element() <= 32.0
+                && min.length_squared() < 512.0 * 512.0;
+            let Some(material) = Material::from_name(&material) else {
+                log::warn!("bloque de mod con material desconocido; pido resync");
+                self.pending_world_changes.clear();
+                self.request_world_if_due();
+                break;
+            };
+            if !valid {
+                log::warn!("bloque de mod inválido; pido resync");
+                self.pending_world_changes.clear();
+                self.request_world_if_due();
+                break;
+            }
+            let duplicate = self
+                .world
+                .blocks
+                .iter()
+                .any(|b| b.min == min && b.max == max && b.material == material);
+            if !duplicate {
+                self.world.blocks.push(Block::new(min, max, material));
+            }
+            self.world_revision = revision;
+            self.world_gap_since = None;
+            changed = true;
+        }
+        if changed {
+            self.rebuild_world_mesh();
+        }
+        // Si sigue habiendo cambios adelantados, el hueco no se ha cerrado:
+        // pedir el mundo completo sin esperar al siguiente snapshot.
+        if !self.pending_world_changes.is_empty() {
+            self.world_gap_since.get_or_insert_with(Instant::now);
+            self.request_world_if_due();
+        }
+    }
+
+    /// Incorpora un fragmento de `WorldState`. Solo sustituye el mundo cuando
+    /// han llegado todos los fragmentos de la misma revisión.
+    fn apply_world_state_chunk(&mut self, chunk: WorldStateChunk) {
+        if !chunk.has_valid_shape() {
+            log::warn!(
+                "WorldState inválido: fragmento {}/{}",
+                chunk.part + 1,
+                chunk.parts
+            );
+            return;
+        }
+        // Una revisión vieja no toca el mundo. La igualdad sí se acepta: el
+        // cliente pide resync precisamente cuando su geometría local ya no es
+        // de fiar, y reaplicar la misma revisión es idempotente.
+        if chunk.revision != self.world_revision && !is_newer(chunk.revision, self.world_revision) {
+            return;
+        }
+        if self
+            .world_state
+            .as_ref()
+            .is_none_or(|state| state.revision != chunk.revision)
+        {
+            let mut accumulator = WorldStateAccumulator::default();
+            accumulator.reset(chunk.revision, chunk.parts);
+            self.world_state = Some(accumulator);
+        }
+        let complete = self
+            .world_state
+            .as_mut()
+            .is_some_and(|state| state.push(chunk));
+        if !complete {
+            return;
+        }
+        let Some(state) = self.world_state.take() else {
+            return;
+        };
+        if state.received != state.parts as usize {
+            return;
+        }
+        let Some(floor) = state.floor else {
+            log::warn!("WorldState completo sin suelo; se descarta");
+            self.request_world_if_due();
+            return;
+        };
+        if !floor.is_valid()
+            || state.holes.len() > 256
+            || state.blocks.len() > 4096
+            || state.parts > WORLD_STATE_MAX_PARTS
+        {
+            log::warn!("WorldState fuera de límites; se descarta");
+            self.request_world_if_due();
+            return;
+        }
+        let mut holes = Vec::with_capacity(state.holes.len());
+        for hole in state.holes {
+            let Some(hole) = hole.to_hole() else {
+                log::warn!("WorldState con hueco inválido; se descarta");
+                self.request_world_if_due();
+                return;
+            };
+            holes.push(hole);
+        }
+        let mut blocks = Vec::with_capacity(state.blocks.len());
+        for block in state.blocks {
+            let Some(block) = block.to_block() else {
+                log::warn!("WorldState con bloque inválido; se descarta");
+                self.request_world_if_due();
+                return;
+            };
+            blocks.push(block);
+        }
+
+        self.world = World {
+            floor: Floor {
+                min: floor.min,
+                max: floor.max,
+                holes,
+            },
+            blocks,
+        };
+        self.world_revision = state.revision;
+        self.pending_world_changes
+            .retain(|(revision, ..)| is_newer(*revision, self.world_revision));
+        self.world_gap_since = None;
+        self.rebuild_world_mesh();
+        log::info!(
+            "mundo resincronizado: revisión {}, {} bloques, {} huecos",
+            state.revision,
+            self.world.blocks.len(),
+            self.world.floor.holes.len()
+        );
+        // Puede haber cambios posteriores ya en cola.
+        self.apply_pending_world_changes();
+    }
+
+    /// Detecta un Welcome nuevo (primera conexión, reconexión o servidor
+    /// reiniciado) y limpia el estado que pertenece a la sesión anterior. Se
+    /// llama antes de procesar eventos para que un `WorldState` de la sesión
+    /// nueva se aplique sobre el mapa base y no sobre los mods viejos.
+    fn sync_net_session(&mut self) {
+        let (my_id, generation, welcome_name) = match &self.net {
+            Some(net) => (net.id(), net.generation(), net.welcome_name()),
             None => {
                 self.net_players.clear();
                 self.remote_players.clear();
@@ -2512,9 +2765,9 @@ impl App {
                 return;
             }
         };
-        let Some(my_id) = my_id else {
+        if my_id.is_none() {
             return;
-        };
+        }
         if generation != self.net_generation {
             // Primera conexión, reconexión o servidor reiniciado: la posición
             // local anterior ya no es válida, aunque el id coincida.
@@ -2522,6 +2775,10 @@ impl App {
             self.net_aligned = false;
             self.remote_poses.clear();
             self.remote_ragdolls.clear();
+            // El mapa base y los bloques de mods pertenecen a la sesión
+            // anterior. El servidor nuevo reenvía su `WorldState` si hace
+            // falta; hasta entonces no se arrastra geometría vieja.
+            self.reset_world();
             if let Some(name) = welcome_name
                 && self.assigned_name.as_deref() != Some(name.as_str())
             {
@@ -2531,9 +2788,39 @@ impl App {
                 self.assigned_name = Some(name);
             }
         }
+    }
+
+    /// Consume el último snapshot: alinea el spawn local una vez y actualiza
+    /// la lista de jugadores remotos. Los snapshots son estado, así que solo
+    /// interesa el más reciente.
+    fn sync_net(&mut self) {
+        let Some(net) = &self.net else {
+            return;
+        };
+        let (snapshot, my_id) = (net.latest_snapshot(), net.id());
+        let Some(my_id) = my_id else {
+            return;
+        };
         let Some(snapshot) = snapshot else {
             return;
         };
+
+        // Revisión del mundo: un snapshot nunca adelanta la revisión local.
+        // Si el servidor va por delante, se espera el BlockChanged contiguo;
+        // un salto mayor o 250 ms sin recibirlo piden un WorldState completo.
+        if is_newer(snapshot.world_revision, self.world_revision) {
+            self.world_gap_since.get_or_insert_with(Instant::now);
+            let jump = snapshot.world_revision.wrapping_sub(self.world_revision);
+            if jump > 1
+                || self
+                    .world_gap_since
+                    .is_some_and(|at| at.elapsed() >= WORLD_CHANGE_GRACE)
+            {
+                self.request_world_if_due();
+            }
+        } else if snapshot.world_revision == self.world_revision {
+            self.world_gap_since = None;
+        }
 
         if let Some(me) = snapshot.players.iter().find(|p| p.id == my_id) {
             let server_dead = me.health <= 0.0;
@@ -2692,9 +2979,9 @@ impl App {
                         self.grenades.push(Grenade::new(id, origin, dir));
                     }
                 }
-                ServerMsg::GrenadeExplode { id, pos } | ServerMsg::GrenadeExplosion { id, pos } => {
-                    // El servidor manda dos variantes del mismo evento por
-                    // compatibilidad. Solo la primera debe encender el flash.
+                ServerMsg::GrenadeExplode { id, pos } => {
+                    // La explosión es idempotente por id: una repetición no
+                    // debe encender dos veces el flash.
                     let first = if let Some(g) = self.grenades.iter_mut().find(|g| g.id == id) {
                         let first = !g.exploded;
                         g.pos = pos;
@@ -2723,30 +3010,26 @@ impl App {
                         self.apply_explosion_impulse(pos, self.dead);
                     }
                 }
-                ServerMsg::BlockChanged { min, max, material } => {
-                    let Some(material) = Material::from_name(&material) else {
-                        log::warn!("bloque de mod con material desconocido: {material}");
-                        continue;
-                    };
-                    // El servidor reenvía los bloques de mods cada pocos
-                    // segundos para recuperar un paquete perdido. El cliente
-                    // ignora el duplicado para no apilar geometría ni
-                    // colisiones idénticas.
-                    let duplicate = self
-                        .world
-                        .blocks
-                        .iter()
-                        .any(|b| b.min == min && b.max == max && b.material == material);
-                    if duplicate {
+                ServerMsg::BlockChanged {
+                    revision,
+                    min,
+                    max,
+                    material,
+                } => {
+                    // Un paquete viejo o duplicado no puede hacer retroceder
+                    // la revisión. Los adelantados esperan en una cola corta.
+                    if !is_newer(revision, self.world_revision) {
                         continue;
                     }
-                    self.world.blocks.push(Block::new(min, max, material));
-                    if let (Some(gl_window), Some(renderer)) =
-                        (self.gl_window.as_ref(), self.renderer.as_mut())
-                        && let Err(err) = renderer.replace_world(&gl_window.gl, &self.world)
-                    {
-                        log::error!("no se pudo reconstruir el mundo: {err}");
+                    if self.pending_world_changes.len() >= WORLD_CHANGE_QUEUE {
+                        self.pending_world_changes.remove(0);
                     }
+                    self.pending_world_changes
+                        .push((revision, min, max, material));
+                    self.apply_pending_world_changes();
+                }
+                ServerMsg::WorldState(chunk) => {
+                    self.apply_world_state_chunk(chunk);
                 }
                 ServerMsg::Teleport { id, pos } => {
                     if Some(id) == my_id && !self.dead {
@@ -2832,16 +3115,28 @@ impl App {
         let pose_k = (dt * 12.0).clamp(0.0, 1.0);
         let anim_k = 1.0 - (-10.0 * dt).exp();
         let body_k = 1.0 - (-12.0 * dt).exp();
+        // La posición y la mirada salen del buffer interpolado a 30 Hz; el
+        // resto de la pose conserva su suavizado para piernas y cuerpo.
+        let interpolated = self.net.as_ref().and_then(|net| net.sample_snapshot());
         for p in &self.remote_players {
-            let speed = Vec3::new(p.vel.x, 0.0, p.vel.z).length();
-            let target_crouch = if p.movement.sneaking() { 1.0 } else { 0.0 };
-            let target_slide = if p.movement.sliding() { 1.0 } else { 0.0 };
+            let animated = interpolated
+                .as_ref()
+                .and_then(|sample| sample.players.iter().find(|player| player.id == p.id));
+            let anim = animated.unwrap_or(p);
+            let speed = Vec3::new(anim.vel.x, 0.0, anim.vel.z).length();
+            let target_crouch = if anim.movement.sneaking() { 1.0 } else { 0.0 };
+            let target_slide = if anim.movement.sliding() { 1.0 } else { 0.0 };
             let target_death = if p.health <= 0.0 { 1.0 } else { 0.0 };
-            let target_walk = remote_walk_target(p);
-            let (target_forward, target_side) = movement_axes(p.move_dir, p.yaw);
+            let target_walk = remote_walk_target(anim);
+            let (target_forward, target_side) = movement_axes(anim.move_dir, anim.yaw);
             if let Some(pose) = self.remote_poses.get_mut(&p.id) {
-                if (p.pos - pose.pos).length() > 6.0 {
-                    // Respawn/teleport: no se interpola a través del mapa.
+                if animated.is_some() {
+                    // `SnapshotBuffer` ya interpola y salta los teleports.
+                    pose.pos = anim.pos;
+                    pose.yaw = anim.yaw;
+                } else if (p.pos - pose.pos).length() > 6.0 {
+                    // Sin buffer (primer snapshot): no se interpola a través
+                    // del mapa en un respawn/teleport.
                     pose.pos = p.pos;
                     pose.yaw = p.yaw;
                     pose.body_yaw = p.yaw;
@@ -2853,13 +3148,13 @@ impl App {
                 pose.move_forward += (target_forward - pose.move_forward) * anim_k;
                 pose.move_side += (target_side - pose.move_side) * anim_k;
                 let body_target =
-                    body_target_yaw(pose.yaw, Vec3::new(p.vel.x, 0.0, p.vel.z), speed);
+                    body_target_yaw(pose.yaw, Vec3::new(anim.vel.x, 0.0, anim.vel.z), speed);
                 pose.body_yaw =
                     wrap_yaw(pose.body_yaw + wrap_yaw(body_target - pose.body_yaw) * body_k);
                 pose.crouch += (target_crouch - pose.crouch) * pose_k;
                 pose.slide += (target_slide - pose.slide) * pose_k;
                 pose.death += (target_death - pose.death) * pose_k;
-                if speed > 0.05 && p.movement.on_ground() {
+                if speed > 0.05 && anim.movement.on_ground() {
                     pose.walk_phase = (pose.walk_phase + speed * dt * 1.9) % std::f32::consts::TAU;
                 }
             }
@@ -3379,8 +3674,22 @@ impl App {
         self.voice
             .set_listener(self.player.eye_position(), self.camera.yaw);
         let remote_ids: Vec<u32> = self.remote_players.iter().map(|p| p.id).collect();
-        for p in &self.remote_players {
-            self.voice.update_speaker(p.id, p.pos, p.health > 0.0);
+        // La voz usa la pose renderizada (interpolada), no la posición del
+        // último snapshot, para no adelantarse al modelo.
+        let speakers: Vec<(u32, Vec3, bool)> = self
+            .remote_players
+            .iter()
+            .map(|p| {
+                let pos = self
+                    .remote_poses
+                    .get(&p.id)
+                    .map(|pose| pose.pos)
+                    .unwrap_or(p.pos);
+                (p.id, pos, p.health > 0.0)
+            })
+            .collect();
+        for (id, pos, alive) in speakers {
+            self.voice.update_speaker(id, pos, alive);
         }
         self.voice.retain_speakers(&remote_ids);
         if let Some(net) = &self.net {
@@ -3403,7 +3712,11 @@ impl App {
         // pausa o muerte se manda una intención neutra: el servidor sigue
         // simulando y, si no, el jugador continuaría andando con la última
         // entrada recibida mientras el cliente está quieto.
-        if let Some(net) = &self.net {
+        // Un input por tick de simulación, no por frame de render: en un
+        // monitor de 144 Hz se repetiría la misma intención sin necesidad.
+        if info.steps > 0
+            && let Some(net) = &self.net
+        {
             let cmd = if self.app_state == AppState::Playing && !self.dead {
                 input
             } else {
@@ -3415,6 +3728,12 @@ impl App {
             };
             net.send_input(&cmd);
         }
+        // La generación se detecta antes de aplicar eventos de red: si el
+        // servidor reinició, el mundo base se limpia y los `WorldState` que
+        // vienen en la misma tanda se aplican sobre el mapa vacío. Los
+        // eventos van antes que el snapshot para que un `BlockChanged` ya
+        // recibido cierre el hueco antes de pedir una resync completa.
+        self.sync_net_session();
         self.handle_net_events();
         self.sync_net();
         self.smooth_remotes(frame_dt);
@@ -4314,6 +4633,37 @@ impl ApplicationHandler for App {
 mod tests {
     use super::*;
     use sf_common::tuning::MELEE_RANGE;
+
+    #[test]
+    fn el_acumulador_de_mundo_espera_todos_los_fragmentos() {
+        let floor = NetFloor {
+            min: Vec2::new(-10.0, -10.0),
+            max: Vec2::new(10.0, 10.0),
+        };
+        let chunk = |part, parts, floor| WorldStateChunk {
+            revision: 3,
+            part,
+            parts,
+            floor,
+            holes: Vec::new(),
+            blocks: vec![NetBlock {
+                min: Vec3::new(0.0, 0.0, 0.0),
+                max: Vec3::new(1.0, 1.0, 1.0),
+                material: "stone".into(),
+            }],
+        };
+        let mut accumulator = WorldStateAccumulator::default();
+        assert!(!accumulator.push(chunk(1, 2, None)));
+        assert!(
+            !accumulator.push(chunk(1, 2, None)),
+            "un duplicado no cuenta"
+        );
+        assert_eq!(accumulator.received, 1);
+        assert!(accumulator.push(chunk(0, 2, Some(floor))));
+        assert_eq!(accumulator.received, 2);
+        assert!(accumulator.floor.is_some());
+        assert_eq!(accumulator.blocks.len(), 2);
+    }
 
     /// La cámara al hombro está a la derecha del ojo. Un rayo que sale de la
     /// cámara y pasa por el centro de la pantalla no sale del ojo: hay que

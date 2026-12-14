@@ -6,7 +6,10 @@ use crate::session::{
 use glam::Vec3;
 use sf_common::chat::{ChatCommand, ChatLine, ServerAction, parse_command, sanitize_chat};
 use sf_common::combat::{HitZone, closest_zone, melee_damage, raycast_player};
-use sf_common::consts::{PROTOCOL_VERSION, TICK_HZ};
+use sf_common::consts::{
+    PROTOCOL_VERSION, SNAPSHOT_EVERY_TICKS, TICK_HZ, WORLD_STATE_MAX_BYTES,
+    WORLD_STATE_TARGET_BYTES,
+};
 use sf_common::grenade::Grenade;
 use sf_common::lua::{LuaModMeta, ModAction, ModHost, ModRuntime, ModState};
 use sf_common::math::look_dir;
@@ -15,7 +18,8 @@ use sf_common::physics::MovementFlags;
 use sf_common::physics::input::InputCommand;
 use sf_common::physics::player::resolve_player_contacts;
 use sf_common::protocol::{
-    ClientMsg, DeathInfo, PlayerState as NetPlayerState, ServerMsg, Snapshot, Team,
+    ClientMsg, DeathInfo, NetBlock, NetFloor, NetHole, PlayerState as NetPlayerState, ServerMsg,
+    Snapshot, Team, WorldStateChunk,
 };
 use sf_common::script::ScriptLog;
 use sf_common::tick::{FixedStepper, StepInfo};
@@ -42,11 +46,6 @@ const MAX_GRENADES: usize = 64;
 /// Tope de paquetes procesados por frame. Si se supera, el resto espera al
 /// siguiente: un flood no puede impedir que avance la simulación.
 const MAX_EVENTS_PER_FRAME: usize = 512;
-
-/// Cada cuánto se reenvían los bloques de mods a todos los clientes. Es una
-/// mitigación de v5 para un `BlockChanged` perdido; la revisión formal del
-/// mundo llega en v6.
-const WORLD_SYNC_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Dirección de mira autoritativa del jugador. El cliente puede mentir en
 /// `dir`, pero no en el yaw/pitch que el servidor ya usa para el movimiento.
@@ -217,7 +216,7 @@ fn apply_mod_actions(
     socket: &UdpSocket,
     sessions: &mut SessionTable,
     world: &mut World,
-    mod_blocks: &mut Vec<Block>,
+    world_revision: &mut u32,
     mod_name: &str,
     actions: Vec<ModAction>,
     owner: u32,
@@ -250,11 +249,14 @@ fn apply_mod_actions(
                 }
                 let block = Block::new(min, max, material);
                 world.blocks.push(block);
-                mod_blocks.push(block);
+                // Una revisión por cada cambio aceptado. El evento y el
+                // snapshot comparten la misma numeración.
+                *world_revision = world_revision.wrapping_add(1);
                 broadcast(
                     socket,
                     sessions,
                     &ServerMsg::BlockChanged {
+                        revision: *world_revision,
                         min,
                         max,
                         material: material.name().to_string(),
@@ -276,6 +278,113 @@ fn apply_mod_actions(
     }
 }
 
+/// Serializa un fragmento tal como viajará dentro de `ServerMsg`.
+fn chunk_wire_len(chunk: &WorldStateChunk) -> usize {
+    postcard::to_allocvec(&ServerMsg::WorldState(chunk.clone()))
+        .map(|bytes| bytes.len())
+        .unwrap_or(usize::MAX)
+}
+
+/// Reparte el mundo completo en fragmentos que quepan en un datagrama. El
+/// suelo (y los primeros huecos/bloques) van en el fragmento 0; nunca se parte
+/// una entrada entre dos fragmentos.
+fn build_world_state_chunks(world: &World, revision: u32) -> Vec<WorldStateChunk> {
+    let floor = NetFloor {
+        min: world.floor.min,
+        max: world.floor.max,
+    };
+    let holes: Vec<NetHole> = world
+        .floor
+        .holes
+        .iter()
+        .map(|hole| NetHole {
+            min: hole.min,
+            max: hole.max,
+        })
+        .collect();
+    let blocks: Vec<NetBlock> = world.blocks.iter().map(NetBlock::from).collect();
+
+    let mut chunks: Vec<WorldStateChunk> = Vec::new();
+    let mut current = WorldStateChunk {
+        revision,
+        part: 0,
+        parts: 1,
+        floor: Some(floor),
+        holes: Vec::new(),
+        blocks: Vec::new(),
+    };
+
+    for hole in holes {
+        let mut candidate = current.clone();
+        candidate.holes.push(hole);
+        let has_entries = !current.holes.is_empty() || !current.blocks.is_empty();
+        if chunk_wire_len(&candidate) > WORLD_STATE_TARGET_BYTES && has_entries {
+            chunks.push(std::mem::replace(
+                &mut current,
+                WorldStateChunk {
+                    revision,
+                    part: 0,
+                    parts: 1,
+                    floor: None,
+                    holes: Vec::new(),
+                    blocks: Vec::new(),
+                },
+            ));
+            current.holes.push(hole);
+        } else {
+            current = candidate;
+        }
+    }
+
+    for block in blocks {
+        let mut candidate = current.clone();
+        candidate.blocks.push(block.clone());
+        let has_entries = !current.holes.is_empty() || !current.blocks.is_empty();
+        if chunk_wire_len(&candidate) > WORLD_STATE_TARGET_BYTES && has_entries {
+            chunks.push(std::mem::replace(
+                &mut current,
+                WorldStateChunk {
+                    revision,
+                    part: 0,
+                    parts: 1,
+                    floor: None,
+                    holes: Vec::new(),
+                    blocks: Vec::new(),
+                },
+            ));
+            current.blocks.push(block);
+        } else {
+            current = candidate;
+        }
+    }
+    chunks.push(current);
+
+    let parts = chunks.len() as u16;
+    for (index, chunk) in chunks.iter_mut().enumerate() {
+        chunk.part = index as u16;
+        chunk.parts = parts;
+    }
+    for chunk in &chunks {
+        let len = chunk_wire_len(chunk);
+        if len > WORLD_STATE_MAX_BYTES {
+            log::warn!(
+                "WorldState: fragmento {}/{} de {} bytes supera el tope del datagrama",
+                chunk.part + 1,
+                chunk.parts,
+                len
+            );
+        }
+    }
+    chunks
+}
+
+/// Envía el mundo completo a un cliente concreto, troceado para UDP.
+fn send_world_state(socket: &UdpSocket, addr: SocketAddr, world: &World, world_revision: u32) {
+    for chunk in build_world_state_chunks(world, world_revision) {
+        send_msg(socket, addr, &ServerMsg::WorldState(chunk));
+    }
+}
+
 pub fn run(
     bind_addr: SocketAddr,
     name: String,
@@ -292,9 +401,10 @@ pub fn run(
         }
     };
     let mut world = World::test_map();
-    // Bloques añadidos por mods. Se reenvían a cada cliente nuevo y, cada
-    // `WORLD_SYNC_INTERVAL`, a todos para recuperar un `BlockChanged` perdido.
-    let mut mod_blocks: Vec<Block> = Vec::new();
+    // Revisión autoritativa del mundo. Sube una vez por cada `SetBlock`
+    // aceptado; los clientes aplican los cambios contiguos y piden un
+    // `WorldState` completo si detectan un hueco.
+    let mut world_revision: u32 = 0;
     let teams = mode.eq_ignore_ascii_case("teams");
     if dedicated {
         log::info!("modo dedicado: el servidor sigue activo al salir cualquier jugador");
@@ -306,9 +416,6 @@ pub fn run(
     // crear sesiones en bucle ni inundar el servidor.
     let mut hello_buckets: HashMap<IpAddr, TokenBucket> = HashMap::new();
     let mut last_hello_prune = Instant::now();
-    let mut last_world_sync = Instant::now()
-        .checked_sub(WORLD_SYNC_INTERVAL)
-        .unwrap_or_else(Instant::now);
     // En host & play el primer jugador conectado es el host y el único que
     // puede reiniciar o apagar el servidor. Si se va, el servidor se apaga.
     // En dedicado no hay host de partida: el proceso se gestiona por consola.
@@ -353,7 +460,7 @@ pub fn run(
             &handle.socket,
             &mut sessions,
             &mut world,
-            &mut mod_blocks,
+            &mut world_revision,
             &name,
             actions,
             0,
@@ -363,6 +470,8 @@ pub fn run(
     let mut stepper = FixedStepper::new(TICK_HZ, 5);
     let mut last = Instant::now();
     let mut tick: u64 = 0;
+    let mut last_snapshot_tick: u64 = 0;
+    let mut snapshot_seq: u32 = 0;
     let mut last_broadcast = Instant::now() - Duration::from_secs(10);
     log::info!("servidor UDP escuchando en {bind_addr}");
     loop {
@@ -387,7 +496,11 @@ pub fn run(
             };
             match ev {
                 NetEvent::Packet { from, msg } => match msg {
-                    ClientMsg::Hello { name, version } => {
+                    ClientMsg::Hello {
+                        name,
+                        version,
+                        session: client_session,
+                    } => {
                         let bucket = hello_buckets
                             .entry(from.ip())
                             .or_insert_with(|| TokenBucket::new(HELLO_RATE_PER_SEC, HELLO_BURST));
@@ -413,6 +526,9 @@ pub fn run(
                             continue;
                         }
                         let (id, is_new) = sessions.get_or_create(from, &world);
+                        // Un puerto UDP reutilizado por otro proceso llega con
+                        // otra instancia: la secuencia de inputs empieza de cero.
+                        let session_changed = sessions.set_client_session(from, client_session);
                         // Solo el servidor decide el nombre final: sanea el que
                         // llega y resuelve duplicados contra las sesiones vivas.
                         let assigned = if is_new {
@@ -434,20 +550,12 @@ pub fn run(
                             id,
                             tick,
                             name: assigned.clone(),
+                            world_revision,
                         };
                         send_msg(&handle.socket, from, &welcome);
-                        if is_new {
-                            let team = sessions.assign_team(from, teams);
-                            for block in &mod_blocks {
-                                send_msg(
-                                    &handle.socket,
-                                    from,
-                                    &ServerMsg::BlockChanged {
-                                        min: block.min,
-                                        max: block.max,
-                                        material: block.material.name().to_string(),
-                                    },
-                                );
+                        if is_new || session_changed {
+                            if world_revision > 0 {
+                                send_world_state(&handle.socket, from, &world, world_revision);
                             }
                             for log in &pending_script_logs {
                                 send_msg(
@@ -456,6 +564,9 @@ pub fn run(
                                     &ServerMsg::ScriptLog { log: log.clone() },
                                 );
                             }
+                        }
+                        if is_new {
+                            let team = sessions.assign_team(from, teams);
                             let joined = ServerMsg::PlayerJoined {
                                 id,
                                 name: assigned.clone(),
@@ -475,16 +586,22 @@ pub fn run(
                             log::info!("jugador {id} conectado desde {from}");
                         }
                     }
-                    ClientMsg::Input(cmd) => {
+                    ClientMsg::Input { seq, command } => {
                         let now = Instant::now();
                         sessions.touch(from);
                         let Some(session) = sessions.sessions.get_mut(&from) else {
                             continue;
                         };
+                        // Los duplicados y paquetes viejos se descartan antes
+                        // de consumir el rate limit: repetir un input no debe
+                        // gastar fichas ni pisar la intención más reciente.
+                        if !session.input_is_newer(seq) {
+                            continue;
+                        }
                         if !session.input_bucket.try_consume(now) {
                             continue;
                         }
-                        session.input = cmd.sanitized();
+                        session.accept_input(seq, &command);
                     }
                     ClientMsg::Ping { t } => {
                         let now = Instant::now();
@@ -507,6 +624,21 @@ pub fn run(
                             continue;
                         }
                         session.ping_ms = u32::from(ping_ms.min(999));
+                    }
+                    ClientMsg::RequestWorld { known_revision } => {
+                        let now = Instant::now();
+                        sessions.touch(from);
+                        let Some(session) = sessions.sessions.get_mut(&from) else {
+                            continue;
+                        };
+                        if !session.aux_bucket.try_consume(now) {
+                            continue;
+                        }
+                        log::debug!(
+                            "jugador {} pide resync del mundo (revisión conocida {known_revision}, actual {world_revision})",
+                            session.id
+                        );
+                        send_world_state(&handle.socket, from, &world, world_revision);
                     }
                     ClientMsg::Chat { text } => {
                         let now = Instant::now();
@@ -838,7 +970,7 @@ pub fn run(
                             broadcast(&handle.socket, &sessions, &hit);
                         }
                     }
-                    ClientMsg::ThrowGrenade { .. } | ClientMsg::GrenadeThrow { .. } => {
+                    ClientMsg::ThrowGrenade { .. } => {
                         sessions.touch(from);
                         let Some(thrower) = sessions.sessions.get_mut(&from) else {
                             continue;
@@ -1007,10 +1139,11 @@ pub fn run(
                 }
             }
             for (id, pos) in exploded {
-                let msg = ServerMsg::GrenadeExplode { id, pos };
-                broadcast(&handle.socket, &sessions, &msg);
-                let msg2 = ServerMsg::GrenadeExplosion { id, pos };
-                broadcast(&handle.socket, &sessions, &msg2);
+                broadcast(
+                    &handle.socket,
+                    &sessions,
+                    &ServerMsg::GrenadeExplode { id, pos },
+                );
             }
             grenades.retain(|(g, _, _)| !g.exploded);
 
@@ -1034,7 +1167,7 @@ pub fn run(
                         &handle.socket,
                         &mut sessions,
                         &mut world,
-                        &mut mod_blocks,
+                        &mut world_revision,
                         &name,
                         actions,
                         state.id,
@@ -1057,27 +1190,15 @@ pub fn run(
             }
         }
 
-        // Un solo snapshot por frame, después de todos los ticks de catch-up.
-        // Antes se enviaba dentro del bucle: un frame lento producía hasta 5
-        // snapshots y el cliente podía recibirlos desordenados.
-        if info.steps > 0 {
-            // Mitigación v5 de un `BlockChanged` perdido: los bloques de mods
-            // se reenvían periódicamente. El cliente los deduplica.
-            if !mod_blocks.is_empty() && last_world_sync.elapsed() >= WORLD_SYNC_INTERVAL {
-                last_world_sync = Instant::now();
-                for block in &mod_blocks {
-                    broadcast(
-                        &handle.socket,
-                        &sessions,
-                        &ServerMsg::BlockChanged {
-                            min: block.min,
-                            max: block.max,
-                            material: block.material.name().to_string(),
-                        },
-                    );
-                }
-            }
-
+        // Un solo snapshot por frame, después de todos los ticks de catch-up,
+        // y solo cada `SNAPSHOT_EVERY_TICKS` ticks (30 Hz). El `seq` es global;
+        // cada cliente recibe además su propio `acked_input`.
+        if info.steps > 0
+            && tick - last_snapshot_tick >= SNAPSHOT_EVERY_TICKS
+            && !sessions.sessions.is_empty()
+        {
+            last_snapshot_tick = tick;
+            snapshot_seq = snapshot_seq.wrapping_add(1);
             let players: Vec<NetPlayerState> = sessions
                 .sessions
                 .values()
@@ -1110,12 +1231,17 @@ pub fn run(
                     }
                 })
                 .collect();
-            let snap = ServerMsg::Snapshot(Snapshot {
-                tick,
-                server_time: tick as f64 / TICK_HZ as f64,
-                players,
-            });
-            broadcast(&handle.socket, &sessions, &snap);
+            for (addr, session) in &sessions.sessions {
+                let snapshot = Snapshot {
+                    seq: snapshot_seq,
+                    tick,
+                    server_time: tick as f64 / TICK_HZ as f64,
+                    acked_input: session.input_seq.unwrap_or(0),
+                    world_revision,
+                    players: players.clone(),
+                };
+                send_msg(&handle.socket, *addr, &ServerMsg::Snapshot(snapshot));
+            }
         }
 
         // broadcast de descubrimiento LAN cada 2s
@@ -1169,6 +1295,37 @@ mod tests {
             ..Default::default()
         });
         assert!(left.x < -0.999, "yaw 90 debe mirar a -X: {left:?}");
+    }
+
+    #[test]
+    fn el_world_state_se_trocea_sin_superar_el_datagrama() {
+        let mut world = World::test_map();
+        // Suficientes bloques para forzar varios fragmentos.
+        for index in 0..900 {
+            let x = (index % 30) as f32;
+            let z = (index / 30) as f32;
+            world.blocks.push(Block::new(
+                Vec3::new(x, 1.0, z),
+                Vec3::new(x + 0.5, 1.5, z + 0.5),
+                Material::Stone,
+            ));
+        }
+        let chunks = build_world_state_chunks(&world, 7);
+        assert!(chunks.len() > 1, "debe haber varios fragmentos");
+        assert!(chunks[0].floor.is_some(), "el suelo va en el fragmento 0");
+        assert!(
+            chunks.iter().all(|c| c.has_valid_shape()),
+            "todos los fragmentos deben tener forma válida"
+        );
+        let blocks: usize = chunks.iter().map(|c| c.blocks.len()).sum();
+        assert_eq!(blocks, world.blocks.len(), "no se pierde ningún bloque");
+        for chunk in &chunks {
+            let len = chunk_wire_len(chunk);
+            assert!(
+                len <= WORLD_STATE_MAX_BYTES,
+                "fragmento de {len} bytes supera el tope"
+            );
+        }
     }
 
     #[test]

@@ -24,18 +24,16 @@ abierto a OpenGL ES 2.0 / Android.
 | **Combate por zonas** (cabeza/torso/brazos/piernas, cooldown y ragdoll visual) | ✅ |
 | **TDM y servidor dedicado** (equipos equilibrados, sin fuego amigo, `--dedicated`) | ✅ |
 | **Mods Lua puros** (manifiesto `mod.lua`, texturas por clave, `SF_MODS_DIR`) | ✅ |
+| **Netcode v6** (inputs con `seq`/ack, snapshots a 30 Hz, interpolación, revisión y resync del mundo) | ✅ |
 
 ## Próximo bloque
 
-Diseño ya redactado, todavía **sin implementar**:
+El netcode v6 ya está implementado y activo; se conserva su
+[documento de diseño](docs/v6-red.md) como referencia. Lo siguiente es el
+bloque Android, todavía **sin implementar**:
 
-- [Netcode v6](docs/v6-red.md): inputs con `seq`/ack, snapshots a 30 Hz con
-  interpolación, revisión del mundo y resincronización por `WorldState`.
 - [Android](docs/android.md): spike con `NativeActivity`, ciclo de vida,
   OpenGL ES 2.0, assets y rutas internas.
-
-El bloque PC actual sigue en el protocolo v5. Estos documentos describen el
-siguiente salto y no cambian el comportamiento del código actual.
 
 ## Requisitos
 
@@ -211,7 +209,7 @@ equipos equilibrados al entrar (los que ya están conservan su equipo). El
 fuego amigo está desactivado en melee y explosiones; el lanzador de una
 granada sí puede dañarse a sí mismo. La tabla de `Tab` suma las bajas y
 muertes del snapshot para mostrar el marcador de cada equipo, sin mensajes
-nuevos en el protocolo v5.
+nuevos en el protocolo.
 
 ## Texto enriquecido
 
@@ -520,10 +518,9 @@ Cliente y servidor buscan los mods en este orden: la carpeta indicada por
 `SF_MODS_DIR` (si existe), `mods/` junto al ejecutable y `mods/` en el
 directorio de trabajo. El servidor ejecuta solo los mods que declaran
 `server = true`; los de solo cliente se ignoran sin error. Los cambios
-autoritativos de `sf.world.set_block` se reenvían a cada cliente al conectar y
-se repiten periódicamente para recuperar paquetes perdidos. El diseño de v6
-sustituye ese reenvío por una revisión del mundo y una resincronización
-explícita ([Netcode v6](docs/v6-red.md)).
+autoritativos de `sf.world.set_block` llevan una revisión: los clientes
+aplican los cambios contiguos y, si pierden uno, piden una resincronización
+completa del mundo ([Netcode v6](docs/v6-red.md)).
 
 ### Empaquetado para distribución
 

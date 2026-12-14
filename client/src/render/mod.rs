@@ -3797,7 +3797,7 @@ void main() {
 
         if let Some(((red_kills, red_deaths), (blue_kills, blue_deaths))) = team_summary {
             // Marcador de equipos calculado en el cliente sumando las bajas y
-            // muertes del snapshot. No requiere mensajes nuevos en v5.
+            // muertes del snapshot. No requiere mensajes adicionales.
             let gap = 16.0 * px;
             let max_w = (panel_w - 28.0 * px - gap) * 0.5;
             let red_text = format!("Rojo  {red_kills}/{red_deaths}");

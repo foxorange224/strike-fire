@@ -14,7 +14,7 @@ use sf_common::chat::ServerAction;
 use sf_common::consts::PROTOCOL_VERSION;
 use sf_common::physics::InputCommand;
 use sf_common::physics::movement::MovementFlags;
-use sf_common::protocol::{ClientMsg, PlayerState, ServerMsg, Snapshot, Team};
+use sf_common::protocol::{ClientMsg, PlayerState, ServerMsg, Snapshot, Team, WorldStateChunk};
 
 struct ServerGuard(Child);
 
@@ -47,13 +47,18 @@ impl Drop for ServerGuard {
 struct Probe {
     port: u16,
     sock: UdpSocket,
+    session: u64,
+    next_input_seq: u32,
     id: Option<u32>,
     latest: Option<Snapshot>,
+    welcome_revision: u32,
+    snapshot_count: u32,
     spawn_events: u32,
     explosion_events: u32,
     swings: u32,
     shutdown: bool,
-    block_changes: Vec<(Vec3, String)>,
+    block_changes: Vec<(u32, Vec3, String)>,
+    world_chunks: Vec<WorldStateChunk>,
     chats: Vec<String>,
 }
 
@@ -61,16 +66,22 @@ impl Probe {
     fn new(port: u16) -> Self {
         let sock = UdpSocket::bind("127.0.0.1:0").expect("bind cliente");
         sock.set_nonblocking(true).unwrap();
+        let local_port = sock.local_addr().map(|addr| addr.port()).unwrap_or(0);
         Self {
             port,
             sock,
+            session: u64::from(local_port) + 1,
+            next_input_seq: 0,
             id: None,
             latest: None,
+            welcome_revision: 0,
+            snapshot_count: 0,
             spawn_events: 0,
             explosion_events: 0,
             swings: 0,
             shutdown: false,
             block_changes: Vec::new(),
+            world_chunks: Vec::new(),
             chats: Vec::new(),
         }
     }
@@ -84,21 +95,41 @@ impl Probe {
         self.sock.send_to(&bytes, self.addr()).unwrap();
     }
 
+    /// Manda un input con la siguiente secuencia, como el cliente real.
+    fn send_input(&mut self, command: InputCommand) {
+        self.next_input_seq = self.next_input_seq.wrapping_add(1);
+        self.send(&ClientMsg::Input {
+            seq: self.next_input_seq,
+            command,
+        });
+    }
+
     fn pump(&mut self) {
         let mut buf = [0u8; 65535];
         loop {
             match self.sock.recv_from(&mut buf) {
                 Ok((n, _)) => match postcard::from_bytes::<ServerMsg>(&buf[..n]) {
-                    Ok(ServerMsg::Welcome { id, .. }) => self.id = Some(id),
-                    Ok(ServerMsg::Snapshot(s)) => self.latest = Some(s),
+                    Ok(ServerMsg::Welcome {
+                        id, world_revision, ..
+                    }) => {
+                        self.id = Some(id);
+                        self.welcome_revision = world_revision;
+                    }
+                    Ok(ServerMsg::Snapshot(s)) => {
+                        self.latest = Some(s);
+                        self.snapshot_count += 1;
+                    }
                     Ok(ServerMsg::GrenadeSpawn { .. }) => self.spawn_events += 1,
-                    Ok(ServerMsg::GrenadeExplode { .. })
-                    | Ok(ServerMsg::GrenadeExplosion { .. }) => self.explosion_events += 1,
+                    Ok(ServerMsg::GrenadeExplode { .. }) => self.explosion_events += 1,
                     Ok(ServerMsg::MeleeSwing { .. }) => self.swings += 1,
                     Ok(ServerMsg::ServerShutdown { .. }) => self.shutdown = true,
-                    Ok(ServerMsg::BlockChanged { min, material, .. }) => {
-                        self.block_changes.push((min, material))
-                    }
+                    Ok(ServerMsg::BlockChanged {
+                        revision,
+                        min,
+                        material,
+                        ..
+                    }) => self.block_changes.push((revision, min, material)),
+                    Ok(ServerMsg::WorldState(chunk)) => self.world_chunks.push(chunk),
                     Ok(ServerMsg::Chat { line }) => self.chats.push(line.text),
                     _ => {}
                 },
@@ -112,6 +143,7 @@ impl Probe {
         let hello = ClientMsg::Hello {
             name: "probe".into(),
             version: PROTOCOL_VERSION,
+            session: self.session,
         };
         let deadline = Instant::now() + Duration::from_secs(2);
         while Instant::now() < deadline {
@@ -143,10 +175,10 @@ impl Probe {
     }
 }
 
-fn keepalive(a: &Probe, b: &Probe) {
+fn keepalive(a: &mut Probe, b: &mut Probe) {
     let neutral = InputCommand::default();
-    a.send(&ClientMsg::Input(neutral));
-    b.send(&ClientMsg::Input(neutral));
+    a.send_input(neutral);
+    b.send_input(neutral);
 }
 
 fn pump_both(a: &mut Probe, b: &mut Probe) {
@@ -176,11 +208,11 @@ fn wait_until(
     false
 }
 
-fn keepalive3(a: &Probe, b: &Probe, c: &Probe) {
+fn keepalive3(a: &mut Probe, b: &mut Probe, c: &mut Probe) {
     let neutral = InputCommand::default();
-    a.send(&ClientMsg::Input(neutral));
-    b.send(&ClientMsg::Input(neutral));
-    c.send(&ClientMsg::Input(neutral));
+    a.send_input(neutral);
+    b.send_input(neutral);
+    c.send_input(neutral);
 }
 
 fn pump3(a: &mut Probe, b: &mut Probe, c: &mut Probe) {
@@ -253,10 +285,10 @@ fn aim_input(a: &Probe, b: &Probe) -> InputCommand {
     }
 }
 
-fn melee(a: &Probe, b: &Probe) {
+fn melee(a: &mut Probe, b: &Probe) {
     // El servidor solo acepta la dirección que coincide con su input. Se manda
     // primero la mirada y se deja un frame para que la procese.
-    a.send(&ClientMsg::Input(aim_input(a, b)));
+    a.send_input(aim_input(a, b));
     std::thread::sleep(Duration::from_millis(15));
     // Origen y dirección absurdos a propósito: el servidor debe ignorarlos.
     a.send(&ClientMsg::MeleeAttack {
@@ -301,7 +333,7 @@ fn mecanicas_autoritativas_por_udp() {
     let spawn_b = b.me().pos;
 
     // 1) El origen del cliente se ignora, el golpe hace 10 y empuja ~1 bloque.
-    melee(&a, &b);
+    melee(&mut a, &b);
     assert!(
         wait_until(&mut a, &mut b, Duration::from_millis(700), |_, b| {
             (b.health() - 90.0).abs() < 0.01
@@ -327,7 +359,7 @@ fn mecanicas_autoritativas_por_udp() {
     assert!(b.swings > 0, "el ataque no se replicó a los demás clientes");
 
     // 2) Ráfaga inmediata: el cooldown del servidor la descarta.
-    melee(&a, &b);
+    melee(&mut a, &b);
     std::thread::sleep(Duration::from_millis(120));
     pump_both(&mut a, &mut b);
     assert!(
@@ -348,18 +380,18 @@ fn mecanicas_autoritativas_por_udp() {
             airborne = true;
             break;
         }
-        a.send(&ClientMsg::Input(InputCommand {
+        a.send_input(InputCommand {
             jump: true,
             ..Default::default()
-        }));
+        });
         std::thread::sleep(Duration::from_millis(10));
     }
     assert!(
         airborne,
         "A no llegó a estar en el aire para probar el golpe en salto"
     );
-    melee(&a, &b);
-    a.send(&ClientMsg::Input(InputCommand::default()));
+    melee(&mut a, &b);
+    a.send_input(InputCommand::default());
     assert!(
         wait_until(&mut a, &mut b, Duration::from_millis(700), |_, b| {
             (b.health() - 70.0).abs() < 0.01
@@ -398,10 +430,10 @@ fn mecanicas_autoritativas_por_udp() {
     // servidor usara el paquete, la granada no caería donde se espera.
     let before_a = a.health();
     let before_b = b.health();
-    a.send(&ClientMsg::Input(InputCommand {
+    a.send_input(InputCommand {
         pitch: -90.0,
         ..Default::default()
-    }));
+    });
     std::thread::sleep(Duration::from_millis(15));
     a.send(&ClientMsg::ThrowGrenade {
         origin: Vec3::splat(-9999.0),
@@ -418,13 +450,13 @@ fn mecanicas_autoritativas_por_udp() {
         b.health()
     );
     assert!(
-        a.spawn_events > 0 && a.explosion_events >= 2,
+        a.spawn_events > 0 && a.explosion_events >= 1,
         "faltan eventos de granada para A: spawn={} expl={}",
         a.spawn_events,
         a.explosion_events
     );
     assert!(
-        b.spawn_events > 0 && b.explosion_events >= 2,
+        b.spawn_events > 0 && b.explosion_events >= 1,
         "faltan eventos de granada para B: spawn={} expl={}",
         b.spawn_events,
         b.explosion_events
@@ -501,7 +533,7 @@ fn equipos_equilibrados_y_sin_fuego_amigo() {
 
     // Melee contra un enemigo: sigue haciendo daño normal.
     let before_b = b.health();
-    melee(&a, &b);
+    melee(&mut a, &b);
     assert!(
         wait_until3(
             &mut a,
@@ -520,7 +552,7 @@ fn equipos_equilibrados_y_sin_fuego_amigo() {
     // cadencia y la prueba mida de verdad el filtro de equipo.
     std::thread::sleep(Duration::from_millis(400));
     let before_c = c.health();
-    melee(&a, &c);
+    melee(&mut a, &c);
     std::thread::sleep(Duration::from_millis(400));
     pump3(&mut a, &mut b, &mut c);
     assert!(
@@ -535,10 +567,10 @@ fn equipos_equilibrados_y_sin_fuego_amigo() {
 
     // Granada a los pies de A: debe dañarse a sí mismo y al enemigo B, pero
     // dejar intacto al compañero C.
-    a.send(&ClientMsg::Input(InputCommand {
+    a.send_input(InputCommand {
         pitch: -90.0,
         ..Default::default()
-    }));
+    });
     std::thread::sleep(Duration::from_millis(15));
     a.send(&ClientMsg::ThrowGrenade {
         origin: Vec3::splat(-9999.0),
@@ -605,7 +637,7 @@ fn el_servidor_dedicado_sigue_tras_irse_el_host() {
     let deadline = Instant::now() + Duration::from_secs(2);
     let mut advanced = false;
     while Instant::now() < deadline {
-        b.send(&ClientMsg::Input(InputCommand::default()));
+        b.send_input(InputCommand::default());
         b.pump();
         if b.latest
             .as_ref()
@@ -656,6 +688,101 @@ fn host_and_play_se_apaga_al_irse_el_host() {
 }
 
 #[test]
+fn snapshots_a_treinta_hz_y_el_ack_avanza() {
+    let port = 28400 + (std::process::id() % 80) as u16;
+    let _guard = spawn_server(port, &["--dedicated"]);
+    let mut a = Probe::new(port);
+    let mut b = Probe::new(port);
+    a.handshake();
+    b.handshake();
+    assert!(
+        wait_until(&mut a, &mut b, Duration::from_secs(2), |a, b| {
+            a.latest.as_ref().is_some_and(|s| s.players.len() >= 2)
+                && b.latest.as_ref().is_some_and(|s| s.players.len() >= 2)
+        }),
+        "los dos jugadores no aparecen en los snapshots"
+    );
+
+    let start_count = a.snapshot_count;
+    let start = Instant::now();
+    let mut last_input = start - Duration::from_millis(20);
+    while start.elapsed() < Duration::from_secs(1) {
+        if last_input.elapsed() >= Duration::from_millis(10) {
+            a.send_input(InputCommand::default());
+            b.send_input(InputCommand::default());
+            last_input = Instant::now();
+        }
+        a.pump();
+        b.pump();
+        std::thread::sleep(Duration::from_millis(3));
+    }
+    let received = a.snapshot_count - start_count;
+    assert!(
+        (27..=33).contains(&received),
+        "snapshots en 1 s: {received} (se esperaban ~30)"
+    );
+    let snapshot = a.latest.as_ref().expect("snapshot final");
+    assert!(snapshot.acked_input > 0, "el ack no avanzó");
+    assert!(
+        snapshot.acked_input <= a.next_input_seq,
+        "ack {} por delante de {} inputs enviados",
+        snapshot.acked_input,
+        a.next_input_seq
+    );
+}
+
+#[test]
+fn el_cliente_puede_pedir_el_mundo_completo() {
+    let port = 28500 + (std::process::id() % 80) as u16;
+    let _guard = spawn_server(port, &["--dedicated"]);
+    let mut a = Probe::new(port);
+    a.handshake();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline && a.latest.is_none() {
+        a.pump();
+        a.send_input(InputCommand::default());
+        std::thread::sleep(Duration::from_millis(8));
+    }
+    assert!(a.latest.is_some(), "el cliente no recibió ningún snapshot");
+
+    a.send(&ClientMsg::RequestWorld { known_revision: 0 });
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut parts = 0;
+    while Instant::now() < deadline {
+        a.pump();
+        parts = a.world_chunks.first().map(|chunk| chunk.parts).unwrap_or(0);
+        if parts > 0
+            && a.world_chunks
+                .iter()
+                .filter(|chunk| chunk.revision == 0)
+                .map(|chunk| chunk.part)
+                .collect::<std::collections::HashSet<_>>()
+                .len()
+                == parts as usize
+        {
+            break;
+        }
+        a.send_input(InputCommand::default());
+        std::thread::sleep(Duration::from_millis(8));
+    }
+    assert!(
+        parts > 0,
+        "el servidor no envió WorldState: {:?}",
+        a.world_chunks
+    );
+    assert!(
+        a.world_chunks
+            .iter()
+            .any(|chunk| chunk.part == 0 && chunk.floor.is_some()),
+        "el fragmento 0 debe llevar el suelo"
+    );
+    assert!(
+        a.world_chunks.iter().all(|chunk| chunk.has_valid_shape()),
+        "algún fragmento tiene forma inválida"
+    );
+}
+
+#[test]
 fn un_mod_lua_puro_del_servidor_cambia_el_mundo() {
     let root = std::env::temp_dir().join(format!("sf_server_mod_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
@@ -683,6 +810,7 @@ function mod.on_server_tick(state)
     if not announced then
         announced = true
         sf.chat("mod de servidor listo")
+        sf.world.set_block(-6, 0, -6, "metal")
     end
 end
 "#,
@@ -712,20 +840,27 @@ end
     let mut a = Probe::new(port);
     a.handshake();
 
-    // El cliente recibe el bloque del mod al conectarse (el servidor reenvía
-    // los cambios autoritativos) y el chat del primer tick con jugadores.
+    // El cliente recibe el mundo completo al conectarse (con el bloque creado
+    // en on_server_start) y luego el BlockChanged del primer tick jugable.
     let stone = Vec3::new(-8.0, 0.0, -8.0);
-    let metal = Vec3::new(-16.0, 0.0, -16.0);
+    let tick_metal = Vec3::new(-6.0, 0.0, -6.0);
+    let forbidden_metal = Vec3::new(-16.0, 0.0, -16.0);
     let deadline = Instant::now() + Duration::from_secs(3);
-    let mut saw_block = false;
+    let mut saw_world_block = false;
+    let mut saw_tick_block = false;
     let mut saw_chat = false;
-    while Instant::now() < deadline && !(saw_block && saw_chat) {
-        a.send(&ClientMsg::Input(InputCommand::default()));
+    while Instant::now() < deadline && !(saw_world_block && saw_tick_block && saw_chat) {
+        a.send_input(InputCommand::default());
         a.pump();
-        saw_block |= a
-            .block_changes
-            .iter()
-            .any(|(min, material)| *min == stone && material == "stone");
+        saw_world_block |= a.world_chunks.iter().any(|chunk| {
+            chunk
+                .blocks
+                .iter()
+                .any(|block| block.min == stone && block.material == "stone")
+        });
+        saw_tick_block |= a.block_changes.iter().any(|(revision, min, material)| {
+            *min == tick_metal && material == "metal" && *revision != a.welcome_revision
+        });
         saw_chat |= a
             .chats
             .iter()
@@ -734,8 +869,13 @@ end
     }
 
     assert!(
-        saw_block,
-        "el bloque del mod de servidor no llegó al cliente: {:?}",
+        saw_world_block,
+        "el WorldState no trajo el bloque del mod: {:?}",
+        a.world_chunks
+    );
+    assert!(
+        saw_tick_block,
+        "el BlockChanged del tick no llegó: {:?}",
         a.block_changes
     );
     assert!(
@@ -743,8 +883,36 @@ end
         "el chat del mod de servidor no llegó al cliente: {:?}",
         a.chats
     );
+    let revision = a.world_chunks.first().map(|chunk| chunk.revision);
+    let parts = a.world_chunks.first().map(|chunk| chunk.parts).unwrap_or(0);
+    assert_eq!(
+        revision,
+        Some(a.welcome_revision),
+        "el WorldState debe llevar la revisión del Welcome"
+    );
+    assert!(parts > 0, "el WorldState llegó vacío");
+    for part in 0..parts {
+        assert!(
+            a.world_chunks
+                .iter()
+                .any(|chunk| Some(chunk.revision) == revision && chunk.part == part),
+            "falta el fragmento {part}/{parts}"
+        );
+    }
     assert!(
-        a.block_changes.iter().all(|(min, _)| *min != metal),
+        a.world_chunks
+            .iter()
+            .any(|chunk| chunk.part == 0 && chunk.floor.is_some()),
+        "el fragmento 0 debe llevar el suelo"
+    );
+    assert!(
+        a.world_chunks.iter().all(|chunk| chunk
+            .blocks
+            .iter()
+            .all(|block| block.min != forbidden_metal))
+            && a.block_changes
+                .iter()
+                .all(|(_, min, _)| *min != forbidden_metal),
         "un mod marcado server = false modificó el mundo"
     );
     assert!(
