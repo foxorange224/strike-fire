@@ -8,7 +8,7 @@ use crate::chat::ChatState;
 use crate::music::MusicPlayer;
 use crate::settings::{
     BindAction, MinimapEditorState, SettingId, SettingKind, Settings, SettingsCategory,
-    SettingsUiState,
+    SettingsUiState, TouchEditorState,
 };
 use crate::ui::{TextFieldId, TextFields};
 use crate::voice::{VoiceChat, VoiceDevices, enumerate_devices};
@@ -45,7 +45,9 @@ use crate::platform::{GlWindow, dialog, graphics};
 use crate::ragdoll::Ragdoll;
 use crate::render::player::PlayerView;
 use crate::render::skin::loader::{self, ModCatalog};
-use crate::render::{MapAction, MinimapEditorAction, ModsAction, Renderer, ScoreboardData};
+use crate::render::{
+    MapAction, MinimapEditorAction, ModsAction, Renderer, ScoreboardData, TouchEditorAction,
+};
 use crate::touch::{LOOK_SENS_MUL, PointerKind, TAP_SLOP, TouchButton, TouchLayout, TouchState};
 use crate::view::Camera;
 use glow::HasContext;
@@ -173,6 +175,7 @@ pub enum MenuAction {
     OpenAppearance,
     OpenSettings,
     OpenMinimapEditor,
+    OpenTouchEditor,
     Back,
     CreateServer,
     FindServer,
@@ -190,6 +193,7 @@ pub enum MenuScreen {
     Appearance,
     Settings,
     MinimapEditor,
+    TouchEditor,
     CreateServer,
     FindServer,
 }
@@ -403,6 +407,8 @@ pub struct App {
     settings_ui: SettingsUiState,
     /// Borrador y arrastre del editor visual del minimapa.
     minimap_editor: MinimapEditorState,
+    /// Borrador del editor visual de controles táctiles.
+    touch_editor: TouchEditorState,
     /// Catálogo de pieles descubiertas en `mods/`. Se refresca al abrir la
     /// pantalla MODS y con su botón de recarga.
     mod_catalog: ModCatalog,
@@ -631,6 +637,7 @@ impl App {
             settings,
             settings_ui: SettingsUiState::default(),
             minimap_editor: MinimapEditorState::default(),
+            touch_editor: TouchEditorState::default(),
             mod_catalog: loader::scan_mods(),
             mods_selected: 0,
             mods_scroll: 0.0,
@@ -1358,6 +1365,34 @@ impl App {
         self.menu_cooldown = 0.0;
     }
 
+    fn open_touch_editor(&mut self) {
+        self.rebinding = None;
+        self.text_fields.blur();
+        self.touch_editor.open(&self.settings);
+        self.menu_screen = MenuScreen::TouchEditor;
+        self.menu_clicked = false;
+        self.menu_cooldown = 0.0;
+    }
+
+    fn apply_touch_editor(&mut self) {
+        self.settings.touch = self.touch_editor.draft.clone();
+        self.settings.validate();
+        let _ = self.settings.save();
+        self.touch_editor.toast_timer = 2.0;
+        log::info!(
+            "controles táctiles: tamaño {:.2}, {} botones guardados",
+            self.settings.touch.size,
+            self.settings.touch.buttons.len()
+        );
+    }
+
+    fn close_touch_editor(&mut self) {
+        self.touch_editor.drag = None;
+        self.menu_screen = MenuScreen::Settings;
+        self.menu_clicked = false;
+        self.menu_cooldown = 0.0;
+    }
+
     fn open_map(&mut self) {
         if self.app_state != AppState::Playing || self.dead || self.map_open {
             return;
@@ -1596,6 +1631,8 @@ impl App {
                         self.release_cursor();
                     } else if self.menu_screen == MenuScreen::MinimapEditor {
                         self.close_minimap_editor();
+                    } else if self.menu_screen == MenuScreen::TouchEditor {
+                        self.close_touch_editor();
                     } else if matches!(
                         self.menu_screen,
                         MenuScreen::Play | MenuScreen::CreateServer | MenuScreen::FindServer
@@ -1730,7 +1767,8 @@ impl App {
             MenuScreen::Play
             | MenuScreen::Mods
             | MenuScreen::Appearance
-            | MenuScreen::MinimapEditor => None,
+            | MenuScreen::MinimapEditor
+            | MenuScreen::TouchEditor => None,
         }
     }
 
@@ -1827,6 +1865,13 @@ impl App {
                 }
                 _ => false,
             },
+            MenuScreen::TouchEditor => match code {
+                KeyCode::Escape | KeyCode::Backspace => {
+                    self.close_touch_editor();
+                    true
+                }
+                _ => false,
+            },
             MenuScreen::Mods | MenuScreen::Appearance => {
                 let appearance = self.menu_screen == MenuScreen::Appearance;
                 match code {
@@ -1897,6 +1942,8 @@ impl App {
                         } else if let Some(id) = self.settings_ui.selected_id() {
                             if id == SettingId::MinimapPosition {
                                 self.open_minimap_editor();
+                            } else if id == SettingId::TouchEditor {
+                                self.open_touch_editor();
                             } else if let Some(index) = self.adjust_setting(id, 1) {
                                 self.rebinding = Some(index);
                             }
@@ -2120,6 +2167,7 @@ impl App {
                 | MenuScreen::Mods
                 | MenuScreen::Appearance
                 | MenuScreen::MinimapEditor
+                | MenuScreen::TouchEditor
         ) {
             renderer.draw_dark_background(&gl_window.gl, width, height);
         } else {
@@ -2145,6 +2193,7 @@ impl App {
         let preview_clicked = self.menu_clicked;
 
         let mut editor_action = MinimapEditorAction::None;
+        let mut touch_editor_action = TouchEditorAction::None;
         let mut mods_action = ModsAction::None;
         let action = if self.menu_screen == MenuScreen::CreateServer {
             renderer.draw_create_server(
@@ -2181,6 +2230,17 @@ impl App {
                 self.menu_clicked,
                 self.mouse_left_down,
                 &mut self.minimap_editor,
+            );
+            MenuAction::None
+        } else if self.menu_screen == MenuScreen::TouchEditor {
+            touch_editor_action = renderer.draw_touch_editor(
+                &gl_window.gl,
+                width,
+                height,
+                self.mouse_pos,
+                self.menu_clicked,
+                self.mouse_left_down,
+                &mut self.touch_editor,
             );
             MenuAction::None
         } else if matches!(self.menu_screen, MenuScreen::Mods | MenuScreen::Appearance) {
@@ -2242,6 +2302,12 @@ impl App {
             MinimapEditorAction::Apply => self.apply_minimap_editor(),
             MinimapEditorAction::Restore => self.minimap_editor.restore_default(),
             MinimapEditorAction::Exit => self.close_minimap_editor(),
+        }
+        match touch_editor_action {
+            TouchEditorAction::None => {}
+            TouchEditorAction::Apply => self.apply_touch_editor(),
+            TouchEditorAction::Restore => self.touch_editor.restore_default(),
+            TouchEditorAction::Exit => self.close_touch_editor(),
         }
 
         if mods_action != ModsAction::None {
@@ -2312,6 +2378,9 @@ impl App {
             }
             MenuAction::OpenMinimapEditor => {
                 self.open_minimap_editor();
+            }
+            MenuAction::OpenTouchEditor => {
+                self.open_touch_editor();
             }
             MenuAction::Back => {
                 self.rebinding = None;
@@ -3680,6 +3749,7 @@ impl App {
         self.text_fields.tick(frame_dt);
         self.settings_ui.tick(frame_dt);
         self.minimap_editor.tick(frame_dt);
+        self.touch_editor.tick(frame_dt);
         if let Some((_, timer, _)) = &mut self.mods_toast {
             *timer -= frame_dt;
             if *timer <= 0.0 {
@@ -4293,6 +4363,7 @@ impl App {
                 screen_w,
                 screen_h,
                 crate::render::ui_scale(screen_w, screen_h),
+                &self.settings.touch,
             ))
         } else {
             None
@@ -4501,7 +4572,12 @@ impl App {
         if width <= 0.0 || height <= 0.0 {
             return;
         }
-        let layout = TouchLayout::new(width, height, crate::render::ui_scale(width, height));
+        let layout = TouchLayout::with_settings(
+            width,
+            height,
+            crate::render::ui_scale(width, height),
+            &self.settings.touch,
+        );
         let pos = (event.location.x as f32, event.location.y as f32);
         self.touch.seen = true;
         match event.phase {
@@ -4547,6 +4623,7 @@ impl App {
         let consumed = self.map_open
             || (in_menu
                 && (self.menu_screen == MenuScreen::MinimapEditor
+                    || self.menu_screen == MenuScreen::TouchEditor
                     || self
                         .renderer
                         .as_ref()

@@ -12,6 +12,8 @@ use std::io::Write;
 use std::path::Path;
 use winit::keyboard::KeyCode;
 
+use crate::touch::{TouchButton, TouchSettings};
+
 /// Acciones que el jugador puede reasignar. El melee con clic izquierdo se
 /// mantiene fijo; `F` sigue siendo el atajo de teclado.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -292,8 +294,7 @@ impl SettingsCategory {
                 SettingId::MicVolume,
                 SettingId::VoicePositional,
             ],
-            // En el siguiente paso se rellena con el editor visual.
-            SettingsCategory::TouchControls => &[],
+            SettingsCategory::TouchControls => &[SettingId::TouchEditor],
             SettingsCategory::PhysicalControls => &[SettingId::MouseSensitivity],
         }
     }
@@ -308,6 +309,8 @@ pub enum SettingId {
     /// Panel F3: posición, rendimiento y más. El interruptor vive en General
     /// y también se puede pulsar con F3 o con el botón táctil.
     DebugPanel,
+    /// Abre el editor visual de los controles táctiles.
+    TouchEditor,
     /// Solo escritorio: en Android no se muestra ni se usa (sin ventanas).
     #[cfg_attr(target_os = "android", allow(dead_code))]
     Fullscreen,
@@ -348,6 +351,7 @@ impl SettingId {
             SettingId::PlayerName => "Nombre",
             SettingId::MouseSensitivity => "Sensibilidad",
             SettingId::DebugPanel => "Panel de depuración (F3)",
+            SettingId::TouchEditor => "Editor de controles táctiles",
             SettingId::Fullscreen => "Pantalla completa",
             SettingId::Vsync => "Activar VSync",
             SettingId::Fov => "Campo de visión",
@@ -372,6 +376,7 @@ impl SettingId {
             SettingId::PlayerName => "Nombre que se envía al conectar",
             SettingId::MouseSensitivity => "Velocidad del ratón",
             SettingId::DebugPanel => "Posición, rendimiento y más (F3)",
+            SettingId::TouchEditor => "Mueve, redimensiona y oculta los botones",
             SettingId::Fullscreen => "Sin bordes (F11)",
             SettingId::Vsync => "Reduce tirones y cortes de pantalla (Recomendado)",
             SettingId::Fov => "Campo de visión vertical",
@@ -409,7 +414,7 @@ impl SettingId {
             | SettingId::DebugPanel
             | SettingId::VoiceEnabled
             | SettingId::VoicePositional => SettingKind::Toggle,
-            SettingId::MinimapPosition => SettingKind::Action,
+            SettingId::MinimapPosition | SettingId::TouchEditor => SettingKind::Action,
             SettingId::VoiceMode => SettingKind::Choice,
             SettingId::VoiceInput => SettingKind::InputDevice,
             SettingId::VoiceOutput => SettingKind::OutputDevice,
@@ -470,6 +475,9 @@ pub struct Settings {
     pub vsync: bool,
     /// Teclas de movimiento/combate reasignables.
     pub keys: KeyBindings,
+    /// Posición, tamaño y visibilidad de los controles táctiles. Se edita en
+    /// el editor visual (Ajustes → Controles táctiles).
+    pub touch: TouchSettings,
 }
 
 impl Default for Settings {
@@ -497,6 +505,7 @@ impl Default for Settings {
             fullscreen: false,
             vsync: true,
             keys: KeyBindings::default(),
+            touch: TouchSettings::default(),
         }
     }
 }
@@ -537,6 +546,7 @@ impl Settings {
         {
             self.recent_server.clear();
         }
+        self.touch.validate();
     }
 
     /// Ajusta una opción numérica o un interruptor. Los dispositivos y las
@@ -576,6 +586,7 @@ impl Settings {
             }
             SettingId::PlayerName
             | SettingId::MinimapPosition
+            | SettingId::TouchEditor
             | SettingId::VoiceInput
             | SettingId::VoiceOutput
             | SettingId::VoicePushToTalk => {}
@@ -635,6 +646,7 @@ impl Settings {
             SettingId::MinimapPosition | SettingId::VoiceInput | SettingId::VoiceOutput => {
                 String::new()
             }
+            SettingId::TouchEditor => String::new(),
             SettingId::VoicePushToTalk => key_label(self.keys.push_to_talk),
         }
     }
@@ -758,6 +770,73 @@ impl MinimapEditorState {
         self.draft_x = defaults.minimap_x;
         self.draft_y = defaults.minimap_y;
         self.drag_offset = None;
+    }
+
+    pub fn tick(&mut self, dt: f32) {
+        self.toast_timer = (self.toast_timer - dt).max(0.0);
+    }
+}
+
+/// Control editable en el editor visual: el joystick o un botón virtual.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TouchTarget {
+    Joystick,
+    Button(TouchButton),
+}
+
+impl TouchTarget {
+    /// Todos los objetivos, en el orden en que se listan en el editor.
+    pub fn all() -> impl Iterator<Item = TouchTarget> {
+        std::iter::once(TouchTarget::Joystick)
+            .chain(TouchButton::ALL.iter().copied().map(TouchTarget::Button))
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            TouchTarget::Joystick => "Joystick",
+            TouchTarget::Button(button) => button.label(),
+        }
+    }
+}
+
+/// Borrador del editor visual de controles táctiles. El borrador se parte de
+/// los ajustes guardados al abrir y solo se escribe en `Settings` al aplicar.
+#[derive(Debug, Clone)]
+pub struct TouchEditorState {
+    pub draft: TouchSettings,
+    /// Objeto seleccionado para resaltarlo en la lista lateral.
+    pub selected: Option<TouchTarget>,
+    /// Arrastre en curso: el objetivo y el desplazamiento entre el puntero y
+    /// el centro del control, en píxeles de pantalla reales.
+    pub drag: Option<(TouchTarget, [f32; 2])>,
+    pub toast_timer: f32,
+}
+
+impl Default for TouchEditorState {
+    fn default() -> Self {
+        Self {
+            draft: TouchSettings::default(),
+            selected: None,
+            drag: None,
+            toast_timer: 0.0,
+        }
+    }
+}
+
+impl TouchEditorState {
+    /// Prepara el editor con los ajustes guardados actuales.
+    pub fn open(&mut self, settings: &Settings) {
+        self.draft = settings.touch.clone();
+        self.selected = None;
+        self.drag = None;
+        self.toast_timer = 0.0;
+    }
+
+    /// Vuelve el borrador a la configuración de fábrica sin guardarlo.
+    pub fn restore_default(&mut self) {
+        self.draft = TouchSettings::default();
+        self.selected = None;
+        self.drag = None;
     }
 
     pub fn tick(&mut self, dt: f32) {
@@ -1046,6 +1125,47 @@ mod tests {
         assert_eq!(editor.draft_x, Settings::default().minimap_x);
         assert_eq!(editor.draft_y, Settings::default().minimap_y);
         assert_eq!(s.minimap_x, 0.2);
+    }
+
+    #[test]
+    fn el_editor_tactil_se_abre_en_un_borrador_y_se_guarda() {
+        use crate::touch::TouchButtonCfg;
+        let mut s = Settings::default();
+        s.touch.size = 1.25;
+        s.touch.set_cfg(
+            TouchButton::Jump,
+            TouchButtonCfg {
+                dx: 0.05,
+                dy: -0.1,
+                visible: true,
+            },
+        );
+        let mut editor = TouchEditorState::default();
+        editor.open(&s);
+        assert_eq!(editor.draft.size, 1.25);
+        // El borrador no toca los ajustes hasta Aplicar.
+        editor.draft.size = 0.7;
+        assert_eq!(s.touch.size, 1.25);
+        editor.restore_default();
+        assert_eq!(editor.draft.size, 1.0);
+
+        // Roundtrip por JSON, igual que al guardar en settings.json.
+        let json = serde_json::to_string(&s).expect("serializa");
+        let back: Settings = serde_json::from_str(&json).expect("deserializa");
+        assert_eq!(back.touch.size, 1.25);
+        assert_eq!(
+            back.touch.cfg(TouchButton::Jump),
+            TouchButtonCfg {
+                dx: 0.05,
+                dy: -0.1,
+                visible: true
+            }
+        );
+        // Un settings.json antiguo, sin el campo, sigue cargando.
+        let antiguo = r#"{"player_name":"Viejo"}"#;
+        let back: Settings = serde_json::from_str(antiguo).expect("deserializa antiguo");
+        assert_eq!(back.touch.size, 1.0);
+        assert!(back.touch.joy.visible);
     }
 
     #[test]

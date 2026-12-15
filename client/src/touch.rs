@@ -10,6 +10,8 @@
 //! Solo un dedo actúa como puntero de menú; el resto (joystick, mirada y
 //! botones) convive en partida para permitir moverse y mirar a la vez.
 
+use serde::{Deserialize, Serialize};
+
 /// Distancia mínima, en píxeles, que un toque debe recorrer para dejar de
 /// contar como toque limpio y convertirse en arrastre (scroll, mapa...).
 pub const TAP_SLOP: f32 = 16.0;
@@ -20,7 +22,7 @@ pub const LOOK_SENS_MUL: f32 = 1.8;
 
 /// Botones virtuales. `label` es lo que se dibuja encima; `is_hold` separa
 /// los que se mantienen pulsados (movimiento) de los que disparan al tocarlos.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum TouchButton {
     Jump,
     Sneak,
@@ -72,6 +74,88 @@ fn inside(rect: Rect, x: f32, y: f32) -> bool {
     x >= rect.0 && x <= rect.0 + rect.2 && y >= rect.1 && y <= rect.1 + rect.3
 }
 
+/// Ajuste de un control concreto del overlay: cuánto se ha movido respecto a
+/// su posición por defecto (en fracción del ancho/alto de pantalla) y si se
+/// muestra. Se guarda en `settings.json`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct TouchButtonCfg {
+    pub dx: f32,
+    pub dy: f32,
+    pub visible: bool,
+}
+
+impl Default for TouchButtonCfg {
+    fn default() -> Self {
+        Self {
+            dx: 0.0,
+            dy: 0.0,
+            visible: true,
+        }
+    }
+}
+
+/// Personalización del overlay táctil: tamaño global y ajuste por control.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TouchSettings {
+    /// Multiplicador del tamaño de botones y joystick (recortado a 0.6..1.6).
+    pub size: f32,
+    /// Ajuste por botón. Un botón ausente usa [`TouchButtonCfg::default`].
+    pub buttons: std::collections::HashMap<TouchButton, TouchButtonCfg>,
+    /// Ajuste del joystick (posición, tamaño y visibilidad).
+    pub joy: TouchButtonCfg,
+}
+
+impl Default for TouchSettings {
+    fn default() -> Self {
+        Self {
+            size: 1.0,
+            buttons: std::collections::HashMap::new(),
+            joy: TouchButtonCfg::default(),
+        }
+    }
+}
+
+impl TouchSettings {
+    /// Ajuste de un botón; el predeterminado si nunca se ha tocado.
+    pub fn cfg(&self, button: TouchButton) -> TouchButtonCfg {
+        self.buttons.get(&button).copied().unwrap_or_default()
+    }
+
+    /// Guarda el ajuste de un botón. Los valores por defecto se eliminan
+    /// para que `settings.json` no acumule entradas sin cambiar.
+    pub fn set_cfg(&mut self, button: TouchButton, cfg: TouchButtonCfg) {
+        if cfg == TouchButtonCfg::default() {
+            self.buttons.remove(&button);
+        } else {
+            self.buttons.insert(button, cfg);
+        }
+    }
+
+    /// Recorta valores razonables tras cargar de disco.
+    pub fn validate(&mut self) {
+        self.size = if self.size.is_finite() {
+            self.size.clamp(0.6, 1.6)
+        } else {
+            1.0
+        };
+        let clamp_cfg = |cfg: &mut TouchButtonCfg| {
+            let fix = |v: &mut f32| {
+                if !v.is_finite() {
+                    *v = 0.0;
+                }
+                *v = v.clamp(-0.5, 0.5);
+            };
+            fix(&mut cfg.dx);
+            fix(&mut cfg.dy);
+        };
+        clamp_cfg(&mut self.joy);
+        for cfg in self.buttons.values_mut() {
+            clamp_cfg(cfg);
+        }
+    }
+}
+
 /// Geometría de los controles táctiles para un tamaño y escala de pantalla.
 /// La calculan por separado la app (hit-test) y el renderer (dibujo), siempre
 /// con los mismos datos.
@@ -87,20 +171,31 @@ pub struct TouchLayout {
 }
 
 impl TouchLayout {
+    /// Geometría por defecto, sin personalización. Es la referencia sobre la
+    /// que el editor mide los desplazamientos guardados (y la que usan los
+    /// tests, que no tienen ajustes).
+    #[cfg(test)]
     pub fn new(width: f32, height: f32, scale: f32) -> Self {
+        Self::with_settings(width, height, scale, &TouchSettings::default())
+    }
+
+    /// Igual que la geometría por defecto aplicando la personalización
+    /// guardada: tamaño global, desplazamiento normalizado por control y
+    /// visibilidad.
+    pub fn with_settings(width: f32, height: f32, scale: f32, cfg: &TouchSettings) -> Self {
         let px = scale.max(1.0);
         let margin = 12.0 * px;
-        let size = 72.0 * px;
+        let size = 72.0 * px * cfg.size;
         let gap = 10.0 * px;
-        let top = 52.0 * px;
+        let top = 52.0 * px * cfg.size;
         let right = width - margin - size;
 
         let jump_y = height - margin - size;
-        let joy_r = 62.0 * px;
-        let joy_c = (margin + joy_r, height - margin - joy_r);
-        let sprint_y = (joy_c.1 - joy_r - gap - size).max(margin + top + gap);
+        let joy_r = 62.0 * px * cfg.size;
+        let joy_home = (margin + joy_r, height - margin - joy_r);
+        let sprint_y = (joy_home.1 - joy_r - gap - size).max(margin + top + gap);
 
-        let buttons = vec![
+        let defaults = [
             // Fila superior: pausa y mapa, lejos de la zona de mirada.
             (TouchButton::Pause, (width - margin - top, margin, top, top)),
             (
@@ -120,6 +215,30 @@ impl TouchLayout {
             (TouchButton::Sprint, (margin, sprint_y, size, size)),
         ];
 
+        let mut buttons = Vec::new();
+        for (button, rect) in defaults {
+            let button_cfg = cfg.cfg(button);
+            if !button_cfg.visible {
+                continue;
+            }
+            // El desplazamiento se guarda normalizado para sobrevivir a
+            // cambios de resolución: se aplica sobre el centro por defecto.
+            let cx = rect.0 + rect.2 * 0.5 + button_cfg.dx * width;
+            let cy = rect.1 + rect.3 * 0.5 + button_cfg.dy * height;
+            buttons.push((
+                button,
+                (cx - rect.2 * 0.5, cy - rect.3 * 0.5, rect.2, rect.3),
+            ));
+        }
+
+        // Joystick oculto: radio 0 desactiva su zona de toque (el dedo gira
+        // la cámara en su lugar) sin perder el centro para el overlay.
+        let joy_r = if cfg.joy.visible { joy_r } else { 0.0 };
+        let joy_c = (
+            joy_home.0 + cfg.joy.dx * width,
+            joy_home.1 + cfg.joy.dy * height,
+        );
+
         Self {
             width,
             height,
@@ -138,11 +257,11 @@ impl TouchLayout {
     }
 
     /// Zona de movimiento: cuadrante inferior izquierdo. El resto de la
-    /// pantalla (sin botón encima) gira la cámara.
+    /// pantalla (sin botón encima) gira la cámara. Sin joystick (oculto) no
+    /// hay zona: todo es de mirada.
     pub fn in_joystick_zone(&self, x: f32, y: f32) -> bool {
-        x <= self.width * 0.45 && y >= self.height * 0.30
+        self.joy.2 > 0.0 && x <= self.width * 0.45 && y >= self.height * 0.30
     }
-
     /// Centro por defecto del joystick, cuando ningún dedo lo sostiene.
     pub fn joy_home(&self) -> (f32, f32) {
         (self.joy.0, self.joy.1)
@@ -354,8 +473,14 @@ impl TouchState {
 
     /// Overlay listo para dibujar: layout del frame, centro real del mando
     /// (donde está el dedo o su sitio de reposo) y botones pulsados.
-    pub fn overlay(&self, width: f32, height: f32, scale: f32) -> TouchOverlay {
-        let layout = TouchLayout::new(width, height, scale);
+    pub fn overlay(
+        &self,
+        width: f32,
+        height: f32,
+        scale: f32,
+        cfg: &TouchSettings,
+    ) -> TouchOverlay {
+        let layout = TouchLayout::with_settings(width, height, scale, cfg);
         let home = layout.joy_home();
         let (base, knob) = match self.joy_origin() {
             Some(origin) => {
@@ -494,7 +619,7 @@ mod tests {
         let mut touch = TouchState::new();
         touch.button_down(4, TouchButton::Jump);
         touch.button_down(5, TouchButton::Melee);
-        let overlay = touch.overlay(1520.0, 720.0, 1.5);
+        let overlay = touch.overlay(1520.0, 720.0, 1.5, &TouchSettings::default());
         assert_eq!(overlay.held, vec![TouchButton::Jump]);
         // Sin dedo en el joystick, el mando vuelve a su sitio de reposo.
         assert_eq!(overlay.base, overlay.knob);
@@ -513,5 +638,84 @@ mod tests {
         assert_eq!(touch.take_look_delta(), (0.0, 0.0));
         touch.look_end(2);
         assert!(!touch.look_move(2, (600.0, 300.0)));
+    }
+
+    #[test]
+    fn la_personalizacion_mueve_y_oculta_botones() {
+        let mut cfg = TouchSettings {
+            size: 1.2,
+            ..Default::default()
+        };
+        cfg.set_cfg(
+            TouchButton::Map,
+            TouchButtonCfg {
+                dx: 0.0,
+                dy: 0.0,
+                visible: false,
+            },
+        );
+        cfg.set_cfg(
+            TouchButton::Jump,
+            TouchButtonCfg {
+                dx: 0.1,
+                dy: 0.0,
+                visible: true,
+            },
+        );
+        let plain = layout();
+        let custom = TouchLayout::with_settings(1520.0, 720.0, 1.5, &cfg);
+        assert!(
+            custom
+                .buttons
+                .iter()
+                .all(|(button, _)| *button != TouchButton::Map),
+            "el botón oculto no entra en el layout"
+        );
+        // El centro se compara con la misma configuración sin desplazamiento:
+        // cambiar el tamaño también mueve el centro por defecto del botón.
+        let mut same_size = cfg.clone();
+        for entry in same_size.buttons.values_mut() {
+            entry.dx = 0.0;
+            entry.dy = 0.0;
+        }
+        let base = TouchLayout::with_settings(1520.0, 720.0, 1.5, &same_size);
+        let plain_jump = rect_of(&plain, TouchButton::Jump);
+        let custom_jump = rect_of(&custom, TouchButton::Jump);
+        let base_jump = rect_of(&base, TouchButton::Jump);
+        // Tamaño global: 20 % más grande.
+        assert!((custom_jump.2 - plain_jump.2 * 1.2).abs() < 0.5);
+        // El desplazamiento es una fracción del ancho de pantalla.
+        let base_cx = base_jump.0 + base_jump.2 * 0.5;
+        let custom_cx = custom_jump.0 + custom_jump.2 * 0.5;
+        assert!((custom_cx - base_cx - 0.1 * 1520.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn el_joystick_oculto_desactiva_su_zona() {
+        let mut cfg = TouchSettings::default();
+        cfg.joy.visible = false;
+        let custom = TouchLayout::with_settings(1520.0, 720.0, 1.5, &cfg);
+        assert_eq!(custom.joy.2, 0.0);
+        assert!(
+            !custom.in_joystick_zone(100.0, 650.0),
+            "sin joystick el dedo debe girar la cámara"
+        );
+        // Con joystick (por defecto) la zona sigue activa.
+        assert!(layout().in_joystick_zone(100.0, 650.0));
+    }
+
+    #[test]
+    fn la_personalizacion_se_recorta_al_validar() {
+        let mut cfg = TouchSettings {
+            size: 99.0,
+            ..Default::default()
+        };
+        cfg.joy.dx = f32::NAN;
+        cfg.validate();
+        assert_eq!(cfg.size, 1.6);
+        assert_eq!(cfg.joy.dx, 0.0);
+        // Una entrada idéntica al predeterminado no se guarda.
+        cfg.set_cfg(TouchButton::Jump, TouchButtonCfg::default());
+        assert!(cfg.buttons.is_empty());
     }
 }

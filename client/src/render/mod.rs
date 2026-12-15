@@ -29,8 +29,9 @@ use crate::app::MenuScreen;
 use crate::chat::ChatState;
 use crate::settings::{
     BindAction, MinimapEditorState, SettingId, SettingKind, Settings, SettingsCategory,
-    SettingsUiState, key_label,
+    SettingsUiState, TouchEditorState, TouchTarget, key_label,
 };
+use crate::touch::{TouchButtonCfg, TouchLayout, TouchSettings};
 use crate::ui::{TextFieldId, TextFields};
 use crate::view::Camera;
 use crate::voice::{VoiceDevice, VoiceDevices};
@@ -50,6 +51,15 @@ pub enum MapAction {
 /// Acción pedida desde el editor visual del minimapa.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MinimapEditorAction {
+    None,
+    Apply,
+    Restore,
+    Exit,
+}
+
+/// Acción pedida desde el editor visual de controles táctiles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TouchEditorAction {
     None,
     Apply,
     Restore,
@@ -1537,7 +1547,11 @@ void main() {
                             action = MenuAction::Rebind(bind_index(action_bind));
                         }
                         SettingKind::Action => {
-                            action = MenuAction::OpenMinimapEditor;
+                            action = match *id {
+                                SettingId::MinimapPosition => MenuAction::OpenMinimapEditor,
+                                SettingId::TouchEditor => MenuAction::OpenTouchEditor,
+                                _ => MenuAction::None,
+                            };
                         }
                         _ => {
                             if let Some(next_action) = adjust(*id, 1, settings) {
@@ -3324,6 +3338,420 @@ void main() {
         result
     }
 
+    /// Editor visual de los controles táctiles.
+    ///
+    /// La pantalla real se dibuja en miniatura dentro de un lienzo para que
+    /// los paneles (lista, tamaño y botones) no tapen los controles y se
+    /// pueda arrastrar cualquiera, también los de la derecha. El arrastre se
+    /// convierte en desplazamientos normalizados, igual que los que se
+    /// guardan en `settings.json`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_touch_editor(
+        &mut self,
+        gl: &glow::Context,
+        width: u32,
+        height: u32,
+        mouse: (f32, f32),
+        clicked: bool,
+        mouse_down: bool,
+        editor: &mut TouchEditorState,
+    ) -> TouchEditorAction {
+        let (w, h) = (width as f32, height as f32);
+        if w <= 0.0 || h <= 0.0 {
+            return TouchEditorAction::None;
+        }
+        self.hud.begin(w, h);
+        let px = self.hud.scale();
+        let mpx = hud::text_scale_from(px);
+        let safe = (12.0 * px).max(6.0);
+
+        unsafe {
+            gl.enable(glow::BLEND);
+            gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
+        }
+
+        // Barra inferior: el control de tamaño por encima de los botones.
+        let button_h = (38.0 * px).max(26.0);
+        let button_w = (170.0 * px).min((w - 80.0 * px) / 3.0).max(90.0);
+        let gap = (12.0 * px).max(6.0);
+        let total_w = button_w * 3.0 + gap * 2.0;
+        let start_x = ((w - total_w) * 0.5).round();
+        let button_y = (h - safe - button_h - 8.0 * px).round();
+        let slider_y = (button_y - 26.0 * px).round();
+
+        // Lista de controles a la derecha: una fila por control, con su
+        // visibilidad; tocar la fila la alterna.
+        let list_w = (190.0 * px).clamp(120.0, (w * 0.34).max(120.0));
+        let list_x = (w - safe - list_w).round();
+        let list_top = (safe + 54.0 * px).round();
+        let list_bottom = (slider_y - 14.0 * px).max(list_top + 40.0);
+        let targets: Vec<TouchTarget> = TouchTarget::all().collect();
+        let row_gap = (4.0 * px).max(2.0);
+        let row_h =
+            (((list_bottom - list_top) / targets.len() as f32) - row_gap).clamp(18.0, 44.0 * px);
+
+        // Lienzo de previsualización: la pantalla completa, escalada para
+        // caber entre el título y la barra de tamaño.
+        let pane_x = safe;
+        let pane_y = list_top;
+        let pane_w = (list_x - 16.0 * px - pane_x).max(60.0);
+        let pane_h = (list_bottom - pane_y).max(60.0);
+        let view_scale = ((pane_w / w).min(pane_h / h)).max(0.001);
+        let view_w = w * view_scale;
+        let view_h = h * view_scale;
+        let view_x = pane_x + (pane_w - view_w) * 0.5;
+        let view_y = pane_y + (pane_h - view_h) * 0.5;
+
+        // Layout con el borrador (solo lo visible) y el mismo layout sin
+        // desplazamientos: sobre él se miden los dx/dy del arrastre.
+        let hud_scale = ui_scale(w, h);
+        let preview = TouchLayout::with_settings(w, h, hud_scale, &editor.draft);
+        let mut zeroed = editor.draft.clone();
+        for cfg in zeroed.buttons.values_mut() {
+            cfg.dx = 0.0;
+            cfg.dy = 0.0;
+        }
+        zeroed.joy.dx = 0.0;
+        zeroed.joy.dy = 0.0;
+        let base = TouchLayout::with_settings(w, h, hud_scale, &zeroed);
+
+        let to_screen = |pos: (f32, f32)| -> Option<(f32, f32)> {
+            let sx = (pos.0 - view_x) / view_scale;
+            let sy = (pos.1 - view_y) / view_scale;
+            if sx >= 0.0 && sx <= w && sy >= 0.0 && sy <= h {
+                Some((sx, sy))
+            } else {
+                None
+            }
+        };
+
+        // --- Arrastre de controles dentro del lienzo --------------------
+        let hit = to_screen(mouse).and_then(|(sx, sy)| {
+            preview
+                .hit_button(sx, sy)
+                .map(TouchTarget::Button)
+                .or_else(|| {
+                    let (jx, jy, jr) = preview.joy;
+                    let over_joy = jr > 0.0 && (sx - jx).hypot(sy - jy) <= jr;
+                    over_joy.then_some(TouchTarget::Joystick)
+                })
+        });
+        if clicked {
+            if let Some(target) = hit {
+                if let Some(center) = touch_target_center(&preview, target)
+                    && let Some((sx, sy)) = to_screen(mouse)
+                {
+                    editor.selected = Some(target);
+                    editor.drag = Some((target, [sx - center.0, sy - center.1]));
+                }
+            } else if to_screen(mouse).is_some() {
+                editor.selected = None;
+            }
+        }
+        if !mouse_down {
+            editor.drag = None;
+        } else if let Some((target, offset)) = editor.drag
+            && let Some((sx, sy)) = to_screen(mouse)
+            && let Some(base_center) = touch_target_center(&base, target)
+        {
+            // El centro sigue al puntero, recortado a los bordes de la
+            // pantalla, y se traduce al desplazamiento normalizado.
+            let (mut cx, mut cy) = (sx - offset[0], sy - offset[1]);
+            match target {
+                TouchTarget::Joystick => {
+                    let r = base.joy.2.max(1.0);
+                    cx = cx.clamp(r, (w - r).max(r));
+                    cy = cy.clamp(r, (h - r).max(r));
+                }
+                TouchTarget::Button(button) => {
+                    if let Some((_, rect)) = base.buttons.iter().find(|(other, _)| *other == button)
+                    {
+                        cx = cx.clamp(rect.2 * 0.5, (w - rect.2 * 0.5).max(rect.2 * 0.5));
+                        cy = cy.clamp(rect.3 * 0.5, (h - rect.3 * 0.5).max(rect.3 * 0.5));
+                    }
+                }
+            }
+            let mut cfg = touch_cfg_of(&editor.draft, target);
+            cfg.dx = ((cx - base_center.0) / w).clamp(-0.5, 0.5);
+            cfg.dy = ((cy - base_center.1) / h).clamp(-0.5, 0.5);
+            touch_set_cfg(&mut editor.draft, target, cfg);
+        }
+
+        // --- Tamaño global ---------------------------------------------
+        let size_label = "Tamaño";
+        let size_label_px = mpx.min(self.hud.text_pixel_to_fit(140.0 * px, size_label));
+        let slider_x = (safe + self.hud.text_width(size_label_px, size_label) + 10.0 * px).round();
+        let slider_w = ((w - slider_x - safe - 84.0 * px).max(80.0)).min(360.0 * px);
+        let size_frac = ((editor.draft.size - 0.6) / 1.0).clamp(0.0, 1.0);
+        let track_y = (slider_y + 8.0 * px).round();
+        let track_h = (5.0 * px).max(6.0);
+        let size_hover = mouse.0 >= slider_x - 8.0 * px
+            && mouse.0 <= slider_x + slider_w + 8.0 * px
+            && mouse.1 >= track_y - 10.0 * px
+            && mouse.1 <= track_y + track_h + 8.0 * px;
+        // Solo si no hay un control en arrastre: pasar el dedo por la barra
+        // mientras se arrastra un botón no debe cambiar el tamaño.
+        if mouse_down && size_hover && editor.drag.is_none() {
+            let t = ((mouse.0 - slider_x) / slider_w).clamp(0.0, 1.0);
+            editor.draft.size = ((0.6 + t) * 20.0).round() / 20.0;
+        }
+
+        // --- Lista: dibujo y alterna de visibilidad en el mismo pase -----
+        let mut result = TouchEditorAction::None;
+        for (index, target) in targets.iter().enumerate() {
+            let ry = list_top + index as f32 * (row_h + row_gap);
+            if ry + row_h > list_bottom + 1.0 {
+                continue;
+            }
+            let hover = mouse.0 >= list_x
+                && mouse.0 <= list_x + list_w
+                && mouse.1 >= ry
+                && mouse.1 <= ry + row_h;
+            let cfg = touch_cfg_of(&editor.draft, *target);
+            let selected = editor.selected == Some(*target);
+            let bg = if selected {
+                [0.22, 0.36, 0.58, 0.96]
+            } else if hover {
+                [0.13, 0.19, 0.29, 0.92]
+            } else {
+                [0.09, 0.12, 0.18, 0.9]
+            };
+            self.hud.rect(list_x, ry, list_w, row_h, bg);
+            if selected {
+                self.hud
+                    .rect(list_x, ry, 3.0 * px, row_h, [0.55, 0.75, 1.0, 0.95]);
+            }
+            let label_px = mpx.min(self.hud.text_pixel_to_fit(list_w * 0.55, target.label()));
+            self.hud.text_shadow(
+                list_x + 9.0 * px,
+                (ry + row_h * 0.5 - 3.5 * label_px).round(),
+                label_px,
+                [0.92, 0.96, 1.0, 1.0],
+                target.label(),
+            );
+            let state = if cfg.visible { "Visible" } else { "Oculto" };
+            let state_px = mpx.min(self.hud.text_pixel_to_fit(list_w * 0.36, state));
+            let state_x = list_x + list_w - 8.0 * px - self.hud.text_width(state_px, state);
+            self.hud.text_shadow(
+                state_x.round(),
+                (ry + row_h * 0.5 - 3.5 * state_px).round(),
+                state_px,
+                if cfg.visible {
+                    [0.6, 0.95, 0.7, 1.0]
+                } else {
+                    [0.9, 0.6, 0.5, 1.0]
+                },
+                state,
+            );
+            if clicked && hover {
+                editor.selected = Some(*target);
+                let mut toggled = cfg;
+                toggled.visible = !toggled.visible;
+                touch_set_cfg(&mut editor.draft, *target, toggled);
+            }
+        }
+
+        // --- Lienzo y controles en miniatura ----------------------------
+        self.hud.rect(0.0, 0.0, w, h, [0.018, 0.032, 0.065, 1.0]);
+        self.hud
+            .rect(pane_x, pane_y, pane_w, pane_h, [0.03, 0.05, 0.09, 1.0]);
+        self.hud
+            .rect(view_x, view_y, view_w, view_h, [0.055, 0.085, 0.135, 1.0]);
+        let frame = [0.32, 0.48, 0.74, 0.9];
+        let line = px.max(1.0);
+        self.hud.rect(view_x, view_y, view_w, line, frame);
+        self.hud
+            .rect(view_x, view_y + view_h - line, view_w, line, frame);
+        self.hud.rect(view_x, view_y, line, view_h, frame);
+        self.hud
+            .rect(view_x + view_w - line, view_y, line, view_h, frame);
+
+        let map_x = |v: f32| view_x + v * view_scale;
+        let map_y = |v: f32| view_y + v * view_scale;
+        let map_s = |v: f32| v * view_scale;
+        let rim_selected = [1.0, 0.85, 0.4, 1.0];
+        let rim_normal = [0.55, 0.66, 0.85, 0.75];
+        for (button, rect) in &preview.buttons {
+            let (bx, by) = (map_x(rect.0), map_y(rect.1));
+            let (bw, bh) = (map_s(rect.2), map_s(rect.3));
+            let is_selected = editor.selected == Some(TouchTarget::Button(*button));
+            let fill = if is_selected {
+                [0.28, 0.22, 0.1, 0.85]
+            } else {
+                [0.06, 0.09, 0.14, 0.85]
+            };
+            self.hud.rect(bx, by, bw, bh, fill);
+            let rim = if is_selected {
+                rim_selected
+            } else {
+                rim_normal
+            };
+            let r = (2.0 * px * view_scale).max(1.0);
+            self.hud.rect(bx, by, bw, r, rim);
+            self.hud.rect(bx, by + bh - r, bw, r, rim);
+            self.hud.rect(bx, by, r, bh, rim);
+            self.hud.rect(bx + bw - r, by, r, bh, rim);
+            let label_px = (mpx * view_scale).max(7.0);
+            let tw = self.hud.text_width(label_px, button.label());
+            self.hud.text_shadow(
+                (bx + (bw - tw) * 0.5).round(),
+                (by + (bh - 7.0 * label_px) * 0.5).round(),
+                label_px,
+                [1.0, 1.0, 1.0, 0.95],
+                button.label(),
+            );
+        }
+        let (jx, jy, jr) = preview.joy;
+        if jr > 0.0 {
+            let (cx, cy, r) = (map_x(jx), map_y(jy), map_s(jr));
+            let is_selected = editor.selected == Some(TouchTarget::Joystick);
+            let rim = if is_selected {
+                rim_selected
+            } else {
+                rim_normal
+            };
+            let fill = if is_selected {
+                [0.28, 0.22, 0.1, 0.7]
+            } else {
+                [0.05, 0.07, 0.1, 0.6]
+            };
+            let band = (2.0 * px * view_scale).max(1.0);
+            self.hud.rect(cx - r, cy - r, r * 2.0, r * 2.0, fill);
+            self.hud.rect(cx - r, cy - r, r * 2.0, band, rim);
+            self.hud.rect(cx - r, cy + r - band, r * 2.0, band, rim);
+            self.hud.rect(cx - r, cy - r, band, r * 2.0, rim);
+            self.hud.rect(cx + r - band, cy - r, band, r * 2.0, rim);
+            let knob = r * 0.45;
+            self.hud.rect(
+                cx - knob,
+                cy - knob,
+                knob * 2.0,
+                knob * 2.0,
+                [0.85, 0.9, 1.0, 0.55],
+            );
+        }
+
+        // --- Título, ayuda, tamaño, botones y aviso ---------------------
+        let title = "Editor de controles táctiles";
+        let title_px = mpx * 1.35;
+        self.hud
+            .text_shadow(safe, safe, title_px, [0.96, 0.98, 1.0, 1.0], title);
+        let help = "Arrastra un control para moverlo; toca un nombre de la lista para ocultarlo o mostrarlo.";
+        let help_px = px.min(self.hud.text_pixel_to_fit((w - safe * 2.0).max(1.0), help));
+        self.hud.text_shadow(
+            safe,
+            (safe + 14.0 * title_px).round(),
+            help_px,
+            [0.66, 0.78, 0.94, 1.0],
+            help,
+        );
+
+        self.hud.text_shadow(
+            safe,
+            (track_y + (track_h - 7.0 * size_label_px) * 0.5).round(),
+            size_label_px,
+            [0.85, 0.9, 1.0, 1.0],
+            size_label,
+        );
+        self.hud.rect(
+            slider_x,
+            track_y,
+            slider_w,
+            track_h,
+            [0.06, 0.08, 0.12, 0.98],
+        );
+        self.hud.rect(
+            slider_x,
+            track_y,
+            slider_w * size_frac,
+            track_h,
+            [0.35, 0.65, 0.95, 1.0],
+        );
+        let knob_w = (4.0 * px).max(6.0);
+        let knob_h = (7.0 * px).max(10.0);
+        let knob_cx = (slider_x + slider_w * size_frac)
+            .clamp(slider_x + knob_w * 0.5, slider_x + slider_w - knob_w * 0.5);
+        self.hud.rect(
+            (knob_cx - knob_w * 0.5).round(),
+            (track_y + track_h * 0.5 - knob_h * 0.5).round(),
+            knob_w,
+            knob_h,
+            [0.92, 0.96, 1.0, 1.0],
+        );
+        let size_text = format!("x{:.2}", editor.draft.size);
+        self.hud.text_shadow(
+            (slider_x + slider_w + 10.0 * px).round(),
+            (track_y + (track_h - 7.0 * mpx) * 0.5).round(),
+            mpx,
+            [1.0, 0.9, 0.5, 1.0],
+            &size_text,
+        );
+
+        for (index, (label, requested)) in [
+            ("Aplicar", TouchEditorAction::Apply),
+            ("Restaurar", TouchEditorAction::Restore),
+            ("Salir", TouchEditorAction::Exit),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let bx = start_x + index as f32 * (button_w + gap);
+            let hover = mouse.0 >= bx
+                && mouse.0 <= bx + button_w
+                && mouse.1 >= button_y
+                && mouse.1 <= button_y + button_h;
+            let color = match requested {
+                TouchEditorAction::Apply if hover => [0.18, 0.52, 0.3, 0.98],
+                TouchEditorAction::Apply => [0.12, 0.34, 0.21, 0.96],
+                _ if hover => [0.28, 0.4, 0.62, 0.98],
+                _ => [0.12, 0.18, 0.29, 0.96],
+            };
+            self.hud.rect(bx, button_y, button_w, button_h, color);
+            let label_px = mpx.min(self.hud.text_pixel_to_fit(button_w - 12.0 * px, label));
+            let label_x = bx + (button_w - self.hud.text_width(label_px, label)).max(0.0) * 0.5;
+            self.hud.text_shadow(
+                label_x.round(),
+                (button_y + (button_h - 7.0 * label_px) * 0.5).round(),
+                label_px,
+                [1.0, 1.0, 1.0, 1.0],
+                label,
+            );
+            if clicked && hover {
+                result = requested;
+            }
+        }
+
+        if editor.toast_timer > 0.0 {
+            let msg = "Controles táctiles aplicados";
+            let msg_px = mpx.min(self.hud.text_pixel_to_fit((w - 80.0 * px).max(1.0), msg));
+            let toast_w = self.hud.text_width(msg_px, msg) + 24.0 * px;
+            let toast_x = ((w - toast_w) * 0.5).round();
+            let toast_y = (safe + 54.0 * px).round();
+            self.hud.rect(
+                toast_x,
+                toast_y,
+                toast_w,
+                22.0 * px,
+                [0.08, 0.25, 0.12, 0.96],
+            );
+            self.hud.text_shadow(
+                (toast_x + 12.0 * px).round(),
+                (toast_y + 7.0 * px).round(),
+                msg_px,
+                [0.7, 1.0, 0.75, 1.0],
+                msg,
+            );
+        }
+
+        if let Err(err) = self.hud.draw(gl) {
+            log::error!("editor controles táctiles: {err}");
+        }
+        unsafe {
+            gl.disable(glow::BLEND);
+        }
+        result
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn draw_hud(
         &mut self,
@@ -4758,6 +5186,34 @@ fn cycle_device(devices: &[VoiceDevice], current: &str, delta: i32) -> String {
 }
 
 /// Tamaño, margen y recorrido disponible del minimapa para una escala de HUD.
+/// Centro en píxeles de pantalla de un control dentro de un layout, si está
+/// visible. El joystick oculto tiene radio 0 y no se puede arrastrar.
+fn touch_target_center(layout: &TouchLayout, target: TouchTarget) -> Option<(f32, f32)> {
+    match target {
+        TouchTarget::Joystick => (layout.joy.2 > 0.0).then_some((layout.joy.0, layout.joy.1)),
+        TouchTarget::Button(button) => layout
+            .buttons
+            .iter()
+            .find(|(other, _)| *other == button)
+            .map(|(_, rect)| (rect.0 + rect.2 * 0.5, rect.1 + rect.3 * 0.5)),
+    }
+}
+
+/// Ajuste guardado de un control (botón o joystick).
+fn touch_cfg_of(settings: &TouchSettings, target: TouchTarget) -> TouchButtonCfg {
+    match target {
+        TouchTarget::Joystick => settings.joy,
+        TouchTarget::Button(button) => settings.cfg(button),
+    }
+}
+
+fn touch_set_cfg(settings: &mut TouchSettings, target: TouchTarget, cfg: TouchButtonCfg) {
+    match target {
+        TouchTarget::Joystick => settings.joy = cfg,
+        TouchTarget::Button(button) => settings.set_cfg(button, cfg),
+    }
+}
+
 fn minimap_geometry(w: f32, h: f32, scale: f32) -> (f32, f32, f32, f32) {
     let size = (128.0 * scale).round().max(1.0);
     // Margen extra: el panel nunca toca el borde ni invade el resto de la
