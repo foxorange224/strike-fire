@@ -6,9 +6,7 @@
 
 use std::env;
 
-mod net;
-mod session;
-mod sim;
+use sf_server::sim;
 
 const DEFAULT_BIND: &str = "0.0.0.0:27015";
 const DEFAULT_NAME: &str = "Strike Fire Server";

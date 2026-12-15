@@ -562,6 +562,12 @@ pub struct App {
     /// reutilizarlo o cerrarlo: si no, cada partida dejaba un `sf-server`
     /// huérfano ocupando el puerto 27015.
     server_process: Option<std::process::Child>,
+    /// Servidor embebido en un hilo (Android). La parada es una bandera que
+    /// el bucle comprueba en cada tick; el hilo termina solo.
+    #[cfg(target_os = "android")]
+    server_control: Option<std::sync::Arc<sf_server::sim::ServerControl>>,
+    #[cfg(target_os = "android")]
+    server_thread: Option<std::thread::JoinHandle<sf_server::sim::RunOutcome>>,
     /// Modo cine (F1): baja la mano fuera de cámara y oculta el HUD.
     cinematic: bool,
     cinematic_amount: f32,
@@ -708,6 +714,10 @@ impl App {
             net_health_grace: 0.0,
             net_needs_realign: false,
             server_process: None,
+            #[cfg(target_os = "android")]
+            server_control: None,
+            #[cfg(target_os = "android")]
+            server_thread: None,
             cinematic: false,
             cinematic_amount: 0.0,
             map_open: false,
@@ -2358,6 +2368,20 @@ impl App {
     /// Cierra el servidor local si sigue vivo. Se usa al salir y al crear
     /// otro servidor para no acumular procesos escuchando en el mismo puerto.
     fn shutdown_server(&mut self) {
+        // Servidor embebido (Android): se pide la parada y se espera a que el
+        // hilo suelte el puerto UDP antes de poder volver a vincular.
+        #[cfg(target_os = "android")]
+        {
+            if let Some(control) = self.server_control.take() {
+                control.request_stop();
+            }
+            if let Some(thread) = self.server_thread.take() {
+                match thread.join() {
+                    Ok(outcome) => log::info!("servidor embebido detenido ({outcome:?})"),
+                    Err(_) => log::warn!("el hilo del servidor embebido terminó con pánico"),
+                }
+            }
+        }
         if let Some(mut child) = self.server_process.take() {
             let _ = child.kill();
             let _ = child.wait();
@@ -2402,72 +2426,152 @@ impl App {
         let bind = "0.0.0.0:27015";
         let connect = "127.0.0.1:27015";
 
-        let mut candidates: Vec<std::path::PathBuf> = Vec::new();
-        if let Ok(exe) = std::env::current_exe()
-            && let Some(dir) = exe.parent()
+        // En Android no hay binario `sf-server` que lanzar: el servidor va
+        // embebido en un hilo del propio cliente. La parada es una bandera;
+        // `shutdown_server` la levanta y espera al hilo.
+        #[cfg(target_os = "android")]
         {
-            candidates.push(dir.join("sf-server"));
-            candidates.push(dir.join("sf-server.exe"));
-        }
-        candidates.push(std::path::PathBuf::from("target/debug/sf-server"));
-        candidates.push(std::path::PathBuf::from("target/release/sf-server"));
-        candidates.push(std::path::PathBuf::from("sf-server"));
-
-        self.shutdown_server();
-        let mut spawned = false;
-        for candidate in candidates {
-            if !candidate.exists() {
-                continue;
-            }
-            let mut command = std::process::Command::new(&candidate);
-            command
-                .arg("--name")
-                .arg(&name)
-                .arg("--bind")
-                .arg(bind)
-                .arg("--map")
-                .arg(&map)
-                .arg("--mode")
-                .arg(match self.server_mode {
-                    GameMode::Ffa => "ffa",
-                    GameMode::Teams => "teams",
-                })
-                .arg("--max-players")
-                .arg(self.server_max_players.to_string());
-            // En Windows el cliente es GUI: si el servidor se lanzara como
-            // consola, aparecería una ventana negra junto al juego.
-            #[cfg(target_os = "windows")]
-            {
-                use std::os::windows::process::CommandExt;
-                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-                command.creation_flags(CREATE_NO_WINDOW);
-            }
-            match command.spawn() {
-                Ok(child) => {
-                    log::info!("servidor lanzado: {}", candidate.display());
-                    self.server_process = Some(child);
-                    spawned = true;
-                    break;
+            self.shutdown_server();
+            let mode = match self.server_mode {
+                GameMode::Ffa => "ffa".to_string(),
+                GameMode::Teams => "teams".to_string(),
+            };
+            let addr: std::net::SocketAddr = match bind.parse() {
+                Ok(addr) => addr,
+                Err(err) => {
+                    let message = format!("Dirección de servidor inválida ({bind}): {err}");
+                    log::error!("{message}");
+                    self.server_error = Some(message);
+                    return;
                 }
-                Err(err) => log::warn!("no se pudo lanzar {}: {err}", candidate.display()),
+            };
+            let mut control = sf_server::sim::ServerControl::new();
+            // Mods del servidor: los mismos que ve el cliente (carpeta
+            // interna extraída del APK más la compartida si hay permiso).
+            if let Some(shared) = crate::platform::android::shared_mods_dir() {
+                control = control.with_mods_dir(shared);
             }
-        }
-
-        if !spawned {
-            let message = "No se encontró sf-server junto al cliente ni en target/. Compila el workspace o coloca sf-server.exe junto a sf-client.exe.";
-            log::error!("{message}");
-            self.server_error = Some(message.to_string());
+            let control = std::sync::Arc::new(control);
+            let thread_control = control.clone();
+            let max_players = self.server_max_players;
+            let thread = std::thread::Builder::new()
+                .name("sf-server".to_string())
+                .spawn(move || {
+                    // `Restart` pedido por el host: en proceso no se puede
+                    // reexec, así que se vuelve a entrar en el bucle con los
+                    // mismos argumentos.
+                    loop {
+                        let outcome = sf_server::sim::run_with_control(
+                            addr,
+                            name.clone(),
+                            map.clone(),
+                            mode.clone(),
+                            max_players,
+                            false,
+                            &thread_control,
+                        );
+                        if thread_control.stopped()
+                            || outcome != sf_server::sim::RunOutcome::Restart
+                        {
+                            return outcome;
+                        }
+                        log::info!("servidor embebido: reinicio solicitado");
+                    }
+                });
+            match thread {
+                Ok(thread) => {
+                    log::info!("servidor embebido lanzado en un hilo: {bind}");
+                    self.server_control = Some(control);
+                    self.server_thread = Some(thread);
+                }
+                Err(err) => {
+                    let message = format!("No se pudo lanzar el servidor embebido: {err}");
+                    log::error!("{message}");
+                    self.server_error = Some(message);
+                    return;
+                }
+            }
+            match connect.parse() {
+                Ok(addr) => self.connect_addr(addr),
+                Err(err) => {
+                    let message = format!("Dirección local inválida ({connect}): {err}");
+                    log::error!("{message}");
+                    self.server_error = Some(message);
+                }
+            }
             return;
         }
 
-        // Conectar al servidor recién lanzado. Si aún no ha hecho bind, el
-        // hilo de red reintenta el Hello periódicamente.
-        match connect.parse() {
-            Ok(addr) => self.connect_addr(addr),
-            Err(err) => {
-                let message = format!("Dirección local inválida ({connect}): {err}");
+        // Resto: lanzar el binario `sf-server` como proceso aparte.
+        #[cfg(not(target_os = "android"))]
+        {
+            let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+            if let Ok(exe) = std::env::current_exe()
+                && let Some(dir) = exe.parent()
+            {
+                candidates.push(dir.join("sf-server"));
+                candidates.push(dir.join("sf-server.exe"));
+            }
+            candidates.push(std::path::PathBuf::from("target/debug/sf-server"));
+            candidates.push(std::path::PathBuf::from("target/release/sf-server"));
+            candidates.push(std::path::PathBuf::from("sf-server"));
+
+            self.shutdown_server();
+            let mut spawned = false;
+            for candidate in candidates {
+                if !candidate.exists() {
+                    continue;
+                }
+                let mut command = std::process::Command::new(&candidate);
+                command
+                    .arg("--name")
+                    .arg(&name)
+                    .arg("--bind")
+                    .arg(bind)
+                    .arg("--map")
+                    .arg(&map)
+                    .arg("--mode")
+                    .arg(match self.server_mode {
+                        GameMode::Ffa => "ffa",
+                        GameMode::Teams => "teams",
+                    })
+                    .arg("--max-players")
+                    .arg(self.server_max_players.to_string());
+                // En Windows el cliente es GUI: si el servidor se lanzara como
+                // consola, aparecería una ventana negra junto al juego.
+                #[cfg(target_os = "windows")]
+                {
+                    use std::os::windows::process::CommandExt;
+                    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                    command.creation_flags(CREATE_NO_WINDOW);
+                }
+                match command.spawn() {
+                    Ok(child) => {
+                        log::info!("servidor lanzado: {}", candidate.display());
+                        self.server_process = Some(child);
+                        spawned = true;
+                        break;
+                    }
+                    Err(err) => log::warn!("no se pudo lanzar {}: {err}", candidate.display()),
+                }
+            }
+
+            if !spawned {
+                let message = "No se encontró sf-server junto al cliente ni en target/. Compila el workspace o coloca sf-server.exe junto a sf-client.exe.";
                 log::error!("{message}");
-                self.server_error = Some(message);
+                self.server_error = Some(message.to_string());
+                return;
+            }
+
+            // Conectar al servidor recién lanzado. Si aún no ha hecho bind, el
+            // hilo de red reintenta el Hello periódicamente.
+            match connect.parse() {
+                Ok(addr) => self.connect_addr(addr),
+                Err(err) => {
+                    let message = format!("Dirección local inválida ({connect}): {err}");
+                    log::error!("{message}");
+                    self.server_error = Some(message);
+                }
             }
         }
     }

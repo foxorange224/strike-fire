@@ -40,6 +40,44 @@ pub enum RunOutcome {
     Restart,
 }
 
+/// Control externo del bucle del servidor.
+///
+/// En escritorio el servidor es un proceso aparte que se mata con `kill`, así
+/// que no hace falta. En Android el cliente lo empaqueta como librería y lo
+/// corre en un hilo: para apagarlo (al salir de "Crear servidor" o al cerrar
+/// el juego) se levanta esta bandera y el bucle termina solo.
+#[derive(Clone, Default)]
+pub struct ServerControl {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Carpeta de mods a usar además de las habituales (`SF_MODS_DIR`, junto
+    /// al ejecutable y el directorio de trabajo). En Android apunta a la
+    /// carpeta compartida `Strike Fire/mods`.
+    extra_mods_dir: Option<PathBuf>,
+}
+
+impl ServerControl {
+    /// Control que nunca se detiene solo (escritorio) ni aporta mods.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Pide al bucle que termine en el siguiente tick.
+    pub fn request_stop(&self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// ¿Se ha pedido parar?
+    pub fn stopped(&self) -> bool {
+        self.stop.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Añade una carpeta de mods adicional.
+    pub fn with_mods_dir(mut self, dir: PathBuf) -> Self {
+        self.extra_mods_dir = Some(dir);
+        self
+    }
+}
+
 /// Granadas simultáneas como máximo; evita que un cliente spammee el bucle.
 const MAX_GRENADES: usize = 64;
 
@@ -139,25 +177,39 @@ fn find_mods_dir() -> Option<PathBuf> {
 /// Carga los mods que declaran `server = true` con `ModHost::Server`. Un mod de
 /// solo cliente se ignora en silencio; los manifiestos rotos se devuelven como
 /// logs para mostrarlos en el chat de los clientes.
-fn load_server_mods() -> (Vec<ModRuntime>, Vec<ScriptLog>) {
+fn load_server_mods(extra_dir: Option<&PathBuf>) -> (Vec<ModRuntime>, Vec<ScriptLog>) {
     let mut runtimes = Vec::new();
     let mut logs = Vec::new();
-    let Some(dir) = find_mods_dir() else {
+    // Carpeta habitual (SF_MODS_DIR, junto al ejecutable o el cwd) más la
+    // adicional que aporte el control (en Android, la compartida).
+    let mut dirs: Vec<PathBuf> = find_mods_dir().into_iter().collect();
+    if let Some(extra) = extra_dir
+        && extra.is_dir()
+        && !dirs.contains(extra)
+    {
+        dirs.push(extra.clone());
+    }
+    if dirs.is_empty() {
         return (runtimes, logs);
-    };
-    let Ok(read_dir) = std::fs::read_dir(&dir) else {
-        logs.push(ScriptLog::error(
-            "mod.lua",
-            format!("no se pudo leer {}", dir.display()),
-        ));
-        return (runtimes, logs);
-    };
-    let mut paths: Vec<PathBuf> = read_dir
-        .filter_map(|entry| entry.ok())
-        .map(|entry| entry.path())
-        .filter(|path| path.is_dir() && path.join(sf_common::lua::MOD_FILE).is_file())
-        .collect();
+    }
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for dir in &dirs {
+        let Ok(read_dir) = std::fs::read_dir(dir) else {
+            logs.push(ScriptLog::error(
+                "mod.lua",
+                format!("no se pudo leer {}", dir.display()),
+            ));
+            continue;
+        };
+        paths.extend(
+            read_dir
+                .filter_map(|entry| entry.ok())
+                .map(|entry| entry.path())
+                .filter(|path| path.is_dir() && path.join(sf_common::lua::MOD_FILE).is_file()),
+        );
+    }
     paths.sort();
+    paths.dedup();
     for path in paths {
         let meta = match LuaModMeta::read(&path) {
             Ok(meta) => meta,
@@ -393,6 +445,30 @@ pub fn run(
     max_players: u32,
     dedicated: bool,
 ) -> RunOutcome {
+    run_with_control(
+        bind_addr,
+        name,
+        map,
+        mode,
+        max_players,
+        dedicated,
+        &ServerControl::new(),
+    )
+}
+
+/// Igual que [`run`] pero con un [`ServerControl`] externo (parada y mods
+/// adicionales). Es la entrada que usa el cliente cuando corre el servidor
+/// embebido en un hilo.
+pub fn run_with_control(
+    bind_addr: SocketAddr,
+    name: String,
+    map: String,
+    mode: String,
+    max_players: u32,
+    dedicated: bool,
+    control: &ServerControl,
+) -> RunOutcome {
+    let stop = control.clone();
     let handle = match bind(bind_addr) {
         Ok(h) => h,
         Err(e) => {
@@ -431,7 +507,7 @@ pub fn run(
     {
         pending_script_logs = logs;
     }
-    let (mut mod_runtimes, mod_logs) = load_server_mods();
+    let (mut mod_runtimes, mod_logs) = load_server_mods(control.extra_mods_dir.as_ref());
     pending_script_logs.extend(mod_logs);
     // `on_server_start` se ejecuta una vez con un estado vacío. Sus acciones
     // (por ejemplo, construir una arena) se aplican antes de aceptar clientes.
@@ -475,6 +551,17 @@ pub fn run(
     let mut last_broadcast = Instant::now() - Duration::from_secs(10);
     log::info!("servidor UDP escuchando en {bind_addr}");
     loop {
+        // Parada pedida desde fuera (servidor embebido en el cliente). Se
+        // avisa a los conectados como en un apagado normal.
+        if stop.stopped() {
+            log::info!("parada solicitada por el cliente; apagando el servidor");
+            broadcast(
+                &handle.socket,
+                &sessions,
+                &ServerMsg::ServerShutdown { restart: false },
+            );
+            return RunOutcome::Shutdown;
+        }
         let now = Instant::now();
         let frame_dt = (now - last).as_secs_f64().min(1.0);
         last = now;
@@ -1350,5 +1437,43 @@ mod tests {
             melee_target(&world, origin, dir, &candidates).is_none(),
             "la pared debe cortar el golpe antes de llegar al objetivo"
         );
+    }
+
+    #[test]
+    fn el_servidor_embebido_se_detiene_con_la_bandera_de_control() {
+        // Puerto efímero: no pisa al servidor real de pruebas ni al de un
+        // test paralelo.
+        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let control = std::sync::Arc::new(ServerControl::new());
+        let thread_control = control.clone();
+        let handle = std::thread::spawn(move || {
+            run_with_control(
+                addr,
+                "test".to_string(),
+                "probe_map".to_string(),
+                "ffa".to_string(),
+                4,
+                false,
+                &thread_control,
+            )
+        });
+        // El bucle tarda unos ticks en arrancar; se pide la parada y se
+        // espera a que termine. Si la bandera no se consultara, el join
+        // colgaría y el test fallaría.
+        std::thread::sleep(Duration::from_millis(50));
+        control.request_stop();
+        let outcome = handle
+            .join()
+            .expect("el hilo del servidor debe terminar sin pánico");
+        assert_eq!(outcome, RunOutcome::Shutdown);
+    }
+
+    #[test]
+    fn el_control_comparte_la_misma_bandera_al_clonarse() {
+        let control = ServerControl::new();
+        let clone = control.clone();
+        assert!(!control.stopped());
+        clone.request_stop();
+        assert!(control.stopped());
     }
 }

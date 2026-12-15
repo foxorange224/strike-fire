@@ -67,6 +67,9 @@ ndk = { version = "0.9", features = ["api-level-26"] }
 # JNI para el modo inmersivo, permisos en tiempo de ejecución y la raíz del
 # almacenamiento compartido. Es la misma versión que usa android-activity.
 jni = "0.22"
+# Servidor embebido: en Android no hay proceso `sf-server` que lanzar, así
+# que "Crear servidor" corre `sim::run_with_control` en un hilo propio.
+sf-server = { path = "../server" }
 
 # Empaquetado con cargo-apk. `assets/` y `mods/` se copian a
 # `client/android-assets/` con `scripts/package-android-assets.sh`; el cliente

@@ -222,6 +222,12 @@ pub struct SessionTable {
     pub next_id: u32,
 }
 
+impl Default for SessionTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl SessionTable {
     pub fn new() -> Self {
         Self {

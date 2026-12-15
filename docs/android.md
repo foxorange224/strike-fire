@@ -339,6 +339,30 @@ Pendiente de esta fase:
 - La voz por PTT necesita un botón táctil; el permiso `RECORD_AUDIO` ya está
   resuelto (ver Decisiones).
 
+## Servidor embebido
+
+En Android no existe el binario `sf-server`: no hay dónde colocarlo ni cómo
+lanzarlo. Por eso `sf-server` es ahora **librería + binario** (`server/src/lib.rs`
+publica `net`, `session` y `sim`; `main.rs` solo resuelve los argumentos) y el
+cliente lo empaqueta como dependencia de Android, ejecutando
+`sim::run_with_control` en un hilo propio desde `start_server`.
+
+- **Parada**: `ServerControl` lleva una bandera `Arc<AtomicBool>` que el bucle
+  comprueba en cada tick. `shutdown_server` la levanta y hace `join` del hilo,
+  así se libera el puerto 27015 antes de crear otro servidor o de salir.
+  `ServerControl::clone` comparte la misma bandera.
+- **Reinicio**: el comando `/restart` devuelve `RunOutcome::Restart`, que en
+  proceso no puede usar `exec`; el hilo simplemente vuelve a entrar en el bucle
+  con los mismos argumentos.
+- **Puerto**: `NetHandle` ahora tiene `Drop` que detiene su hilo receptor.
+  Sin esto, al reiniciar en el mismo proceso el clonado del `UdpSocket`
+  mantendría el puerto ocupado y el nuevo `bind` fallaría.
+- **Mods**: el servidor carga los mismos mods que el cliente (carpeta interna
+  extraída del APK) más la compartida `Strike Fire/mods`, pasada por
+  `ServerControl::with_mods_dir`.
+- El arranque sigue siendo idéntico al de escritorio: `Crear servidor` hace
+  bind en `0.0.0.0:27015` y el cliente se conecta a `127.0.0.1:27015`.
+
 ## Empaquetado y ejecución
 
 Prerrequisitos en la máquina de build:
