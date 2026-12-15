@@ -31,11 +31,15 @@ pub enum TouchButton {
     Grenade,
     Pause,
     Map,
+    /// Alterna la vista (equivalente a F5).
+    Camera,
+    /// Panel de depuración (equivalente a F3).
+    Debug,
 }
 
 impl TouchButton {
     /// Todos los botones, en el orden en que se dibujan.
-    pub const ALL: [TouchButton; 7] = [
+    pub const ALL: [TouchButton; 9] = [
         TouchButton::Jump,
         TouchButton::Sneak,
         TouchButton::Sprint,
@@ -43,6 +47,8 @@ impl TouchButton {
         TouchButton::Grenade,
         TouchButton::Pause,
         TouchButton::Map,
+        TouchButton::Camera,
+        TouchButton::Debug,
     ];
 
     pub fn label(self) -> &'static str {
@@ -54,6 +60,8 @@ impl TouchButton {
             TouchButton::Grenade => "GRANADA",
             TouchButton::Pause => "PAUSA",
             TouchButton::Map => "MAPA",
+            TouchButton::Camera => "VISTA",
+            TouchButton::Debug => "F3",
         }
     }
 
@@ -196,11 +204,20 @@ impl TouchLayout {
         let sprint_y = (joy_home.1 - joy_r - gap - size).max(margin + top + gap);
 
         let defaults = [
-            // Fila superior: pausa y mapa, lejos de la zona de mirada.
+            // Fila superior: sistema (pausa, mapa, vista y panel) lejos de
+            // la zona de mirada y de los botones de combate.
             (TouchButton::Pause, (width - margin - top, margin, top, top)),
             (
                 TouchButton::Map,
                 (width - margin - top * 2.0 - gap, margin, top, top),
+            ),
+            (
+                TouchButton::Camera,
+                (width - margin - top * 3.0 - gap * 2.0, margin, top, top),
+            ),
+            (
+                TouchButton::Debug,
+                (width - margin - top * 4.0 - gap * 3.0, margin, top, top),
             ),
             // Columna derecha, de abajo arriba: salto, golpe y granada, con
             // agacharse a la izquierda del salto.
@@ -688,6 +705,23 @@ mod tests {
         let base_cx = base_jump.0 + base_jump.2 * 0.5;
         let custom_cx = custom_jump.0 + custom_jump.2 * 0.5;
         assert!((custom_cx - base_cx - 0.1 * 1520.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn los_botones_de_sistema_no_son_de_movimiento() {
+        let layout = layout();
+        // Cámara (F5) y panel (F3) son de un solo toque y aparecen en la
+        // fila superior, fuera de la columna de combate.
+        for button in [TouchButton::Camera, TouchButton::Debug] {
+            assert!(!button.is_hold(), "{button:?} debe ser de un toque");
+            let rect = rect_of(&layout, button);
+            assert!(rect.1 < layout.height * 0.2, "{button:?} debe ir arriba");
+            assert!(
+                rect.0 + rect.2 <= layout.width,
+                "{button:?} sale de la pantalla"
+            );
+        }
+        assert_eq!(TouchButton::ALL.len(), 9);
     }
 
     #[test]

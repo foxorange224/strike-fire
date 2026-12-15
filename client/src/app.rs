@@ -1422,6 +1422,18 @@ impl App {
         }
     }
 
+    /// Alterna la vista (tecla de cámara o botón táctil): el mismo recorrido
+    /// que la tecla reasignable, con suavizado y órbita de reversa.
+    fn cycle_view(&mut self) {
+        self.view_mode = self.view_mode.toggled();
+        self.cam_y_smooth = None;
+        if self.view_mode.is_reverse() {
+            self.rev_orbit_yaw = self.camera.yaw;
+            self.rev_orbit_pitch = 0.2;
+        }
+        log::info!("vista: {}", self.view_mode.label());
+    }
+
     fn toggle_cinematic(&mut self) {
         self.cinematic = !self.cinematic;
         log::info!(
@@ -1688,13 +1700,7 @@ impl App {
                 }
             }
             code if code == self.settings.keys.view => {
-                self.view_mode = self.view_mode.toggled();
-                self.cam_y_smooth = None;
-                if self.view_mode.is_reverse() {
-                    self.rev_orbit_yaw = self.camera.yaw;
-                    self.rev_orbit_pitch = 0.2;
-                }
-                log::info!("vista: {}", self.view_mode.label());
+                self.cycle_view();
             }
             code if code == self.settings.keys.forward => {
                 let now = Instant::now();
@@ -4761,6 +4767,17 @@ impl App {
                     } else {
                         self.open_map();
                     }
+                }
+            }
+            TouchButton::Camera => {
+                if playing {
+                    self.cycle_view();
+                }
+            }
+            TouchButton::Debug => {
+                if playing {
+                    // Mismo estado que la tecla F3 y el ajuste de General.
+                    self.settings.debug_panel = !self.settings.debug_panel;
                 }
             }
             TouchButton::Jump | TouchButton::Sneak | TouchButton::Sprint => {}
