@@ -12,8 +12,8 @@ El código incluye: entrada `cdylib`/`android_main`, logging a logcat,
 GLES 2.0, cabeceras de shader por perfil, ciclo de vida
 `suspend`/`resume`, extracción de assets al almacenamiento interno, `arboard`
 excluido, metadatos de `cargo-apk`, entrada táctil (joystick, mirada, botones
-y menús) e interfaz agrandada en táctil. Faltan la voz con permisos y el
-teclado en pantalla (IME) para escribir en el chat.
+y menús) e interfaz agrandada en táctil. Faltan el teclado en pantalla (IME)
+para escribir en el chat.
 
 Objetivo del spike: demostrar que el cliente actual puede arrancar en Android
 con **minSdk 26**, **NativeActivity**, ciclo de vida correcto y **OpenGL ES
@@ -54,9 +54,21 @@ completa y el chat de voz quedan fuera del primer corte.
 - **cargo-apk** para el spike (menos piezas, sin Gradle). Si el proyecto crece
   o hace falta firmar releases con un flujo propio, se migra a Gradle +
   `cargo-ndk` sin tocar el código Rust.
-- **Voz desactivada** en el primer APK. `RECORD_AUDIO` es un permiso peligroso
-  que exige solicitud en runtime; se añadirá con una pantalla de permisos. El
-  audio de salida (música) sí puede funcionar sin permiso.
+- **Voz con permisos**: `RECORD_AUDIO` se declara en el manifiesto y se pide
+  en runtime la primera vez que se activa la voz (`platform::android::
+  ensure_record_audio`, con bandera para no repetir el diálogo). La
+  comprobación forma parte de la clave de `VoiceChat::apply`, así que al
+  conceder el permiso los streams se reconstruyen sin reiniciar. El audio de
+  salida (música) no necesita permiso.
+- **Almacenamiento compartido**: `MANAGE_EXTERNAL_STORAGE` (API 30+) o el
+  permiso de almacenamiento tradicional (API 26–29). La app lee la raíz con
+  JNI (`Environment.getExternalStorageDirectory`), crea `Strike Fire/mods` y
+  la escanea junto a la carpeta interna. La pantalla MODS muestra un botón
+  **Permisos** que abre el ajuste de Android cuando falta el acceso.
+- **Modo inmersivo**: las barras de sistema se ocultan con
+  `WindowInsetsController` (API 30+) o con los flags `SYSTEM_UI_FLAG_*`
+  (API 26–29), y se reaplican al reanudar y al recuperar el foco. En Android
+  la opción "Pantalla completa" de Ajustes no aparece.
 
 ## Estructura de build
 
@@ -324,8 +336,8 @@ Pendiente de esta fase:
 - Chat en Android: hace falta el IME (`Window::set_ime_allowed` ya funciona
   en winit) y probablemente un botón de chat, porque no hay tecla T.
 - Zoom con dos dedos en el mapa (hoy están los botones Acercar/Alejar).
-- La voz por PTT necesita un botón y el permiso `RECORD_AUDIO`; se deja para
-  después.
+- La voz por PTT necesita un botón táctil; el permiso `RECORD_AUDIO` ya está
+  resuelto (ver Decisiones).
 
 ## Empaquetado y ejecución
 
@@ -430,7 +442,7 @@ Checklist del spike en dispositivo:
   el spike es suficiente; para releases de tienda conviene Gradle.
 - **Firma**: el APK validado usa una clave de prueba temporal. Para distribuir
   hay que crear y custodiar una keystore release fuera del repositorio.
-- **Voz**: permiso runtime y posible eco; no forma parte del primer corte.
+- **Voz**: permiso runtime resuelto; queda el eco y un botón táctil de PTT.
 
 ## Orden de implementación
 

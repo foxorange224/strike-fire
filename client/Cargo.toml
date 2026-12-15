@@ -64,6 +64,9 @@ rfd = { version = "0.15.4", default-features = false, features = ["common-contro
 [target.'cfg(target_os = "android")'.dependencies]
 android_logger = "0.15"
 ndk = { version = "0.9", features = ["api-level-26"] }
+# JNI para el modo inmersivo, permisos en tiempo de ejecución y la raíz del
+# almacenamiento compartido. Es la misma versión que usa android-activity.
+jni = "0.22"
 
 # Empaquetado con cargo-apk. `assets/` y `mods/` se copian a
 # `client/android-assets/` con `scripts/package-android-assets.sh`; el cliente
@@ -96,3 +99,21 @@ required = true
 
 [[package.metadata.android.uses_permission]]
 name = "android.permission.INTERNET"
+
+# Voz: captura de micrófono en tiempo de ejecución.
+[[package.metadata.android.uses_permission]]
+name = "android.permission.RECORD_AUDIO"
+
+# Mods en la raíz compartida (~/Strike Fire/mods). En API 30+ hace falta el
+# acceso total a todos los archivos; por debajo bastan los permisos de
+# almacenamiento tradicionales, que se limitan a API 29 con max_sdk_version.
+[[package.metadata.android.uses_permission]]
+name = "android.permission.MANAGE_EXTERNAL_STORAGE"
+
+[[package.metadata.android.uses_permission]]
+name = "android.permission.WRITE_EXTERNAL_STORAGE"
+max_sdk_version = 29
+
+[[package.metadata.android.uses_permission]]
+name = "android.permission.READ_EXTERNAL_STORAGE"
+max_sdk_version = 29

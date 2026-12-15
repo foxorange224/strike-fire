@@ -250,7 +250,7 @@ pub struct VoiceChat {
 
     input_stream: Option<cpal::Stream>,
     output_stream: Option<cpal::Stream>,
-    applied: Option<(bool, String, String)>,
+    applied: Option<(bool, String, String, bool)>,
     status: String,
 
     capture: Arc<Mutex<CaptureBuffer>>,
@@ -334,6 +334,14 @@ impl VoiceChat {
             settings.voice_input_id.clone(),
             settings.voice_output_id.clone(),
         );
+        // En Android el micrófono necesita permiso en tiempo de ejecución. La
+        // comprobación forma parte de la clave: cuando el usuario lo concede,
+        // la clave cambia y `apply` reconstruye los streams sin reiniciar.
+        #[cfg(target_os = "android")]
+        let mic_ok = !settings.voice_enabled || crate::platform::android::ensure_record_audio();
+        #[cfg(not(target_os = "android"))]
+        let mic_ok = true;
+        let key = (key.0, key.1, key.2, mic_ok);
         if self.applied.as_ref() == Some(&key) {
             return;
         }
@@ -351,8 +359,12 @@ impl VoiceChat {
             return;
         }
         let mut errors = Vec::new();
-        if let Err(err) = self.build_input(&self.input_id.clone()) {
-            errors.push(format!("micrófono: {err}"));
+        if mic_ok {
+            if let Err(err) = self.build_input(&self.input_id.clone()) {
+                errors.push(format!("micrófono: {err}"));
+            }
+        } else {
+            errors.push("permiso de micrófono pendiente".to_string());
         }
         if let Err(err) = self.build_output(&self.output_id.clone()) {
             errors.push(format!("salida: {err}"));

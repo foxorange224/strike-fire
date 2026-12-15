@@ -2281,6 +2281,7 @@ dependencies = [
  "glutin",
  "glutin-winit",
  "image",
+ "jni",
  "log",
  "ndk",
  "postcard",

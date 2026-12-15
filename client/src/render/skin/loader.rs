@@ -183,76 +183,93 @@ fn find_mods_dir() -> Option<PathBuf> {
     exe_mods.into_iter().chain(cwd_mods).find(|p| p.is_dir())
 }
 
-/// Escanea la carpeta `mods/` del juego.
+/// Escanea la carpeta `mods/` del juego. En Android añade la carpeta
+/// compartida `Strike Fire/mods` del almacenamiento externo (si está
+/// disponible), para que los mods se puedan copiar desde un PC.
 pub fn scan_mods() -> ModCatalog {
-    match find_mods_dir() {
-        Some(dir) => scan_mods_in(&dir),
-        None => ModCatalog::default(),
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Some(dir) = find_mods_dir() {
+        dirs.push(dir);
     }
+    #[cfg(target_os = "android")]
+    if let Some(dir) = crate::platform::android::shared_mods_dir() {
+        if !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+    scan_dirs(&dirs)
 }
 
 /// Escanea una carpeta concreta. Se usa también en los tests.
+#[cfg(test)]
 fn scan_mods_in(mods_dir: &Path) -> ModCatalog {
-    let read_dir = match std::fs::read_dir(mods_dir) {
-        Ok(read_dir) => read_dir,
-        Err(e) => {
-            return ModCatalog {
-                mods: Vec::new(),
-                error: Some(format!("no se pudo leer {}: {e}", mods_dir.display())),
-            };
-        }
-    };
+    scan_dirs(&[mods_dir.to_path_buf()])
+}
 
-    let mut dirs: Vec<PathBuf> = read_dir
-        .filter_map(|entry| entry.ok())
-        .map(|entry| entry.path())
-        .filter(|path| path.is_dir())
-        .collect();
-    dirs.sort_by(|a, b| {
-        let key = |path: &PathBuf| {
-            path.file_name()
-                .map(|name| name.to_string_lossy().to_lowercase())
-                .unwrap_or_default()
+/// Escanea varias carpetas de mods y combina el resultado. El dedup de ids
+/// es global: si la misma carpeta aparece en dos orígenes, gana la primera.
+fn scan_dirs(mods_dirs: &[PathBuf]) -> ModCatalog {
+    let mut mods = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
+    for mods_dir in mods_dirs {
+        let read_dir = match std::fs::read_dir(mods_dir) {
+            Ok(read_dir) => read_dir,
+            Err(e) => {
+                errors.push(format!("no se pudo leer {}: {e}", mods_dir.display()));
+                continue;
+            }
         };
-        key(a).cmp(&key(b)).then_with(|| a.cmp(b))
-    });
 
-    let mut mods = Vec::with_capacity(dirs.len());
-    for dir in dirs {
-        let folder = dir
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "mod".to_string());
-        let lua_path = dir.join(sf_common::lua::MOD_FILE);
-        if !lua_path.is_file() {
-            mods.push(ModEntry {
-                folder,
-                dir,
-                manifest: None,
-                lua: None,
-                error: Some("falta mod.lua".to_string()),
-            });
-            continue;
-        }
-        match LuaModMeta::read(&dir) {
-            Ok(meta) => {
-                let error = validate_lua_manifest(&dir, &meta).err();
-                let manifest = SkinManifest::from_lua(&meta);
+        let mut dirs: Vec<PathBuf> = read_dir
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.path())
+            .filter(|path| path.is_dir())
+            .collect();
+        dirs.sort_by(|a, b| {
+            let key = |path: &PathBuf| {
+                path.file_name()
+                    .map(|name| name.to_string_lossy().to_lowercase())
+                    .unwrap_or_default()
+            };
+            key(a).cmp(&key(b)).then_with(|| a.cmp(b))
+        });
+
+        for dir in dirs {
+            let folder = dir
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "mod".to_string());
+            let lua_path = dir.join(sf_common::lua::MOD_FILE);
+            if !lua_path.is_file() {
                 mods.push(ModEntry {
                     folder,
                     dir,
-                    manifest,
-                    lua: Some(meta),
-                    error,
+                    manifest: None,
+                    lua: None,
+                    error: Some("falta mod.lua".to_string()),
                 });
+                continue;
             }
-            Err(e) => mods.push(ModEntry {
-                folder,
-                dir,
-                manifest: None,
-                lua: None,
-                error: Some(format!("mod.lua inválido: {e}")),
-            }),
+            match LuaModMeta::read(&dir) {
+                Ok(meta) => {
+                    let error = validate_lua_manifest(&dir, &meta).err();
+                    let manifest = SkinManifest::from_lua(&meta);
+                    mods.push(ModEntry {
+                        folder,
+                        dir,
+                        manifest,
+                        lua: Some(meta),
+                        error,
+                    });
+                }
+                Err(e) => mods.push(ModEntry {
+                    folder,
+                    dir,
+                    manifest: None,
+                    lua: None,
+                    error: Some(format!("mod.lua inválido: {e}")),
+                }),
+            }
         }
     }
 
@@ -272,7 +289,14 @@ fn scan_mods_in(mods_dir: &Path) -> ModCatalog {
         }
     }
 
-    ModCatalog { mods, error: None }
+    ModCatalog {
+        mods,
+        error: if errors.is_empty() {
+            None
+        } else {
+            Some(errors.join("; "))
+        },
+    }
 }
 
 /// Valida un manifiesto `mod.lua`. Los addons no necesitan modelo; las

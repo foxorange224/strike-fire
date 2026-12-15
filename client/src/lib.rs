@@ -61,6 +61,9 @@ fn android_main(app: winit::platform::android::activity::AndroidApp) {
         log::error!("no se pudo preparar el almacenamiento interno: {err}");
         return;
     }
+    // Se guarda una copia para que el resto de la app (permisos, almacenamiento
+    // compartido, modo inmersivo) pueda hacer llamadas JNI con la actividad.
+    platform::android::set_app(app.clone());
 
     let event_loop = match EventLoop::builder().with_android_app(app).build() {
         Ok(event_loop) => event_loop,

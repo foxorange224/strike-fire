@@ -63,6 +63,8 @@ pub enum ModsAction {
     Apply,
     Refresh,
     Back,
+    /// Android sin acceso total: abrir la pantalla de ajustes de permisos.
+    Permissions,
 }
 
 /// Carril de un slider de Ajustes: `(ajuste, x, ancho, rect de toque)`. La
@@ -2264,6 +2266,9 @@ void main() {
         notice: Option<&str>,
         toast: Option<(&str, bool)>,
         appearance: bool,
+        // Android: `true` si falta el acceso total a los archivos y hay que
+        // ofrecer el botón que abre el ajuste de permisos.
+        show_permissions: bool,
     ) -> ModsAction {
         let (w, h) = (width as f32, height as f32);
         if w <= 0.0 || h <= 0.0 {
@@ -2416,16 +2421,27 @@ void main() {
 
         let button_h = (38.0 * px).max(28.0);
         let back_y = (h - 14.0 * px - button_h).round();
-        // Tres botones al pie. En ventanas estrechas se reparten el ancho
-        // disponible en vez de empujar APLICAR fuera del panel izquierdo.
+        // Tres botones al pie (cuatro con Permisos en Android). En ventanas
+        // estrechas se reparten el ancho disponible en vez de empujar APLICAR
+        // fuera del panel izquierdo.
         let footer_gap = 12.0 * px;
-        let ideal_w = 470.0 * px;
-        let shrink = ((content_w - footer_gap * 2.0) / ideal_w).clamp(0.0, 1.0);
+        let show_perm = show_permissions && !appearance;
+        let extra_w = if show_perm { 170.0 * px } else { 0.0 };
+        let ideal_w = 470.0 * px + extra_w;
+        let gaps = if show_perm { 3.0 } else { 2.0 };
+        let shrink = ((content_w - footer_gap * gaps) / ideal_w).clamp(0.0, 1.0);
         let apply_w = (140.0 * px * shrink).floor().max(70.0 * px);
         let refresh_w = (190.0 * px * shrink).floor().max(90.0 * px);
         let back_w = apply_w;
-        let footer_w = apply_w + refresh_w + back_w + footer_gap * 2.0;
-        let apply_x = (content_x + content_w - footer_w).round();
+        let perm_w = if show_perm {
+            (170.0 * px * shrink).floor().max(84.0 * px)
+        } else {
+            0.0
+        };
+        let footer_w = apply_w + refresh_w + back_w + perm_w + footer_gap * gaps;
+        let footer_x = (content_x + content_w - footer_w).round();
+        let perm_x = footer_x;
+        let apply_x = (footer_x + perm_w + if show_perm { footer_gap } else { 0.0 }).round();
         let refresh_x = (apply_x + apply_w + footer_gap).round();
         let back_x = (refresh_x + refresh_w + footer_gap).round();
         let panel_top = appearance_layout.as_ref().map_or_else(
@@ -2855,6 +2871,16 @@ void main() {
             px,
             mpx,
         );
+        let perm_hover = show_perm
+            && mouse.0 >= perm_x
+            && mouse.0 <= perm_x + perm_w
+            && mouse.1 >= back_y
+            && mouse.1 <= back_y + button_h;
+        if show_perm {
+            draw_menu_button(
+                hud, perm_x, back_y, perm_w, button_h, "Permisos", true, perm_hover, px, mpx,
+            );
+        }
         let refresh_hover = mouse.0 >= refresh_x
             && mouse.0 <= refresh_x + refresh_w
             && mouse.1 >= back_y
@@ -2902,6 +2928,8 @@ void main() {
             action = ModsAction::Apply;
         } else if clicked && refresh_hover {
             action = ModsAction::Refresh;
+        } else if clicked && perm_hover {
+            action = ModsAction::Permissions;
         } else if clicked && back_hover {
             action = ModsAction::Back;
         }

@@ -2194,6 +2194,10 @@ impl App {
                 notice,
                 toast,
                 self.menu_screen == MenuScreen::Appearance,
+                #[cfg(target_os = "android")]
+                !crate::platform::android::has_all_files_access(),
+                #[cfg(not(target_os = "android"))]
+                false,
             );
             MenuAction::None
         } else {
@@ -2241,6 +2245,10 @@ impl App {
                 self.refresh_mods();
                 self.mods_scroll = 0.0;
             }
+            #[cfg(target_os = "android")]
+            ModsAction::Permissions => crate::platform::android::request_storage_access(),
+            #[cfg(not(target_os = "android"))]
+            ModsAction::Permissions => {}
             ModsAction::Back => {
                 if self.menu_screen == MenuScreen::Appearance {
                     self.release_appearance_preview();
@@ -4722,6 +4730,10 @@ impl ApplicationHandler for App {
         // La ventana permanece oculta hasta que OpenGL y los shaders están
         // listos; así un fallo solo muestra el diálogo nativo.
         gl_window.show_window();
+        // Al reanudar, el sistema puede haber restaurado las barras: se ocultan
+        // de nuevo para que el juego ocupe toda la pantalla.
+        #[cfg(target_os = "android")]
+        crate::platform::android::apply_immersive();
         self.music.play_base();
         self.grabbed = gl_window.grab_cursor();
 
@@ -4795,6 +4807,12 @@ impl ApplicationHandler for App {
                 self.sprint_latched = false;
                 self.touch.clear_active();
                 self.release_cursor();
+            }
+            WindowEvent::Focused(true) => {
+                // Al recuperar el foco (volver de un diálogo de permisos o de
+                // segundo plano) el sistema puede mostrar las barras otra vez.
+                #[cfg(target_os = "android")]
+                crate::platform::android::apply_immersive();
             }
             WindowEvent::MouseInput {
                 state: ElementState::Pressed,
