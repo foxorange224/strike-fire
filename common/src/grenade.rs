@@ -136,6 +136,12 @@ impl Grenade {
         let mut solids = Vec::with_capacity(24);
         collect_solids(world, swept, &mut solids);
 
+        // La rotación puede haber metido la caja más de COLLISION_EPSILON en
+        // un sólido. Sin sacarla antes, `swept_gap` ignoraría el piso en el
+        // barrido de abajo y la granada lo atravesaría.
+        self.resolve_penetration(&solids);
+        let start = self.aabb();
+
         // Y → X → Z, igual que el jugador. Al chocar se refleja solo el eje
         // afectado y se pierde algo de energía en los otros dos.
         let (dy, hit_y) = resolve_axis(start, displacement.y, 1, &solids, true);
@@ -213,6 +219,57 @@ impl Grenade {
         }
     }
 
+    /// Empuja la granada fuera de cualquier sólido en el que haya quedado
+    /// penetrada tras girar.
+    ///
+    /// La caja envolvente de la cápsula cambia con la rotación y puede meterse
+    /// más de `COLLISION_EPSILON` en el piso aunque no haya movimiento.
+    /// `swept_gap` solo tolera esa holgura, así que una penetración mayor
+    /// haría que el siguiente barrido ignorase el sólido y la granada lo
+    /// atravesase. Se empuja por el eje de menor penetración, que en el caso
+    /// típico es el vertical (la punta del cilindro que se hunde al tumbarse).
+    fn resolve_penetration(&mut self, solids: &[Aabb]) {
+        for _ in 0..4 {
+            let aabb = self.aabb();
+            let mut best: Option<(usize, f32, Vec3)> = None;
+            for solid in solids {
+                if !aabb.intersects(*solid) {
+                    continue;
+                }
+                let overlaps = [
+                    (aabb.max.x - solid.min.x).min(solid.max.x - aabb.min.x),
+                    (aabb.max.y - solid.min.y).min(solid.max.y - aabb.min.y),
+                    (aabb.max.z - solid.min.z).min(solid.max.z - aabb.min.z),
+                ];
+                for (axis, depth) in overlaps.into_iter().enumerate() {
+                    if depth <= 0.0 {
+                        continue;
+                    }
+                    if best.is_none_or(|(_, current, _)| depth < current) {
+                        best = Some((axis, depth, (solid.min + solid.max) * 0.5));
+                    }
+                }
+            }
+            let Some((axis, depth, center)) = best else {
+                break;
+            };
+            // Se empuja hacia el lado del centro del sólido en el que está la
+            // granada, que es por donde hay espacio libre.
+            let sign = match axis {
+                0 => f32::from(self.pos.x >= center.x) * 2.0 - 1.0,
+                1 => f32::from(self.pos.y >= center.y) * 2.0 - 1.0,
+                _ => f32::from(self.pos.z >= center.z) * 2.0 - 1.0,
+            };
+            let mut delta = Vec3::ZERO;
+            match axis {
+                0 => delta.x = sign * depth,
+                1 => delta.y = sign * depth,
+                _ => delta.z = sign * depth,
+            }
+            self.pos += delta;
+        }
+    }
+
     fn integrate_rotation(&mut self, dt: f32) {
         if !self.ang_vel.is_finite() {
             self.ang_vel = Vec3::ZERO;
@@ -244,6 +301,7 @@ impl Grenade {
 mod tests {
     use super::*;
     use crate::world::World;
+    use glam::Vec2;
 
     #[test]
     fn la_granada_cae_en_el_hueco_y_no_se_queda_en_y_cero() {
@@ -325,6 +383,85 @@ mod tests {
             lying.max.y - lying.min.y < upright.max.y - upright.min.y,
             "el cilindro tumbado debería ser más bajo"
         );
+    }
+
+    #[test]
+    fn la_granada_no_atraviesa_el_piso_en_un_lanzamiento_horizontal() {
+        let world = World::test_map();
+        // Lanzamiento horizontal desde (0, 1.6, 8) hacia +X: al girar, la caja
+        // envolvente de la cápsula se mete más de COLLISION_EPSILON en el piso
+        // y, sin depenetración, el barrido la ignora y cae al vacío.
+        let mut grenade = Grenade::new(7, Vec3::new(0.0, 1.6, 8.0), Vec3::X);
+        for tick in 0..200 {
+            grenade.step(&world, 1.0 / 60.0);
+            assert!(
+                grenade.pos.y > -1.0,
+                "la granada atravesó el piso en el tick {tick}: y = {}, x = {}",
+                grenade.pos.y,
+                grenade.pos.x
+            );
+            if grenade.exploded {
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn la_granada_no_atraviesa_el_piso_con_un_paso_grande() {
+        let world = World::test_map();
+        // dt = 0.1 (10 Hz): el subpaso es mayor y la penetración por giro más
+        // probable; no debe poder colarse por el piso.
+        let mut grenade = Grenade::new(7, Vec3::new(0.0, 1.6, 8.0), Vec3::X);
+        for tick in 0..60 {
+            grenade.step(&world, 0.1);
+            assert!(
+                grenade.pos.y > -1.0,
+                "la granada atravesó el piso en el tick {tick}: y = {}, x = {}",
+                grenade.pos.y,
+                grenade.pos.x
+            );
+            if grenade.exploded {
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn la_granada_no_atraviesa_el_piso_en_un_barrido_de_direcciones() {
+        let world = World::test_map();
+        let origin = Vec3::new(0.0, 1.6, 8.0);
+        // Barrido compacto de direcciones horizontales y en picado a 60 Hz.
+        for yaw_deg in (-180..=180).step_by(15) {
+            for pitch_deg in [-60, -30, 0, 30] {
+                let yaw = (yaw_deg as f32).to_radians();
+                let pitch = (pitch_deg as f32).to_radians();
+                let dir = Vec3::new(
+                    yaw.sin() * pitch.cos(),
+                    pitch.sin(),
+                    -yaw.cos() * pitch.cos(),
+                );
+                let mut grenade = Grenade::new(7, origin, dir);
+                for tick in 0..200 {
+                    grenade.step(&world, 1.0 / 60.0);
+                    // Solo cuenta caer al vacío fuera de la fosa: la fosa es un
+                    // hueco intencionado y sus baldosas no están en `solids`.
+                    let p = Vec2::new(grenade.pos.x, grenade.pos.z);
+                    let over_floor = p.x >= world.floor.min.x
+                        && p.x <= world.floor.max.x
+                        && p.y >= world.floor.min.y
+                        && p.y <= world.floor.max.y;
+                    if grenade.pos.y < -1.0 && !world.is_hole(p) && over_floor {
+                        panic!(
+                            "la granada atravesó el piso (yaw={yaw_deg}, pitch={pitch_deg}, tick={tick}): y = {}, pos = {:?}",
+                            grenade.pos.y, grenade.pos
+                        );
+                    }
+                    if grenade.exploded {
+                        break;
+                    }
+                }
+            }
+        }
     }
 
     #[test]
