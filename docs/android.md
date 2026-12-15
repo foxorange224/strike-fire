@@ -1,17 +1,19 @@
 # Android — spike técnico
 
-Estado: **APK compilado, firmado y probado en un móvil arm64**. El SDK, el NDK,
-los targets `*-linux-android` y `cargo-apk` están instalados en el equipo de
-desarrollo; `cargo check` para Android y `cargo apk build --release` terminan
-correctamente para `arm64-v8a` y `x86_64`. Se ha validado en un Redmi 8A
-(LMODroid 6.2 / API 35, Adreno 505): arranque, extracción de assets, render
-del menú con GLES y Home → volver. Falta probar el emulador x86_64.
+Estado: **APK compilado, firmado y probado en un móvil arm64, con entrada
+táctil**. El SDK, el NDK, los targets `*-linux-android` y `cargo-apk` están
+instalados en el equipo de desarrollo; `cargo check` para Android y
+`cargo apk build --release` terminan correctamente para `arm64-v8a` y
+`x86_64`. Se ha validado en un Redmi 8A (LMODroid 6.2 / API 35, Adreno 505):
+arranque, extracción de assets, render del menú con GLES y Home → volver.
+Falta probar el emulador x86_64 y los controles táctiles en el dispositivo.
 
 El código incluye: entrada `cdylib`/`android_main`, logging a logcat,
 GLES 2.0, cabeceras de shader por perfil, ciclo de vida
 `suspend`/`resume`, extracción de assets al almacenamiento interno, `arboard`
-excluido y metadatos de `cargo-apk`. Falta la entrada táctil y la voz con
-permisos.
+excluido, metadatos de `cargo-apk`, entrada táctil (joystick, mirada, botones
+y menús) e interfaz agrandada en táctil. Faltan la voz con permisos y el
+teclado en pantalla (IME) para escribir en el chat.
 
 Objetivo del spike: demostrar que el cliente actual puede arrancar en Android
 con **minSdk 26**, **NativeActivity**, ciclo de vida correcto y **OpenGL ES
@@ -34,7 +36,7 @@ completa y el chat de voz quedan fuera del primer corte.
 | Portapapeles (`arboard`) | Excluido en Android | Queda detrás de `cfg(not(target_os = "android"))`; la UI de texto usa un stub sin portapapeles. |
 | Diálogos nativos (`rfd`) | No aplica | `rfd` solo se enlaza en Linux/Windows; el fallback registra el error y cierra. |
 | `sysinfo` / F3 | Implementado | En Android se usa `System::new()` y solo se refrescan CPU y memoria; `System::new_all()` escanea procesos con `kcmp`, que seccomp bloquea en Android (SIGSYS). |
-| Entrada | **Pendiente** | No hay teclado/ratón; hace falta una capa táctil (joystick, look, botones). |
+| Entrada | **Implementado, sin validar en dispositivo** | `client/src/touch.rs` traduce `WindowEvent::Touch` a joystick, mirada, botones virtuales y puntero de menú; el overlay se dibuja en el HUD. Falta probarlo en el móvil. |
 | Empaquetado | **APK compilado y probado** | `strike-fire.apk` arm64/x86_64, firmado con clave de prueba; arranca y dibuja en arm64. Falta probar x86_64. |
 
 ## Decisiones
@@ -235,10 +237,21 @@ para el parser de ambos perfiles.
 
 ### Escalado de UI
 
-`ui_scale` se deriva del alto y ancho en píxeles. En un móvil de 2400×1080
-dará 2× o más; hay que probar que el HUD, la tabla de TAB y los menús caben en
-pantalla. El objetivo del spike es que el menú sea usable; los controles
-táctiles llegan después.
+`ui_scale` (y `Hud::begin`, que debe coincidir) se deriva del alto y ancho en
+píxeles: base entera de 1× a 3×, y en Android se multiplica por
+`hud::TOUCH_UI_MUL = 1.5`. Así la interfaz crece un 50 % en el móvil sin
+romper el escritorio, que sigue con el mismo número entero de siempre.
+
+El texto no usa esa escala directamente: `hud::text_scale_from` devuelve un
+tamaño entero de glifo (2 px en escritorio; 3 px en táctil a 1.5×, tope 3),
+de modo que la fuente pixel-art no se dibuja a medios píxeles. Todo lo demás
+(barra de vida, minimapa, botones, paneles) usa la escala de layout y se
+redondea al dibujar.
+
+Comprobado a 1520×720 (Redmi 8A en horizontal): el menú principal con sus
+cinco botones, Ajustes con sus dos columnas, la pausa y el HUD de juego caben
+sin solapes. La tabla de TAB usa su propia fuente más pequeña
+(`row_px = px * 0.8`) y también cabe.
 
 ## Sistema de archivos, assets y settings
 
@@ -274,23 +287,43 @@ lectura directa desde `AssetManager` para música.
   el portapapeles de `ui::text` queda como no-op en Android.
 - `sysinfo` puede devolver GPU desconocida; F3 debe mostrar N/D sin romper.
 
-## Entrada táctil (fase posterior al spike)
+## Entrada táctil
 
-El spike puede llegar hasta menú y conexión sin controles completos. Para que
-sea jugable:
+Implementada en `client/src/touch.rs` (estado, geometría y tests) y
+`client/src/app.rs` (`WindowEvent::Touch`). El módulo no conoce winit ni
+OpenGL: recibe píxeles y devuelve ejes, botones y toques clasificados; la app
+decide y el renderer dibuja con el mismo `TouchLayout`, así que el hit-test y
+lo que se ve nunca se desincronizan.
 
-- Mapear `Touch` de winit a un estado propio:
-  - mitad izquierda: joystick virtual (adelante/strafe);
-  - mitad derecha: arrastre para mirar;
-  - botones superpuestos: saltar, agacharse, cuchillo, granada, disparar;
-  - toque simple en menús: convertir a `CursorMoved` + `MouseInput` para
-    reutilizar el hit-testing actual.
+- **Partida**: el joystick vive en el cuadrante inferior izquierdo (origen
+  dinámico donde se apoya el dedo, eje acotado al radio); el resto de la
+  pantalla gira la cámara con `Camera::look_delta`, acumulado una vez por
+  frame y con `sensibilidad * 1.8`. Los botones virtuales son SALTO,
+  AGACHAR y ESGRINT (mantenidos) y GOLPE, GRANADA, PAUSA y MAPA (de un
+  toque). Varios dedos conviven: joystick + mirada + botón a la vez.
+- **Menús, pausa, mapa y chat**: un solo dedo hace de ratón. El clic se
+  resuelve al soltar si el dedo no se movió más de 16 px; por encima es un
+  arrastre y desplaza Ajustes/MODS/APARIENCIA/chat con el mismo sentido que
+  la rueda. El mapa, el editor del minimapa, los sliders de Ajustes y las
+  vistas previas 3D arrancan el arrastre al pulsar (como el ratón) y por eso
+  consumen el toque sin volver a pulsar al soltar.
+- **Muerte**: un toque limpio revive, igual que cualquier tecla tras la
+  protección de 0,5 s.
+- **Foco perdido** (`Focused(false)`): se sueltan todos los dedos, igual que
+  se limpian las teclas, para que el joystick no siga andando solo.
+- **Escritorio intacto**: sin eventos `Touch` nada cambia; el overlay solo se
+  dibuja si ha llegado algún toque y se está jugando. `grab_cursor` sigue
+  sin hacerse en Android, así que el camino de ratón (`grabbed`) no se toca.
 - `MouseMotion` relativo no existe en Android; el delta de cámara sale de
-  `Touch::Moved`.
-- Añadir una capa `client/src/platform/touch.rs` con la geometría de los
-  controles y un test de conversión de coordenadas.
-- Ajustar el HUD para botones de tamaño físico mínimo (48 dp) y no dibujar
-  teclas de escritorio.
+  `Touch::Moved`, como aquí.
+
+Pendiente de esta fase:
+
+- Probar en el Redmi 8A: menú, ajustes, sliders, scroll, inicio de partida,
+  movimiento, cámara, golpe, salto y Home → volver.
+- Chat en Android: hace falta el IME (`Window::set_ime_allowed` ya funciona
+  en winit) y probablemente un botón de chat, porque no hay tecla T.
+- Zoom con dos dedos en el mapa (hoy están los botones Acercar/Alejar).
 - La voz por PTT necesita un botón y el permiso `RECORD_AUDIO`; se deja para
   después.
 
@@ -412,7 +445,9 @@ Checklist del spike en dispositivo:
 5. ~~Instalar SDK/NDK/targets y ejecutar `scripts/package-android-assets.sh` +
    `cargo apk build`.~~ Hecho y ejecutado en un móvil arm64; falta el emulador
    x86_64.
-6. Entrada táctil mínima y HUD adaptable.
+6. ~~Entrada táctil mínima y HUD adaptable.~~ Hecho: `client/src/touch.rs`
+   con joystick, mirada, botones y menús, y UI ×1.5 en táctil; falta
+   validarla en el dispositivo.
 7. APK release arm64/x86_64 y documentación de build reproducible. El APK de
    prueba ya se genera; falta la keystore definitiva y la prueba en emulador
    x86_64.

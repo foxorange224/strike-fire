@@ -65,6 +65,11 @@ pub enum ModsAction {
     Back,
 }
 
+/// Carril de un slider de Ajustes: `(ajuste, x, ancho, rect de toque)`. La
+/// app consulta el rect de toque para iniciar el arrastre con un dedo; el
+/// valor se sigue recalculando con x y ancho exactos.
+type SliderTrack = (SettingId, f32, f32, (f32, f32, f32, f32));
+
 /// Datos de la tabla de TAB. La lista incluye al jugador local (el servidor
 /// manda a todos); `my_id` solo sirve para resaltar su fila.
 pub struct ScoreboardData<'a> {
@@ -107,9 +112,11 @@ pub struct Renderer {
     health_shown: f32,
     last_frame_time: f32,
     /// Slider que se está arrastrando y su última geometría. El arrastre se
-    /// resuelve en `draw_menu` aunque el ratón salga del eje vertical.
+    /// resuelve en `draw_menu` aunque el ratón salga del eje vertical. Cada
+    /// entrada guarda además su rectángulo de toque, un poco más holgado que
+    /// el carril, para que un dedo pueda iniciarlo.
     settings_slider_drag: Option<SettingId>,
-    settings_slider_tracks: Vec<(SettingId, f32, f32)>,
+    settings_slider_tracks: Vec<SliderTrack>,
     /// Última posición del ratón mientras se arrastra el mapa completo.
     map_drag_last: Option<(f32, f32)>,
     /// Arrastre y órbita independientes para el menú principal y APARIENCIA.
@@ -123,6 +130,9 @@ pub struct Renderer {
     /// Pose del mod activo aplicada a las vistas previas y al jugador de
     /// muestra. La app la actualiza cada frame antes de dibujar.
     pub preview_pose: sf_common::lua::ModPose,
+    /// Controles táctiles del frame (solo en pantallas táctiles). La app los
+    /// rellena antes de dibujar; el HUD los pinta encima de la escena.
+    pub touch_overlay: Option<crate::touch::TouchOverlay>,
 }
 
 impl Renderer {
@@ -177,7 +187,16 @@ void main() {
             preview_appearance_orbit: (0.0, 0.0),
             preview_player: None,
             preview_pose: sf_common::lua::ModPose::default(),
+            touch_overlay: None,
         })
+    }
+
+    /// ¿Hay un slider de Ajustes bajo este punto? El toque táctil lo usa para
+    /// iniciar el arrastre al pulsar, como hace el ratón con su clic.
+    pub fn hit_settings_slider(&self, pos: (f32, f32)) -> bool {
+        self.settings_slider_tracks
+            .iter()
+            .any(|(_, _, _, hit)| inside_rect(*hit, pos))
     }
 
     /// Cancela un arrastre del mapa si se cierra o se reabre mientras el
@@ -939,10 +958,10 @@ void main() {
         let mut slider_drag = self.settings_slider_drag;
         if let Some(id) = slider_drag {
             if mouse_down {
-                if let Some((_, tx, tw)) = self
+                if let Some((_, tx, tw, _)) = self
                     .settings_slider_tracks
                     .iter()
-                    .find(|(sid, _, _)| *sid == id)
+                    .find(|(sid, _, _, _)| *sid == id)
                     .copied()
                 {
                     settings.set_fraction(id, ((mouse.0 - tx) / tw.max(1.0)).clamp(0.0, 1.0));
@@ -956,7 +975,7 @@ void main() {
                 slider_drag = None;
             }
         }
-        let mut slider_tracks: Vec<(SettingId, f32, f32)> = Vec::new();
+        let mut slider_tracks: Vec<SliderTrack> = Vec::new();
 
         let hud = &mut self.hud;
         hud.begin(width as f32, height as f32);
@@ -965,7 +984,7 @@ void main() {
             gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
         }
         let px = hud.scale();
-        let mpx = px.max(2.0);
+        let mpx = hud::text_scale_from(px);
         let (w, h) = (width as f32, height as f32);
         let cx = (w * 0.5).round();
         let settings_screen = screen == MenuScreen::Settings;
@@ -1526,7 +1545,17 @@ void main() {
                             && mouse.0 <= track_x + track_w + 4.0 * px
                             && mouse.1 >= track_y - 8.0 * px
                             && mouse.1 <= track_y + 8.0 * px;
-                        slider_tracks.push((*id, track_x, track_w));
+                        slider_tracks.push((
+                            *id,
+                            track_x,
+                            track_w,
+                            (
+                                track_x - 4.0 * px,
+                                track_y - 8.0 * px,
+                                track_w + 8.0 * px,
+                                16.0 * px,
+                            ),
+                        ));
                         if clicked && track_hover {
                             ui.selected = i;
                             let t = ((mouse.0 - track_x) / track_w).clamp(0.0, 1.0);
@@ -1821,7 +1850,7 @@ void main() {
             gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
         }
         let px = hud.scale();
-        let mpx = px.max(2.0);
+        let mpx = hud::text_scale_from(px);
         let (w, h) = (width as f32, height as f32);
         let cx = (w * 0.5).round();
         hud.rect(0.0, 0.0, w, h, [0.02, 0.03, 0.06, 0.78]);
@@ -2101,7 +2130,7 @@ void main() {
         }
         self.hud.begin(width as f32, height as f32);
         let px = self.hud.scale();
-        let mpx = px.max(2.0);
+        let mpx = hud::text_scale_from(px);
         let (w, h) = (width as f32, height as f32);
         let cx = (w * 0.5).round();
         let title = "Cargando...";
@@ -2152,7 +2181,7 @@ void main() {
     ) -> MenuAction {
         self.hud.begin(width as f32, height as f32);
         let px = self.hud.scale();
-        let mpx = px.max(2.0);
+        let mpx = hud::text_scale_from(px);
         let (w, h) = (width as f32, height as f32);
         let cx = (w * 0.5).round();
         // overlay semitransparente (blend activado)
@@ -2248,7 +2277,7 @@ void main() {
             gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
         }
         let px = hud.scale();
-        let mpx = px.max(2.0);
+        let mpx = hud::text_scale_from(px);
         let cx = (w * 0.5).round();
 
         // APARIENCIA ya pintó su fondo oscuro y la vista previa 3D: un rect
@@ -2905,7 +2934,7 @@ void main() {
         // calcular la geometría evita usar la escala del frame anterior.
         self.hud.begin(w, h);
         let px = self.hud.scale();
-        let mpx = px.max(2.0);
+        let mpx = hud::text_scale_from(px);
         // Sin redondear: es el mismo punto que usa el crosshair del HUD, así
         // el origen 0,0 coincide exactamente con él también en tamaños impares.
         let cx = w * 0.5;
@@ -3476,6 +3505,12 @@ void main() {
             }
         }
 
+        // Controles táctiles: la app monta el overlay solo cuando la pantalla
+        // ha visto toques y se está jugando.
+        if let Some(overlay) = &self.touch_overlay {
+            draw_touch_overlay(&mut self.hud, overlay);
+        }
+
         if let Err(err) = self.hud.draw(gl) {
             log::error!("no se pudo dibujar el HUD: {err}");
         }
@@ -3496,7 +3531,7 @@ void main() {
         }
         self.hud.begin(w, h);
         let px = self.hud.scale();
-        let mpx = px.max(2.0);
+        let mpx = hud::text_scale_from(px);
         let bar_h = (h * 0.12).round().max(1.0);
         self.hud.rect(0.0, 0.0, w, bar_h, [0.0, 0.0, 0.0, 1.0]);
         self.hud
@@ -3690,7 +3725,7 @@ void main() {
         let (w, h) = (width as f32, height as f32);
         self.hud.begin(w, h);
         let px = self.hud.scale();
-        let mpx = px.max(2.0);
+        let mpx = hud::text_scale_from(px);
         // Fuente menor que el resto del HUD: en TAB caben más filas y el
         // nombre de 16 caracteres no obliga a encoger la tabla entera.
         let row_px = (px * 0.8).round().max(1.0);
@@ -3980,7 +4015,7 @@ void main() {
         let (w, h) = (width as f32, height as f32);
         self.hud.begin(w, h);
         let px = self.hud.scale();
-        let mpx = px.max(2.0);
+        let mpx = hud::text_scale_from(px);
         let b = 2.0 * px.max(1.0);
         let gap = 10.0 * px;
         let margin = 24.0 * px;
@@ -4223,7 +4258,7 @@ void main() {
             gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
         }
         let px = hud.scale();
-        let mpx = px.max(2.0);
+        let mpx = hud::text_scale_from(px);
         let (w, h) = (width as f32, height as f32);
         let cx = (w * 0.5).round();
         hud.rect(0.0, 0.0, w, h, [0.02, 0.03, 0.06, 0.78]);
@@ -4727,11 +4762,17 @@ fn setting_value(settings: &Settings, id: SettingId, devices: &VoiceDevices) -> 
     }
 }
 
-/// Escala entera del HUD para un tamaño de ventana. Debe coincidir con
+/// Escala del HUD para un tamaño de ventana. Debe coincidir con
 /// `hud::Hud::begin`; se usa para calcular la vista previa antes de que el
-/// HUD prepare el frame.
-fn ui_scale(width: f32, height: f32) -> f32 {
-    (height / 760.0).min(width / 1280.0).round().clamp(1.0, 3.0)
+/// HUD prepare el frame y para maquetar los controles táctiles.
+pub(crate) fn ui_scale(width: f32, height: f32) -> f32 {
+    let base = (height / 760.0).min(width / 1280.0).round().clamp(1.0, 3.0);
+    base * hud::TOUCH_UI_MUL
+}
+
+/// Punto dentro de un rectángulo `(x, y, ancho, alto)`.
+fn inside_rect(rect: (f32, f32, f32, f32), pos: (f32, f32)) -> bool {
+    pos.0 >= rect.0 && pos.0 <= rect.0 + rect.2 && pos.1 >= rect.1 && pos.1 <= rect.1 + rect.3
 }
 
 /// Rectángulo fijo de la vista previa del jugador en el menú principal. Se
@@ -4767,7 +4808,7 @@ pub struct AppearanceLayout {
 pub fn appearance_layout(width: u32, height: u32) -> AppearanceLayout {
     let (w, h) = (width as f32, height as f32);
     let px = ui_scale(w, h);
-    let mpx = px.max(2.0);
+    let mpx = hud::text_scale_from(px);
     let title_px = mpx * 2.0;
     let title_y = (h * 0.055).round();
     let subtitle_y = (title_y + title_px * 8.5).round();
@@ -4822,6 +4863,61 @@ pub fn appearance_layout(width: u32, height: u32) -> AppearanceLayout {
 /// Rectángulo interior de la vista previa 3D en APARIENCIA.
 pub fn appearance_preview_rect(width: u32, height: u32) -> (f32, f32, f32, f32) {
     appearance_layout(width, height).preview
+}
+
+/// Dibuja los controles táctiles: joystick a la izquierda (base y mando) y
+/// botones de acción a la derecha y en las esquinas. Los rectángulos salen
+/// del mismo `TouchLayout` que usa la app para el hit-test, así que lo que se
+/// ve y lo que se pulsa coinciden siempre.
+fn draw_touch_overlay(hud: &mut hud::Hud, overlay: &crate::touch::TouchOverlay) {
+    let px = overlay.layout.scale;
+    let rim = (2.0 * px).max(2.0);
+    // La base vive donde se apoyó el dedo; en reposo, en su sitio habitual.
+    let (jx, jy) = overlay.base;
+    let jr = overlay.layout.joy.2;
+    let border = [0.75, 0.82, 0.95, 0.35];
+    hud.rect(
+        jx - jr,
+        jy - jr,
+        jr * 2.0,
+        jr * 2.0,
+        [0.05, 0.07, 0.10, 0.35],
+    );
+    hud.rect(jx - jr, jy - jr, jr * 2.0, rim, border);
+    hud.rect(jx - jr, jy + jr - rim, jr * 2.0, rim, border);
+    hud.rect(jx - jr, jy - jr, rim, jr * 2.0, border);
+    hud.rect(jx + jr - rim, jy - jr, rim, jr * 2.0, border);
+    // El mando sigue al dedo, pero nunca sale de su base.
+    let kr = jr * 0.45;
+    let (kx, ky) = overlay.knob;
+    hud.rect(kx - kr, ky - kr, kr * 2.0, kr * 2.0, [0.85, 0.9, 1.0, 0.55]);
+
+    let text_px = hud.text_scale();
+    for (button, rect) in &overlay.layout.buttons {
+        let (x, y, w, h) = *rect;
+        let held = overlay.held.contains(button);
+        let base = if held {
+            [0.30, 0.50, 0.82, 0.75]
+        } else {
+            [0.06, 0.09, 0.14, 0.50]
+        };
+        hud.rect(x, y, w, h, base);
+        hud.rect(x, y, w, rim, [0.65, 0.75, 0.92, 0.55]);
+        hud.rect(x, y + h - rim, w, rim, [0.05, 0.07, 0.10, 0.55]);
+        let label = button.label();
+        let label_px = hud
+            .text_pixel_to_fit(w - 8.0 * px, label)
+            .min(text_px)
+            .max(2.0);
+        centered_shadow(
+            hud,
+            (x + w * 0.5).round(),
+            (y + h * 0.5 - 3.5 * label_px).round(),
+            label_px,
+            [1.0, 1.0, 1.0, 0.95],
+            label,
+        );
+    }
 }
 
 /// Dibuja texto centrado horizontalmente en `cx`, con sombra y alineado a

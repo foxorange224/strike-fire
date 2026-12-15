@@ -33,7 +33,9 @@ use sf_common::world::{Block, Floor, Material, World};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
-use winit::event::{DeviceEvent, DeviceId, ElementState, MouseScrollDelta, WindowEvent};
+use winit::event::{
+    DeviceEvent, DeviceId, ElementState, MouseScrollDelta, Touch, TouchPhase, WindowEvent,
+};
 use winit::event_loop::{ActiveEventLoop, DeviceEvents};
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::window::WindowId;
@@ -44,6 +46,7 @@ use crate::ragdoll::Ragdoll;
 use crate::render::player::PlayerView;
 use crate::render::skin::loader::{self, ModCatalog};
 use crate::render::{MapAction, MinimapEditorAction, ModsAction, Renderer, ScoreboardData};
+use crate::touch::{LOOK_SENS_MUL, PointerKind, TAP_SLOP, TouchButton, TouchLayout, TouchState};
 use crate::view::Camera;
 use glow::HasContext;
 use sf_common::combat::{HitZone, closest_zone};
@@ -469,6 +472,9 @@ pub struct App {
     find_scan: Option<std::sync::mpsc::Receiver<Vec<crate::net::LanServer>>>,
     mouse_pos: (f32, f32),
     mouse_left_down: bool,
+    /// Dedicados de pantalla táctil: joystick, mirada, botones y puntero de
+    /// menú. En escritorio no llegan toques y todo queda a cero.
+    touch: TouchState,
     modifiers: ModifiersState,
     menu_clicked: bool,
     menu_cooldown: f32,
@@ -654,6 +660,7 @@ impl App {
             find_scan: None,
             mouse_pos: (0.0, 0.0),
             mouse_left_down: false,
+            touch: TouchState::new(),
             modifiers: ModifiersState::default(),
             menu_clicked: false,
             menu_cooldown: 0.0,
@@ -2024,13 +2031,17 @@ impl App {
         let axis = |positive: KeyCode, negative: KeyCode| {
             (self.input.is_down(positive) as i32 - self.input.is_down(negative) as i32) as f32
         };
+        // El joystick táctil se suma al teclado y se acota: un dedo al fondo
+        // no puede pedir más velocidad que mantener las dos teclas.
+        let (touch_side, touch_forward) = self.touch.move_axis;
         InputCommand {
-            forward: axis(keys.forward, keys.back),
-            strafe: axis(keys.right, keys.left),
-            jump: self.input.is_down(keys.jump),
-            sneak: self.input.is_down(keys.sneak),
+            forward: (axis(keys.forward, keys.back) + touch_forward).clamp(-1.0, 1.0),
+            strafe: (axis(keys.right, keys.left) + touch_side).clamp(-1.0, 1.0),
+            jump: self.input.is_down(keys.jump) || self.touch.is_held(TouchButton::Jump),
+            sneak: self.input.is_down(keys.sneak) || self.touch.is_held(TouchButton::Sneak),
             sprint: self.input.is_down(keys.sprint)
-                || (self.sprint_latched && self.input.is_down(keys.forward)),
+                || (self.sprint_latched && self.input.is_down(keys.forward))
+                || self.touch.is_held(TouchButton::Sprint),
             yaw: self.camera.yaw,
             pitch: self.camera.pitch,
         }
@@ -3705,6 +3716,23 @@ impl App {
             }
         }
 
+        // La mirada con el dedo se aplica una vez por frame, antes de mandar
+        // la intención al servidor. Si no toca (o no corresponde: muerte,
+        // mapa, chat) el delta se descarta en vez de acumularse.
+        let (look_dx, look_dy) = self.touch.take_look_delta();
+        if (look_dx != 0.0 || look_dy != 0.0)
+            && self.app_state == AppState::Playing
+            && !self.dead
+            && !self.map_open
+            && !self.chat.open
+        {
+            self.camera.look_delta(
+                look_dx,
+                look_dy,
+                self.settings.mouse_sensitivity * LOOK_SENS_MUL,
+            );
+        }
+
         // Física autoritativa en pasos fijos. El render usa el último estado
         // simulado; la interpolación con `alpha` llegará con la red (Paso 5).
         let input = self.build_input();
@@ -4141,6 +4169,23 @@ impl App {
                 look_dir(render_camera.yaw, render_camera.pitch) * mod_camera.dist;
         }
         renderer.preview_pose = self.mod_pose;
+        // Controles táctiles: solo en partida viva y sin mapa desplegado.
+        // El overlay se pinta dentro del HUD, así que el modo cine (F1) lo
+        // oculta automáticamente al apagar el HUD.
+        renderer.touch_overlay = if self.touch.seen
+            && self.app_state == AppState::Playing
+            && !self.dead
+            && !self.map_open
+        {
+            let (screen_w, screen_h) = (width as f32, height as f32);
+            Some(self.touch.overlay(
+                screen_w,
+                screen_h,
+                crate::render::ui_scale(screen_w, screen_h),
+            ))
+        } else {
+            None
+        };
         // El panel F3 solo se construye cuando está abierto; si el driver no
         // expone la GPU, `gpu_percent` queda en None y se muestra «GPU N/D».
         let debug_info = self.show_debug.then(|| DebugInfo {
@@ -4305,6 +4350,232 @@ impl App {
         self.menu_clicked = false;
         if close_map_after {
             self.close_map();
+        }
+    }
+    /// Punto inicial de un clic o toque sobre los menús. Devuelve `true` si
+    /// el punto cayó en un campo de texto, que entonces toma foco y cursor.
+    fn press_menu_at(&mut self, shift: bool) -> bool {
+        // Los campos de texto se dibujan cada frame y guardan su geometría:
+        // un clic dentro coloca el cursor y enfoca sin activar el botón que
+        // hubiera debajo.
+        let hit_field = (self.app_state == AppState::Menu || self.chat.open)
+            && self.text_fields.press_at(self.mouse_pos, shift).is_some();
+        // El apodo de Ajustes vive en General: si se pulsa su campo,
+        // selecciona también la fila para que el teclado sepa qué ajuste
+        // editar (el foco del campo por sí solo no basta).
+        if hit_field
+            && self.menu_screen == MenuScreen::Settings
+            && self.text_fields.focused() == Some(TextFieldId::Nickname)
+        {
+            self.settings_ui.select_category(SettingsCategory::General);
+            if let Some(index) = SettingsCategory::General
+                .settings()
+                .iter()
+                .position(|id| *id == SettingId::PlayerName)
+            {
+                self.settings_ui.selected = index;
+            }
+        }
+        hit_field
+    }
+
+    /// Traduce un toque de la pantalla a la intención del jugador o del menú.
+    ///
+    /// En partida el joystick vive abajo a la izquierda, el resto de la
+    /// pantalla gira la cámara y los botones virtuales responden al toque; en
+    /// los menús el toque hace de ratón: clic al soltar sin moverse y
+    /// arrastre para desplazar listas, girar la vista previa o mover el mapa.
+    fn on_touch(&mut self, event: Touch) {
+        let (width, height) = (self.size.0 as f32, self.size.1 as f32);
+        if width <= 0.0 || height <= 0.0 {
+            return;
+        }
+        let layout = TouchLayout::new(width, height, crate::render::ui_scale(width, height));
+        let pos = (event.location.x as f32, event.location.y as f32);
+        self.touch.seen = true;
+        match event.phase {
+            TouchPhase::Started => self.touch_started(&layout, event.id, pos),
+            TouchPhase::Moved => self.touch_moved(&layout, event.id, pos),
+            TouchPhase::Ended | TouchPhase::Cancelled => self.touch_ended(event.id, pos),
+        }
+    }
+
+    /// Clasifica el inicio de un toque según lo que haya debajo.
+    fn touch_started(&mut self, layout: &TouchLayout, id: u64, pos: (f32, f32)) {
+        self.mouse_pos = pos;
+        // Cargando no hay nada que tocar; ignorar el dedo evita dejar un clic
+        // latente que la primera pantalla de menú activaría sola.
+        if self.app_state == AppState::Loading {
+            return;
+        }
+        let playing = self.app_state == AppState::Playing;
+        if playing && !self.dead && !self.map_open && !self.chat.open {
+            if let Some(button) = layout.hit_button(pos.0, pos.1) {
+                if button.is_hold() {
+                    self.touch.button_down(id, button);
+                } else {
+                    self.touch_action(button);
+                }
+                return;
+            }
+            if layout.in_joystick_zone(pos.0, pos.1) {
+                self.touch.joy_start(id, pos);
+                return;
+            }
+            self.touch.look_start(id, pos);
+            return;
+        }
+
+        // Menús, pausa, mapa, chat y muerte: un solo dedo como puntero.
+        if self.touch.pointer_active() {
+            return;
+        }
+        // El mapa, el editor y los arrastres del ratón (slider y vista previa)
+        // empiezan al pulsar, no al soltar; si no, arrastrarlos sería imposible.
+        let in_menu = self.app_state == AppState::Menu;
+        let consumed = self.map_open
+            || (in_menu
+                && (self.menu_screen == MenuScreen::MinimapEditor
+                    || self
+                        .renderer
+                        .as_ref()
+                        .is_some_and(|renderer| renderer.hit_settings_slider(pos))
+                    || self.menu_preview_hit(pos)));
+        let kind = if consumed {
+            if self.menu_cooldown <= 0.0 {
+                self.menu_clicked = true;
+            }
+            PointerKind::Consumed
+        } else if self.press_menu_at(false) {
+            PointerKind::Text
+        } else {
+            // Un toque fuera de un campo de texto saca el foco del campo.
+            if self.app_state == AppState::Menu && self.text_fields.menu_focus().is_some() {
+                self.text_fields.blur();
+            }
+            PointerKind::Free
+        };
+        self.mouse_left_down = true;
+        self.touch.pointer_start(id, pos, kind);
+    }
+
+    /// ¿Está el punto dentro de la vista previa 3D, que gira con el dedo?
+    fn menu_preview_hit(&self, pos: (f32, f32)) -> bool {
+        if self.app_state != AppState::Menu {
+            return false;
+        }
+        let (width, height) = (self.size.0, self.size.1);
+        let rect = match self.menu_screen {
+            MenuScreen::Main => crate::render::menu_preview_rect(width, height),
+            MenuScreen::Appearance => crate::render::appearance_preview_rect(width, height),
+            _ => return false,
+        };
+        pos.0 >= rect.0 && pos.0 <= rect.0 + rect.2 && pos.1 >= rect.1 && pos.1 <= rect.1 + rect.3
+    }
+
+    /// Mueve un dedo activo: mirada, joystick o puntero de menú.
+    fn touch_moved(&mut self, layout: &TouchLayout, id: u64, pos: (f32, f32)) {
+        if self.touch.look_move(id, pos) {
+            return;
+        }
+        if self.touch.joy_move(id, pos, layout.joy.2) {
+            return;
+        }
+        let Some(movement) = self.touch.pointer_move(id, pos) else {
+            return;
+        };
+        self.mouse_pos = pos;
+        match movement.kind {
+            PointerKind::Text => self.text_fields.drag_to(pos),
+            // El mapa, la vista previa y los sliders los arrastra el renderer
+            // con `mouse_pos` y `mouse_left_down`, igual que con el ratón.
+            PointerKind::Consumed => {}
+            PointerKind::Free => {
+                if movement.moved >= TAP_SLOP {
+                    self.apply_touch_scroll(movement.dy);
+                }
+            }
+        }
+    }
+
+    /// Desplaza con el dedo las listas que en escritorio usa la rueda: 30 px
+    /// de dedo equivalen a una línea de rueda, con el mismo sentido.
+    fn apply_touch_scroll(&mut self, dy: f32) {
+        if dy == 0.0 {
+            return;
+        }
+        if self.chat.open {
+            self.chat.scroll_by((-dy / 10.0).round() as i32);
+        } else if self.app_state == AppState::Menu {
+            match self.menu_screen {
+                MenuScreen::Settings => {
+                    self.settings_ui.scroll = (self.settings_ui.scroll - dy).max(0.0);
+                }
+                MenuScreen::Mods | MenuScreen::Appearance => {
+                    self.mods_scroll = (self.mods_scroll - dy).max(0.0);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Levanta un dedo: cierra joystick, mirada, botones o el puntero.
+    fn touch_ended(&mut self, id: u64, pos: (f32, f32)) {
+        if let Some(end) = self.touch.pointer_end(id) {
+            self.mouse_pos = pos;
+            self.mouse_left_down = false;
+            self.text_fields.release_drag();
+            // El clic se resuelve al soltar: si el dedo se movió, fue un
+            // arrastre (scroll, mapa, lista) y no debe pulsar nada.
+            if end.tap && self.menu_cooldown <= 0.0 {
+                if self.app_state == AppState::Playing && self.dead {
+                    // La muerte revive con cualquier tecla tras la protección;
+                    // aquí el equivalente es un toque limpio.
+                    if self.death_revive_allowed {
+                        self.request_respawn();
+                    }
+                } else {
+                    self.menu_clicked = true;
+                }
+            }
+        }
+        self.touch.joy_end(id);
+        self.touch.look_end(id);
+        self.touch.button_up(id);
+    }
+
+    /// Acción de un botón virtual de un solo toque. Los de mantenimiento
+    /// (salto, agacharse, esprint) ya se han pulsado en `touch_started`.
+    fn touch_action(&mut self, button: TouchButton) {
+        let playing = self.app_state == AppState::Playing && !self.dead;
+        match button {
+            TouchButton::Melee => {
+                if playing {
+                    self.do_melee();
+                }
+            }
+            TouchButton::Grenade => {
+                if playing {
+                    self.throw_grenade();
+                }
+            }
+            TouchButton::Pause => {
+                if playing && !self.map_open {
+                    self.app_state = AppState::Paused;
+                    self.menu_cooldown = 0.0;
+                    self.release_cursor();
+                }
+            }
+            TouchButton::Map => {
+                if playing {
+                    if self.map_open {
+                        self.close_map();
+                    } else {
+                        self.open_map();
+                    }
+                }
+            }
+            TouchButton::Jump | TouchButton::Sneak | TouchButton::Sprint => {}
         }
     }
 }
@@ -4522,6 +4793,7 @@ impl ApplicationHandler for App {
             WindowEvent::Focused(false) => {
                 self.input.clear();
                 self.sprint_latched = false;
+                self.touch.clear_active();
                 self.release_cursor();
             }
             WindowEvent::MouseInput {
@@ -4538,6 +4810,7 @@ impl ApplicationHandler for App {
                 self.modifiers = modifiers.state();
             }
             WindowEvent::KeyboardInput { event, .. } => self.on_keyboard(event_loop, &event),
+            WindowEvent::Touch(touch) => self.on_touch(touch),
             WindowEvent::CursorMoved { position, .. } => {
                 self.mouse_pos = (position.x as f32, position.y as f32);
                 if self.mouse_left_down {
@@ -4584,24 +4857,7 @@ impl ApplicationHandler for App {
                     // geometría: un clic dentro coloca el cursor y enfoca sin
                     // activar el botón que hubiera debajo.
                     let shift = self.modifiers.shift_key();
-                    let hit_field = (self.app_state == AppState::Menu || self.chat.open)
-                        && self.text_fields.press_at(self.mouse_pos, shift).is_some();
-                    // El apodo de Ajustes vive en General: si se pulsa su campo,
-                    // selecciona también la fila para que el teclado sepa qué
-                    // ajuste editar (el foco del campo por sí solo no basta).
-                    if hit_field
-                        && self.menu_screen == MenuScreen::Settings
-                        && self.text_fields.focused() == Some(TextFieldId::Nickname)
-                    {
-                        self.settings_ui.select_category(SettingsCategory::General);
-                        if let Some(index) = SettingsCategory::General
-                            .settings()
-                            .iter()
-                            .position(|id| *id == SettingId::PlayerName)
-                        {
-                            self.settings_ui.selected = index;
-                        }
-                    }
+                    let hit_field = self.press_menu_at(shift);
                     if !hit_field {
                         self.menu_clicked = true;
                         // Un clic fuera de un campo de texto saca el foco

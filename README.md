@@ -25,14 +25,16 @@ ES 2.0 (GLSL ES 100) en Android.
 | **TDM y servidor dedicado** (equipos equilibrados, sin fuego amigo, `--dedicated`) | ✅ |
 | **Mods Lua puros** (manifiesto `mod.lua`, texturas por clave, `SF_MODS_DIR`) | ✅ |
 | **Netcode v6** (inputs con `seq`/ack, snapshots a 30 Hz, interpolación, revisión y resync del mundo) | ✅ |
-| **Android** (NativeActivity, ciclo de vida, GLES 2.0, assets internos) | 🟡 APK arm64/x86_64 compilado y probado en móvil arm64; falta entrada táctil y probar x86_64 |
+| **Android** (NativeActivity, ciclo de vida, GLES 2.0, assets internos, entrada táctil, UI ×1.5) | 🟡 APK arm64/x86_64 compilado y probado en móvil arm64; falta validar el táctil en el dispositivo y probar x86_64 |
 
 ## Próximo bloque
 
 El APK Android compila, está firmado y ya se ha probado en un Redmi 8A
 (LMODroid 6.2 / API 35, Adreno 505): arranca, extrae los assets, dibuja el
-menú con GLES y sobrevive a Home → volver. Faltan la entrada táctil, la prueba
-en un emulador x86_64 y la keystore definitiva, siguiendo la
+menú con GLES y sobrevive a Home → volver. Ya incluye entrada táctil
+(joystick, mirada, botones virtuales y menús con clic/arrastre) e interfaz
+agrandada un 50 % en móvil, aunque falta validarla en el dispositivo. Faltan
+también la prueba en un emulador x86_64 y la keystore definitiva, siguiendo la
 [guía Android](docs/android.md). El netcode v6 conserva su
 [documento de diseño](docs/v6-red.md) como referencia.
 

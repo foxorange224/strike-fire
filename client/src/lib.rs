@@ -14,6 +14,7 @@ mod ragdoll;
 mod render;
 mod settings;
 mod system;
+mod touch;
 mod ui;
 mod view;
 mod voice;

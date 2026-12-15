@@ -139,7 +139,12 @@ mod tests {
             GRAPHICS_MESSAGE,
             "No cumple con los requisitos minimos graficos de OpenGL para poder ejecutar este juego correctamente, si quiere de todas maneras ejecutarlo, lo podra hacer mediante software."
         );
-        assert_eq!(SOFTWARE_BUTTON, "Ejecutar por software");
-        assert_eq!(CLOSE_BUTTON, "Cerrar");
+        // Android no tiene diálogo nativo: esas etiquetas solo existen en
+        // Linux y Windows, igual que el diálogo que las usa.
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        {
+            assert_eq!(SOFTWARE_BUTTON, "Ejecutar por software");
+            assert_eq!(CLOSE_BUTTON, "Cerrar");
+        }
     }
 }

@@ -12,6 +12,29 @@ use glow::HasContext;
 use super::font::{self, GLYPH_H, GLYPH_W};
 use super::gl::Shader;
 
+/// Multiplicador de la interfaz en pantallas táctiles. El layout (botones,
+/// paneles, barras) crece un 50 % para que los dedos tengan sitio; en
+/// escritorio es 1 y no cambia nada.
+#[cfg(target_os = "android")]
+pub const TOUCH_UI_MUL: f32 = 1.5;
+#[cfg(not(target_os = "android"))]
+pub const TOUCH_UI_MUL: f32 = 1.0;
+
+/// Tamaño de letra de los menús para una escala de layout dada. Debe seguir
+/// a `Hud::begin`: en escritorio coincide con `px.max(2.0)` (2 px salvo a
+/// partir de 1440p), y en táctil el texto crece al ritmo del layout para que
+/// siga siendo legible sobre un móvil.
+pub fn text_scale_from(layout: f32) -> f32 {
+    #[cfg(target_os = "android")]
+    {
+        (layout * 2.0).round().clamp(2.0, 3.0)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        layout.round().clamp(2.0, 3.0)
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 struct HudVertex {
@@ -161,13 +184,23 @@ impl Hud {
         // ventanas estrechas el HUD no crezca de más. 1x hasta 1080p, 2x a
         // partir de 1440p. Nunca fracciones: la fuente pixel-art quedaría
         // borrosa y los rectángulos caerían en medios píxeles.
+        //
+        // En táctil se multiplica por `TOUCH_UI_MUL` (1.5) para agrandar la
+        // interfaz en el móvil. La geometría sigue redondeándose al dibujar y
+        // los tamaños de letra pasan por `text_scale`, que sí son enteros.
         let by_height = height / 760.0;
         let by_width = width / 1280.0;
-        self.scale = by_height.min(by_width).round().clamp(1.0, 3.0);
+        self.scale = by_height.min(by_width).round().clamp(1.0, 3.0) * TOUCH_UI_MUL;
     }
 
     pub fn scale(&self) -> f32 {
         self.scale
+    }
+
+    /// Tamaño de letra de los menús para la escala de este frame. Siempre
+    /// entero: a 1.5x de layout el texto sube de 2 a 3 px sin borrosidad.
+    pub fn text_scale(&self) -> f32 {
+        text_scale_from(self.scale)
     }
 
     /// Ancho exacto de un texto, contando caracteres (no bytes UTF-8) y con
