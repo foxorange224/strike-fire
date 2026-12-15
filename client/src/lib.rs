@@ -6,6 +6,7 @@
 
 mod app;
 mod chat;
+mod gamepad;
 mod input;
 mod music;
 mod net;

@@ -55,6 +55,10 @@ rodio = { version = "0.23", default-features = false, features = [
 [target.'cfg(not(target_os = "android"))'.dependencies]
 arboard = { workspace = true }
 
+# Mandos de juego. En Android no se compila: winit 0.30 no le entrega ejes
+# ni botones de mando a la aplicación.
+gilrs = "0.11.2"
+
 [target.'cfg(target_os = "linux")'.dependencies]
 rfd = { version = "0.15.4", default-features = false, features = ["gtk3"] }
 

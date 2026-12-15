@@ -40,6 +40,7 @@ use winit::event_loop::{ActiveEventLoop, DeviceEvents};
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::window::WindowId;
 
+use crate::gamepad::GamepadState;
 use crate::input::InputState;
 use crate::platform::{GlWindow, dialog, graphics};
 use crate::ragdoll::Ragdoll;
@@ -479,6 +480,8 @@ pub struct App {
     /// Dedicados de pantalla táctil: joystick, mirada, botones y puntero de
     /// menú. En escritorio no llegan toques y todo queda a cero.
     touch: TouchState,
+    /// Mando de juego (solo escritorio; en Android queda vacío).
+    gamepad: GamepadState,
     modifiers: ModifiersState,
     menu_clicked: bool,
     menu_cooldown: f32,
@@ -671,6 +674,7 @@ impl App {
             mouse_pos: (0.0, 0.0),
             mouse_left_down: false,
             touch: TouchState::new(),
+            gamepad: GamepadState::default(),
             modifiers: ModifiersState::default(),
             menu_clicked: false,
             menu_cooldown: 0.0,
@@ -2093,17 +2097,24 @@ impl App {
         let axis = |positive: KeyCode, negative: KeyCode| {
             (self.input.is_down(positive) as i32 - self.input.is_down(negative) as i32) as f32
         };
-        // El joystick táctil se suma al teclado y se acota: un dedo al fondo
-        // no puede pedir más velocidad que mantener las dos teclas.
+        // El joystick táctil y el stick izquierdo del mando se suman al
+        // teclado y se acotan: un dedo al fondo (o el stick a tope) no puede
+        // pedir más velocidad que mantener las dos teclas.
         let (touch_side, touch_forward) = self.touch.move_axis;
+        let (pad_side, pad_forward) = self.gamepad.move_axis;
         InputCommand {
-            forward: (axis(keys.forward, keys.back) + touch_forward).clamp(-1.0, 1.0),
-            strafe: (axis(keys.right, keys.left) + touch_side).clamp(-1.0, 1.0),
-            jump: self.input.is_down(keys.jump) || self.touch.is_held(TouchButton::Jump),
-            sneak: self.input.is_down(keys.sneak) || self.touch.is_held(TouchButton::Sneak),
+            forward: (axis(keys.forward, keys.back) + touch_forward + pad_forward).clamp(-1.0, 1.0),
+            strafe: (axis(keys.right, keys.left) + touch_side + pad_side).clamp(-1.0, 1.0),
+            jump: self.input.is_down(keys.jump)
+                || self.touch.is_held(TouchButton::Jump)
+                || self.gamepad.is_held(TouchButton::Jump),
+            sneak: self.input.is_down(keys.sneak)
+                || self.touch.is_held(TouchButton::Sneak)
+                || self.gamepad.is_held(TouchButton::Sneak),
             sprint: self.input.is_down(keys.sprint)
                 || (self.sprint_latched && self.input.is_down(keys.forward))
-                || self.touch.is_held(TouchButton::Sprint),
+                || self.touch.is_held(TouchButton::Sprint)
+                || self.gamepad.is_held(TouchButton::Sprint),
             yaw: self.camera.yaw,
             pitch: self.camera.pitch,
         }
@@ -2292,6 +2303,7 @@ impl App {
                 &self.voice_devices,
                 &voice_status,
                 mic_level,
+                self.gamepad.name.as_deref(),
             )
         };
         // Consumir el clic siempre (evita que hover reactive cambios)
@@ -3756,6 +3768,7 @@ impl App {
         self.settings_ui.tick(frame_dt);
         self.minimap_editor.tick(frame_dt);
         self.touch_editor.tick(frame_dt);
+        self.gamepad.poll(frame_dt);
         if let Some((_, timer, _)) = &mut self.mods_toast {
             *timer -= frame_dt;
             if *timer <= 0.0 {
@@ -3905,8 +3918,12 @@ impl App {
 
         // La mirada con el dedo se aplica una vez por frame, antes de mandar
         // la intención al servidor. Si no toca (o no corresponde: muerte,
-        // mapa, chat) el delta se descarta en vez de acumularse.
-        let (look_dx, look_dy) = self.touch.take_look_delta();
+        // mapa, chat) el delta se descarta en vez de acumularse. El stick
+        // derecho del mando entra por el mismo camino, ya convertido en
+        // píxeles equivalentes de ratón.
+        let (touch_dx, touch_dy) = self.touch.take_look_delta();
+        let (pad_dx, pad_dy) = self.gamepad.take_look_delta();
+        let (look_dx, look_dy) = (touch_dx + pad_dx, touch_dy + pad_dy);
         if (look_dx != 0.0 || look_dy != 0.0)
             && self.app_state == AppState::Playing
             && !self.dead
@@ -3918,6 +3935,12 @@ impl App {
                 look_dy,
                 self.settings.mouse_sensitivity * LOOK_SENS_MUL,
             );
+        }
+
+        // Bordes de pulsación del mando: mismas acciones que los botones
+        // táctiles (golpe, granada, pausa, mapa, vista, panel).
+        for button in self.gamepad.take_pressed() {
+            self.touch_action(button);
         }
 
         // Física autoritativa en pasos fijos. El render usa el último estado

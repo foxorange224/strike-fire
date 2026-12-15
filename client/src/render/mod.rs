@@ -962,6 +962,7 @@ void main() {
         devices: &VoiceDevices,
         voice_status: &str,
         mic_level: f32,
+        gamepad_name: Option<&str>,
     ) -> MenuAction {
         // La geometría de los campos se renueva cada frame; un clic usa la del
         // frame anterior, que es exactamente lo que el jugador está viendo.
@@ -1244,6 +1245,10 @@ void main() {
             let list_top = top + pad;
             let footer_h = if ui.category == SettingsCategory::Voice {
                 36.0 * px
+            } else if ui.category == SettingsCategory::PhysicalControls {
+                // Pie con el mando conectado: dice de un vistazo si el
+                // juego lo está viendo o si aún no hay nada enchufado.
+                16.0 * px
             } else {
                 0.0
             };
@@ -1638,6 +1643,21 @@ void main() {
                         action = MenuAction::Rebind(i);
                     }
                 }
+            }
+
+            if ui.category == SettingsCategory::PhysicalControls {
+                let pad_line = match gamepad_name {
+                    Some(name) => format!("Mando: {name}"),
+                    None => "Mando: no conectado".to_string(),
+                };
+                let status_y = list_bottom + 2.0 * px;
+                let status_px = px.min(hud.text_pixel_to_fit(list_w, &pad_line));
+                let color = if gamepad_name.is_some() {
+                    [0.6, 0.95, 0.7, 1.0]
+                } else {
+                    [0.62, 0.68, 0.78, 1.0]
+                };
+                hud.text_shadow(list_x, status_y, status_px, color, &pad_line);
             }
 
             if ui.category == SettingsCategory::Voice {

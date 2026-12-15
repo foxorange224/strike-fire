@@ -299,6 +299,72 @@ lectura directa desde `AssetManager` para música.
   el portapapeles de `ui::text` queda como no-op en Android.
 - `sysinfo` puede devolver GPU desconocida; F3 debe mostrar N/D sin romper.
 
+## Ajustes y controles
+
+`client/src/settings.rs` es la única fuente de verdad de los ajustes, con
+`SettingsCategory::ALL` de seis categorías: General, Vídeo, Audio, Voz,
+Controles táctiles y Controles físicos.
+
+- **General**: nombre de jugador y el interruptor del panel F3
+  (`Settings.debug_panel`). El estado vive solo ahí: la tecla F3, el menú y
+  el botón táctil leen y escriben el mismo campo, y F3 en teclado alterna sin
+  tocar el disco (`settings::save` hace `fsync` y no conviene llamarlo por
+  frame).
+- **Vídeo**: en Android no aparece "Pantalla completa" (la ventana ya es
+  inmersiva y edge-to-edge); el resto de filas se generan con `#[cfg]`.
+- **Controles físicos**: sensibilidad del ratón más las teclas reasignables
+  (`BindAction::ALL`), con el índice desplazado por `base` para que la
+  selección por teclado no se salga de las filas. Un pie muestra
+  `Mando: <nombre>` o `Mando: no conectado`.
+- **Controles táctiles**: la fila "Editor de controles táctiles" abre
+  `MenuScreen::TouchEditor`.
+
+### Editor visual de controles táctiles
+
+Mismo patrón que el editor del minimapa (`MinimapEditorState` →
+`TouchEditorState`): el borrador se parte de los ajustes guardados al abrir y
+solo se escribe en `Settings` al pulsar Aplicar, que además guarda en disco.
+
+- `TouchSettings` (serializado en `settings.json`, con `#[serde(default)]`):
+  `size` global (0.6..1.6), `buttons: HashMap<TouchButton, TouchButtonCfg>` y
+  `joy`, cada uno con `dx/dy` **normalizados al ancho/alto de pantalla** (así
+  sobreviven a cambios de resolución) y `visible`. `validate()` recorta
+  valores no finitos al cargar; una entrada idéntica al predeterminado se
+  elimina para no ensuciar el JSON.
+- `TouchLayout::with_settings` aplica los ajustes; `TouchLayout::new` es la
+  geometría por defecto (solo en tests) y la referencia sobre la que el
+  editor mide los `dx/dy`. El joystick oculto deja radio 0: su zona deja de
+  capturar el dedo y la cámara gira en su lugar.
+- `draw_touch_editor` dibuja la pantalla real en miniatura dentro de un
+  lienzo, para que la lista y los paneles no tapen los controles de la
+  derecha; el arrastre se convierte en desplazamientos normalizados. Lista
+  lateral con visibilidad por control, slider de tamaño global y botones
+  Aplicar / Restaurar / Salir.
+- `TouchButton::Camera` (F5) y `TouchButton::Debug` (F3) comparten acciones
+  con el teclado vía `touch_action`; `cycle_view` es el recorrido de la
+  vista usado por tecla y por botón.
+
+### Mandos de juego (escritorio)
+
+`client/src/gamepad.rs` con **gilrs**, añadido en
+`[target.'cfg(not(target_os = "android"))'.dependencies]`: winit 0.30 no
+entrega ejes ni botones de mando a la aplicación en Android, así que allí el
+módulo compila vacío y el resto del código no lleva `#[cfg]`.
+
+- Muestreo una vez por frame en `render_frame`, antes de construir la
+  intención y de aplicar la mirada: `poll(dt)` drena la cola de eventos de
+  gilrs (si no, sus estados no se actualizan), aplica zona muerta con
+  reescalado y acumula el delta del stick derecho en píxeles equivalentes de
+  ratón, que entra por `Camera::look_delta` con la misma sensibilidad que el
+  ratón.
+- Stick izquierdo + cruceta → `move_axis`, sumado al teclado y al joystick
+  táctil y acotado a ±1 en `build_input`; botones mantendidos (A/B/LB) →
+  `is_held`, igual que los táctiles.
+- Los bordes de pulsación (golpe, granada, pausa, mapa, vista, panel) se
+  convierten en acciones con `touch_action`, así que el mando y los botones
+  táctiles no pueden divergir.
+- Mapeo estándar documentado en la cabecera del módulo.
+
 ## Entrada táctil
 
 Implementada en `client/src/touch.rs` (estado, geometría y tests) y
