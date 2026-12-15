@@ -1182,7 +1182,8 @@ void main() {
             let right_w = (w - margin - right_x).max(150.0 * px);
 
             let cat_gap = 6.0 * px;
-            let cat_h = (((bottom - top) - cat_gap * 4.0) / 5.0)
+            let cat_count = SettingsCategory::ALL.len() as f32;
+            let cat_h = (((bottom - top) - cat_gap * (cat_count - 1.0)) / cat_count)
                 .min(38.0 * px)
                 .max(18.0);
             for (i, category) in SettingsCategory::ALL.iter().enumerate() {
@@ -1283,9 +1284,296 @@ void main() {
                     None
                 };
 
-            if ui.category == SettingsCategory::Controls {
+            // Opciones normales de la categoría. En "Controles físicos" van
+            // encima de las filas de reasignación, que se dibujan después.
+            for (i, id) in ui.category.settings().iter().enumerate() {
+                let ry = list_top + i as f32 * (row_h + row_gap) - scroll;
+                if ry < list_top - 1.0 || ry + row_h > list_bottom + 1.0 {
+                    continue;
+                }
+                let hover = mouse.0 >= row_x
+                    && mouse.0 <= row_x + row_w
+                    && mouse.1 >= ry
+                    && mouse.1 <= ry + row_h;
+                let selected = ui.selected == i;
+                let bg = if selected {
+                    [0.22, 0.36, 0.58, 0.94]
+                } else if hover {
+                    [0.13, 0.19, 0.29, 0.9]
+                } else {
+                    [0.09, 0.12, 0.18, 0.88]
+                };
+                hud.rect(row_x, ry, row_w, row_h, bg);
+
+                let btn_sz = (26.0 * px).min(row_h * 0.62).max(14.0);
+                // Solo los ajustes que se incrementan/decrementan llevan
+                // steppers. El nombre se edita en su campo y las teclas se
+                // cambian haciendo clic en el valor.
+                let steppers = !matches!(
+                    id.kind(),
+                    SettingKind::Text | SettingKind::KeyBind(_) | SettingKind::Action
+                );
+                let plus_x = row_x + row_w - 8.0 * px - btn_sz;
+                let minus_x = plus_x - btn_sz - 5.0 * px;
+                let (val_x, value_w) = if steppers {
+                    let value_w = (120.0 * px).min(row_w * 0.34);
+                    (
+                        (minus_x - value_w - 6.0 * px).max(row_x + 8.0 * px),
+                        value_w,
+                    )
+                } else {
+                    // La fila de acción necesita más espacio para su
+                    // etiqueta larga; el botón sigue siendo holgado.
+                    let label_share = if matches!(id.kind(), SettingKind::Action) {
+                        0.55
+                    } else {
+                        0.48
+                    };
+                    let val_x = row_x + row_w * label_share;
+                    (val_x, (row_x + row_w - 8.0 * px - val_x).max(40.0))
+                };
+                let label_room = (val_x - row_x - 16.0 * px).max(20.0);
+                let label_px = mpx.min(hud.text_pixel_to_fit(label_room, id.label()));
+                hud.text_shadow(
+                    row_x + 10.0 * px,
+                    (ry + 6.0 * px).round(),
+                    label_px,
+                    [0.92, 0.96, 1.0, 1.0],
+                    id.label(),
+                );
+                let desc = id.description();
+                let desc_px = px.min(hud.text_pixel_to_fit(label_room, desc));
+                let desc_y = ry + 6.0 * px + 9.0 * label_px;
+                // En ventanas muy estrechas ni siquiera a 1 px cabe: es
+                // preferible ocultarla antes que invadir el botón/valor.
+                if hud.text_width(desc_px, desc) <= label_room
+                    && desc_y + 7.0 * desc_px <= ry + row_h - 2.0 * px
+                {
+                    hud.text_shadow(
+                        row_x + 10.0 * px,
+                        desc_y.round(),
+                        desc_px,
+                        [0.66, 0.72, 0.82, 1.0],
+                        desc,
+                    );
+                }
+
+                let by = ry + (row_h - btn_sz) * 0.5;
+                let minus_hover = steppers
+                    && mouse.0 >= minus_x
+                    && mouse.0 <= minus_x + btn_sz
+                    && mouse.1 >= by
+                    && mouse.1 <= by + btn_sz;
+                let plus_hover = steppers
+                    && mouse.0 >= plus_x
+                    && mouse.0 <= plus_x + btn_sz
+                    && mouse.1 >= by
+                    && mouse.1 <= by + btn_sz;
+                if steppers {
+                    for (bx, hover_btn, symbol) in
+                        [(minus_x, minus_hover, "-"), (plus_x, plus_hover, "+")]
+                    {
+                        hud.rect(
+                            bx,
+                            by,
+                            btn_sz,
+                            btn_sz,
+                            if hover_btn {
+                                [0.38, 0.44, 0.62, 0.95]
+                            } else {
+                                [0.16, 0.20, 0.29, 0.95]
+                            },
+                        );
+                        let sym_px = mpx.min((btn_sz / 5.5).max(1.0));
+                        hud.text_shadow(
+                            (bx + (btn_sz - hud.text_width(sym_px, symbol)) * 0.5).round(),
+                            (by + (btn_sz - 7.0 * sym_px) * 0.5).round(),
+                            sym_px,
+                            [1.0, 1.0, 1.0, 1.0],
+                            symbol,
+                        );
+                    }
+                }
+
+                let value_y = ry + 6.0 * px;
+                // El botón de acción ocupa menos que la fila; el clic debe
+                // limitarse a su caja para que no se active al pulsar el
+                // fondo de la fila.
+                let action_button_h = (row_h - 12.0 * px).max(22.0 * px);
+                let action_button_y = (ry + (row_h - action_button_h) * 0.5).round();
+                let value_hover = if matches!(id.kind(), SettingKind::Action) {
+                    mouse.0 >= val_x
+                        && mouse.0 <= val_x + value_w
+                        && mouse.1 >= action_button_y
+                        && mouse.1 <= action_button_y + action_button_h
+                } else {
+                    mouse.0 >= val_x
+                        && mouse.0 <= val_x + value_w
+                        && mouse.1 >= ry
+                        && mouse.1 <= ry + row_h
+                };
+                if matches!(id.kind(), SettingKind::Text) {
+                    let focused = text_fields.focused() == Some(TextFieldId::Nickname);
+                    let input = text_fields.get_mut(TextFieldId::Nickname);
+                    draw_text_input(
+                        hud,
+                        input,
+                        val_x,
+                        value_y,
+                        (row_x + row_w - 8.0 * px - val_x).max(30.0),
+                        mpx,
+                        focused,
+                        [1.0, 0.9, 0.55, 1.0],
+                        "Jugador",
+                    );
+                } else if matches!(id.kind(), SettingKind::Action) {
+                    let button_w = value_w;
+                    let button_h = action_button_h;
+                    let button_y = action_button_y;
+                    hud.rect(
+                        val_x,
+                        button_y,
+                        button_w,
+                        button_h,
+                        if value_hover {
+                            [0.38, 0.50, 0.72, 0.98]
+                        } else {
+                            [0.18, 0.24, 0.36, 0.96]
+                        },
+                    );
+                    let label = "Configurar";
+                    let label_px = mpx.min(hud.text_pixel_to_fit(button_w - 10.0 * px, label));
+                    let label_x =
+                        val_x + (button_w - hud.text_width(label_px, label)).max(0.0) * 0.5;
+                    hud.text_shadow(
+                        label_x.round(),
+                        (button_y + (button_h - 7.0 * label_px) * 0.5).round(),
+                        label_px,
+                        [1.0, 1.0, 1.0, 1.0],
+                        label,
+                    );
+                } else {
+                    let value = setting_value(settings, *id, devices);
+                    let val_px = mpx.min(hud.text_pixel_to_fit(value_w, &value));
+                    hud.text_shadow(
+                        (val_x + value_w - hud.text_width(val_px, &value)).round(),
+                        value_y.round(),
+                        val_px,
+                        [1.0, 0.9, 0.5, 1.0],
+                        &value,
+                    );
+                }
+
+                if id.is_slider() {
+                    let track_x = row_x + 10.0 * px;
+                    let track_w = (val_x - track_x - 8.0 * px).max(40.0);
+                    let track_y = (ry + row_h - 8.0 * px).round();
+                    let frac = settings.fraction(*id);
+                    let track_h = (3.0 * px).max(6.0);
+                    hud.rect(track_x, track_y, track_w, track_h, [0.06, 0.08, 0.12, 0.98]);
+                    hud.rect(
+                        track_x,
+                        track_y,
+                        track_w * frac,
+                        track_h,
+                        [0.35, 0.65, 0.95, 1.0],
+                    );
+                    // El tirador se centra en el carril: antes su altura
+                    // usaba `px.max(4.0)`, que a 2x lo estiraba a 28 px y
+                    // lo dejaba colgando por debajo de la barra.
+                    let knob_w = (4.0 * px).max(6.0);
+                    let knob_h = (7.0 * px).max(10.0);
+                    let knob_center = (track_x + track_w * frac)
+                        .clamp(track_x + knob_w * 0.5, track_x + track_w - knob_w * 0.5);
+                    hud.rect(
+                        (knob_center - knob_w * 0.5).round(),
+                        (track_y + track_h * 0.5 - knob_h * 0.5).round(),
+                        knob_w,
+                        knob_h,
+                        [0.92, 0.96, 1.0, 1.0],
+                    );
+                    let track_hover = mouse.0 >= track_x - 4.0 * px
+                        && mouse.0 <= track_x + track_w + 4.0 * px
+                        && mouse.1 >= track_y - 8.0 * px
+                        && mouse.1 <= track_y + 8.0 * px;
+                    slider_tracks.push((
+                        *id,
+                        track_x,
+                        track_w,
+                        (
+                            track_x - 4.0 * px,
+                            track_y - 8.0 * px,
+                            track_w + 8.0 * px,
+                            16.0 * px,
+                        ),
+                    ));
+                    if clicked && track_hover {
+                        ui.selected = i;
+                        let t = ((mouse.0 - track_x) / track_w).clamp(0.0, 1.0);
+                        settings.set_fraction(*id, t);
+                        let _ = crate::settings::save(settings);
+                        ui.saved_timer = 2.0;
+                        slider_drag = Some(*id);
+                    }
+                    if slider_drag == Some(*id) && mouse_down {
+                        let t = ((mouse.0 - track_x) / track_w).clamp(0.0, 1.0);
+                        settings.set_fraction(*id, t);
+                    }
+                }
+
+                let clickable_value = matches!(
+                    id.kind(),
+                    SettingKind::Toggle
+                        | SettingKind::Choice
+                        | SettingKind::InputDevice
+                        | SettingKind::OutputDevice
+                        | SettingKind::KeyBind(_)
+                        | SettingKind::Action
+                );
+                if clicked && value_hover && clickable_value {
+                    ui.selected = i;
+                    match id.kind() {
+                        SettingKind::KeyBind(action_bind) => {
+                            action = MenuAction::Rebind(bind_index(action_bind));
+                        }
+                        SettingKind::Action => {
+                            action = MenuAction::OpenMinimapEditor;
+                        }
+                        _ => {
+                            if let Some(next_action) = adjust(*id, 1, settings) {
+                                action = next_action;
+                            }
+                            ui.saved_timer = 2.0;
+                        }
+                    }
+                }
+                if clicked && minus_hover {
+                    ui.selected = i;
+                    if let Some(next_action) = adjust(*id, -1, settings) {
+                        action = next_action;
+                    }
+                    ui.saved_timer = 2.0;
+                }
+                if clicked && plus_hover {
+                    ui.selected = i;
+                    if let Some(next_action) = adjust(*id, 1, settings) {
+                        action = next_action;
+                    }
+                    ui.saved_timer = 2.0;
+                }
+                if clicked && hover && !minus_hover && !plus_hover && !value_hover {
+                    ui.selected = i;
+                }
+            }
+
+            // Reasignación de teclas, solo en "Controles físicos": van
+            // debajo de las opciones de la categoría en el mismo espacio de
+            // filas, así que el índice de selección se desplaza por `base`.
+            if ui.category == SettingsCategory::PhysicalControls {
+                let base = ui.category.settings().len();
                 for (i, bind) in BindAction::ALL.iter().enumerate() {
-                    let ry = list_top + i as f32 * (row_h + row_gap) - scroll;
+                    let row = base + i;
+                    let ry = list_top + row as f32 * (row_h + row_gap) - scroll;
                     if ry < list_top - 1.0 || ry + row_h > list_bottom + 1.0 {
                         continue;
                     }
@@ -1294,7 +1582,7 @@ void main() {
                         && mouse.1 >= ry
                         && mouse.1 <= ry + row_h;
                     let waiting = rebinding == Some(i);
-                    let selected = ui.selected == i;
+                    let selected = ui.selected == row;
                     let bg = if waiting {
                         [0.45, 0.30, 0.15, 0.95]
                     } else if selected {
@@ -1332,288 +1620,8 @@ void main() {
                         &key,
                     );
                     if clicked && hover {
-                        ui.selected = i;
+                        ui.selected = row;
                         action = MenuAction::Rebind(i);
-                    }
-                }
-            } else {
-                for (i, id) in ui.category.settings().iter().enumerate() {
-                    let ry = list_top + i as f32 * (row_h + row_gap) - scroll;
-                    if ry < list_top - 1.0 || ry + row_h > list_bottom + 1.0 {
-                        continue;
-                    }
-                    let hover = mouse.0 >= row_x
-                        && mouse.0 <= row_x + row_w
-                        && mouse.1 >= ry
-                        && mouse.1 <= ry + row_h;
-                    let selected = ui.selected == i;
-                    let bg = if selected {
-                        [0.22, 0.36, 0.58, 0.94]
-                    } else if hover {
-                        [0.13, 0.19, 0.29, 0.9]
-                    } else {
-                        [0.09, 0.12, 0.18, 0.88]
-                    };
-                    hud.rect(row_x, ry, row_w, row_h, bg);
-
-                    let btn_sz = (26.0 * px).min(row_h * 0.62).max(14.0);
-                    // Solo los ajustes que se incrementan/decrementan llevan
-                    // steppers. El nombre se edita en su campo y las teclas se
-                    // cambian haciendo clic en el valor.
-                    let steppers = !matches!(
-                        id.kind(),
-                        SettingKind::Text | SettingKind::KeyBind(_) | SettingKind::Action
-                    );
-                    let plus_x = row_x + row_w - 8.0 * px - btn_sz;
-                    let minus_x = plus_x - btn_sz - 5.0 * px;
-                    let (val_x, value_w) = if steppers {
-                        let value_w = (120.0 * px).min(row_w * 0.34);
-                        (
-                            (minus_x - value_w - 6.0 * px).max(row_x + 8.0 * px),
-                            value_w,
-                        )
-                    } else {
-                        // La fila de acción necesita más espacio para su
-                        // etiqueta larga; el botón sigue siendo holgado.
-                        let label_share = if matches!(id.kind(), SettingKind::Action) {
-                            0.55
-                        } else {
-                            0.48
-                        };
-                        let val_x = row_x + row_w * label_share;
-                        (val_x, (row_x + row_w - 8.0 * px - val_x).max(40.0))
-                    };
-                    let label_room = (val_x - row_x - 16.0 * px).max(20.0);
-                    let label_px = mpx.min(hud.text_pixel_to_fit(label_room, id.label()));
-                    hud.text_shadow(
-                        row_x + 10.0 * px,
-                        (ry + 6.0 * px).round(),
-                        label_px,
-                        [0.92, 0.96, 1.0, 1.0],
-                        id.label(),
-                    );
-                    let desc = id.description();
-                    let desc_px = px.min(hud.text_pixel_to_fit(label_room, desc));
-                    let desc_y = ry + 6.0 * px + 9.0 * label_px;
-                    // En ventanas muy estrechas ni siquiera a 1 px cabe: es
-                    // preferible ocultarla antes que invadir el botón/valor.
-                    if hud.text_width(desc_px, desc) <= label_room
-                        && desc_y + 7.0 * desc_px <= ry + row_h - 2.0 * px
-                    {
-                        hud.text_shadow(
-                            row_x + 10.0 * px,
-                            desc_y.round(),
-                            desc_px,
-                            [0.66, 0.72, 0.82, 1.0],
-                            desc,
-                        );
-                    }
-
-                    let by = ry + (row_h - btn_sz) * 0.5;
-                    let minus_hover = steppers
-                        && mouse.0 >= minus_x
-                        && mouse.0 <= minus_x + btn_sz
-                        && mouse.1 >= by
-                        && mouse.1 <= by + btn_sz;
-                    let plus_hover = steppers
-                        && mouse.0 >= plus_x
-                        && mouse.0 <= plus_x + btn_sz
-                        && mouse.1 >= by
-                        && mouse.1 <= by + btn_sz;
-                    if steppers {
-                        for (bx, hover_btn, symbol) in
-                            [(minus_x, minus_hover, "-"), (plus_x, plus_hover, "+")]
-                        {
-                            hud.rect(
-                                bx,
-                                by,
-                                btn_sz,
-                                btn_sz,
-                                if hover_btn {
-                                    [0.38, 0.44, 0.62, 0.95]
-                                } else {
-                                    [0.16, 0.20, 0.29, 0.95]
-                                },
-                            );
-                            let sym_px = mpx.min((btn_sz / 5.5).max(1.0));
-                            hud.text_shadow(
-                                (bx + (btn_sz - hud.text_width(sym_px, symbol)) * 0.5).round(),
-                                (by + (btn_sz - 7.0 * sym_px) * 0.5).round(),
-                                sym_px,
-                                [1.0, 1.0, 1.0, 1.0],
-                                symbol,
-                            );
-                        }
-                    }
-
-                    let value_y = ry + 6.0 * px;
-                    // El botón de acción ocupa menos que la fila; el clic debe
-                    // limitarse a su caja para que no se active al pulsar el
-                    // fondo de la fila.
-                    let action_button_h = (row_h - 12.0 * px).max(22.0 * px);
-                    let action_button_y = (ry + (row_h - action_button_h) * 0.5).round();
-                    let value_hover = if matches!(id.kind(), SettingKind::Action) {
-                        mouse.0 >= val_x
-                            && mouse.0 <= val_x + value_w
-                            && mouse.1 >= action_button_y
-                            && mouse.1 <= action_button_y + action_button_h
-                    } else {
-                        mouse.0 >= val_x
-                            && mouse.0 <= val_x + value_w
-                            && mouse.1 >= ry
-                            && mouse.1 <= ry + row_h
-                    };
-                    if matches!(id.kind(), SettingKind::Text) {
-                        let focused = text_fields.focused() == Some(TextFieldId::Nickname);
-                        let input = text_fields.get_mut(TextFieldId::Nickname);
-                        draw_text_input(
-                            hud,
-                            input,
-                            val_x,
-                            value_y,
-                            (row_x + row_w - 8.0 * px - val_x).max(30.0),
-                            mpx,
-                            focused,
-                            [1.0, 0.9, 0.55, 1.0],
-                            "Jugador",
-                        );
-                    } else if matches!(id.kind(), SettingKind::Action) {
-                        let button_w = value_w;
-                        let button_h = action_button_h;
-                        let button_y = action_button_y;
-                        hud.rect(
-                            val_x,
-                            button_y,
-                            button_w,
-                            button_h,
-                            if value_hover {
-                                [0.38, 0.50, 0.72, 0.98]
-                            } else {
-                                [0.18, 0.24, 0.36, 0.96]
-                            },
-                        );
-                        let label = "Configurar";
-                        let label_px = mpx.min(hud.text_pixel_to_fit(button_w - 10.0 * px, label));
-                        let label_x =
-                            val_x + (button_w - hud.text_width(label_px, label)).max(0.0) * 0.5;
-                        hud.text_shadow(
-                            label_x.round(),
-                            (button_y + (button_h - 7.0 * label_px) * 0.5).round(),
-                            label_px,
-                            [1.0, 1.0, 1.0, 1.0],
-                            label,
-                        );
-                    } else {
-                        let value = setting_value(settings, *id, devices);
-                        let val_px = mpx.min(hud.text_pixel_to_fit(value_w, &value));
-                        hud.text_shadow(
-                            (val_x + value_w - hud.text_width(val_px, &value)).round(),
-                            value_y.round(),
-                            val_px,
-                            [1.0, 0.9, 0.5, 1.0],
-                            &value,
-                        );
-                    }
-
-                    if id.is_slider() {
-                        let track_x = row_x + 10.0 * px;
-                        let track_w = (val_x - track_x - 8.0 * px).max(40.0);
-                        let track_y = (ry + row_h - 8.0 * px).round();
-                        let frac = settings.fraction(*id);
-                        let track_h = (3.0 * px).max(6.0);
-                        hud.rect(track_x, track_y, track_w, track_h, [0.06, 0.08, 0.12, 0.98]);
-                        hud.rect(
-                            track_x,
-                            track_y,
-                            track_w * frac,
-                            track_h,
-                            [0.35, 0.65, 0.95, 1.0],
-                        );
-                        // El tirador se centra en el carril: antes su altura
-                        // usaba `px.max(4.0)`, que a 2x lo estiraba a 28 px y
-                        // lo dejaba colgando por debajo de la barra.
-                        let knob_w = (4.0 * px).max(6.0);
-                        let knob_h = (7.0 * px).max(10.0);
-                        let knob_center = (track_x + track_w * frac)
-                            .clamp(track_x + knob_w * 0.5, track_x + track_w - knob_w * 0.5);
-                        hud.rect(
-                            (knob_center - knob_w * 0.5).round(),
-                            (track_y + track_h * 0.5 - knob_h * 0.5).round(),
-                            knob_w,
-                            knob_h,
-                            [0.92, 0.96, 1.0, 1.0],
-                        );
-                        let track_hover = mouse.0 >= track_x - 4.0 * px
-                            && mouse.0 <= track_x + track_w + 4.0 * px
-                            && mouse.1 >= track_y - 8.0 * px
-                            && mouse.1 <= track_y + 8.0 * px;
-                        slider_tracks.push((
-                            *id,
-                            track_x,
-                            track_w,
-                            (
-                                track_x - 4.0 * px,
-                                track_y - 8.0 * px,
-                                track_w + 8.0 * px,
-                                16.0 * px,
-                            ),
-                        ));
-                        if clicked && track_hover {
-                            ui.selected = i;
-                            let t = ((mouse.0 - track_x) / track_w).clamp(0.0, 1.0);
-                            settings.set_fraction(*id, t);
-                            let _ = crate::settings::save(settings);
-                            ui.saved_timer = 2.0;
-                            slider_drag = Some(*id);
-                        }
-                        if slider_drag == Some(*id) && mouse_down {
-                            let t = ((mouse.0 - track_x) / track_w).clamp(0.0, 1.0);
-                            settings.set_fraction(*id, t);
-                        }
-                    }
-
-                    let clickable_value = matches!(
-                        id.kind(),
-                        SettingKind::Toggle
-                            | SettingKind::Choice
-                            | SettingKind::InputDevice
-                            | SettingKind::OutputDevice
-                            | SettingKind::KeyBind(_)
-                            | SettingKind::Action
-                    );
-                    if clicked && value_hover && clickable_value {
-                        ui.selected = i;
-                        match id.kind() {
-                            SettingKind::KeyBind(action_bind) => {
-                                action = MenuAction::Rebind(bind_index(action_bind));
-                            }
-                            SettingKind::Action => {
-                                action = MenuAction::OpenMinimapEditor;
-                            }
-                            _ => {
-                                if let Some(next_action) = adjust(*id, 1, settings) {
-                                    action = next_action;
-                                }
-                                ui.saved_timer = 2.0;
-                            }
-                        }
-                    }
-                    if clicked && minus_hover {
-                        ui.selected = i;
-                        if let Some(next_action) = adjust(*id, -1, settings) {
-                            action = next_action;
-                        }
-                        ui.saved_timer = 2.0;
-                    }
-                    if clicked && plus_hover {
-                        ui.selected = i;
-                        if let Some(next_action) = adjust(*id, 1, settings) {
-                            action = next_action;
-                        }
-                        ui.saved_timer = 2.0;
-                    }
-                    if clicked && hover && !minus_hover && !plus_hover && !value_hover {
-                        ui.selected = i;
                     }
                 }
             }

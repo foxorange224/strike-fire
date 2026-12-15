@@ -443,8 +443,6 @@ pub struct App {
     applied_fullscreen: bool,
     /// Último estado de VSync aplicado a la superficie.
     applied_vsync: bool,
-    /// Panel de depuración F3.
-    show_debug: bool,
     /// CPU, RAM y GPU refrescadas una vez por segundo.
     system_stats: crate::system::SystemStats,
     system_timer: f32,
@@ -649,7 +647,6 @@ impl App {
             voice_devices_loaded: false,
             applied_fullscreen: false,
             applied_vsync: true,
-            show_debug: false,
             system_stats: crate::system::SystemStats::new(),
             system_timer: 1.0,
             gl_info: None,
@@ -1619,7 +1616,9 @@ impl App {
             }
             KeyCode::F3 => {
                 if self.app_state == AppState::Playing {
-                    self.show_debug = !self.show_debug;
+                    // El estado vive en Ajustes (General) para que el mismo
+                    // interruptor sirva para teclado, menú y botón táctil.
+                    self.settings.debug_panel = !self.settings.debug_panel;
                 }
             }
             KeyCode::KeyM => {
@@ -1884,8 +1883,8 @@ impl App {
                     KeyCode::ArrowUp => self.settings_ui.move_selection(-1),
                     KeyCode::ArrowDown => self.settings_ui.move_selection(1),
                     KeyCode::ArrowLeft => {
-                        if self.settings_ui.category == SettingsCategory::Controls {
-                            self.rebinding = Some(self.settings_ui.selected);
+                        if let Some(index) = self.settings_ui.selected_bind() {
+                            self.rebinding = Some(index);
                         } else if let Some(id) = self.settings_ui.selected_id()
                             && let Some(index) = self.adjust_setting(id, -1)
                         {
@@ -1893,8 +1892,8 @@ impl App {
                         }
                     }
                     KeyCode::ArrowRight | KeyCode::Enter | KeyCode::Space => {
-                        if self.settings_ui.category == SettingsCategory::Controls {
-                            self.rebinding = Some(self.settings_ui.selected);
+                        if let Some(index) = self.settings_ui.selected_bind() {
+                            self.rebinding = Some(index);
                         } else if let Some(id) = self.settings_ui.selected_id() {
                             if id == SettingId::MinimapPosition {
                                 self.open_minimap_editor();
@@ -4300,7 +4299,7 @@ impl App {
         };
         // El panel F3 solo se construye cuando está abierto; si el driver no
         // expone la GPU, `gpu_percent` queda en None y se muestra «GPU N/D».
-        let debug_info = self.show_debug.then(|| DebugInfo {
+        let debug_info = self.settings.debug_panel.then(|| DebugInfo {
             pos: self.player.position,
             mem_used_gb: self.system_stats.mem_used_gb,
             mem_total_gb: self.system_stats.mem_total_gb,

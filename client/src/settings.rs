@@ -228,16 +228,20 @@ pub enum SettingsCategory {
     Video,
     Audio,
     Voice,
-    Controls,
+    /// Botones virtuales y editor visual (sobre todo táctil).
+    TouchControls,
+    /// Teclado, ratón y mando: sensibilidad y reasignación de teclas.
+    PhysicalControls,
 }
 
 impl SettingsCategory {
-    pub const ALL: [SettingsCategory; 5] = [
+    pub const ALL: [SettingsCategory; 6] = [
         SettingsCategory::General,
         SettingsCategory::Video,
         SettingsCategory::Audio,
         SettingsCategory::Voice,
-        SettingsCategory::Controls,
+        SettingsCategory::TouchControls,
+        SettingsCategory::PhysicalControls,
     ];
 
     pub fn label(self) -> &'static str {
@@ -246,17 +250,28 @@ impl SettingsCategory {
             SettingsCategory::Video => "Video",
             SettingsCategory::Audio => "Audio",
             SettingsCategory::Voice => "Chat de voz",
-            SettingsCategory::Controls => "Controles",
+            SettingsCategory::TouchControls => "Controles táctiles",
+            SettingsCategory::PhysicalControls => "Controles físicos",
         }
     }
 
-    /// Opciones que se muestran en el panel derecho. Controles se dibuja
-    /// aparte porque sus filas son reasignaciones de teclas.
+    /// Opciones que se muestran en el panel derecho. Controles físicos añade
+    /// debajo sus filas de reasignación de teclas (se dibujan aparte).
     pub fn settings(self) -> &'static [SettingId] {
         match self {
-            SettingsCategory::General => &[SettingId::PlayerName, SettingId::MouseSensitivity],
+            SettingsCategory::General => &[SettingId::PlayerName, SettingId::DebugPanel],
+            // En Android no hay ventanas ni F11: "Pantalla completa" no
+            // tiene sentido y solo confunde en Ajustes.
+            #[cfg(not(target_os = "android"))]
             SettingsCategory::Video => &[
                 SettingId::Fullscreen,
+                SettingId::Vsync,
+                SettingId::Fov,
+                SettingId::ShowFps,
+                SettingId::MinimapPosition,
+            ],
+            #[cfg(target_os = "android")]
+            SettingsCategory::Video => &[
                 SettingId::Vsync,
                 SettingId::Fov,
                 SettingId::ShowFps,
@@ -277,7 +292,9 @@ impl SettingsCategory {
                 SettingId::MicVolume,
                 SettingId::VoicePositional,
             ],
-            SettingsCategory::Controls => &[],
+            // En el siguiente paso se rellena con el editor visual.
+            SettingsCategory::TouchControls => &[],
+            SettingsCategory::PhysicalControls => &[SettingId::MouseSensitivity],
         }
     }
 }
@@ -288,6 +305,11 @@ impl SettingsCategory {
 pub enum SettingId {
     PlayerName,
     MouseSensitivity,
+    /// Panel F3: posición, rendimiento y más. El interruptor vive en General
+    /// y también se puede pulsar con F3 o con el botón táctil.
+    DebugPanel,
+    /// Solo escritorio: en Android no se muestra ni se usa (sin ventanas).
+    #[cfg_attr(target_os = "android", allow(dead_code))]
     Fullscreen,
     Vsync,
     Fov,
@@ -325,6 +347,7 @@ impl SettingId {
         match self {
             SettingId::PlayerName => "Nombre",
             SettingId::MouseSensitivity => "Sensibilidad",
+            SettingId::DebugPanel => "Panel de depuración (F3)",
             SettingId::Fullscreen => "Pantalla completa",
             SettingId::Vsync => "Activar VSync",
             SettingId::Fov => "Campo de visión",
@@ -348,6 +371,7 @@ impl SettingId {
         match self {
             SettingId::PlayerName => "Nombre que se envía al conectar",
             SettingId::MouseSensitivity => "Velocidad del ratón",
+            SettingId::DebugPanel => "Posición, rendimiento y más (F3)",
             SettingId::Fullscreen => "Sin bordes (F11)",
             SettingId::Vsync => "Reduce tirones y cortes de pantalla (Recomendado)",
             SettingId::Fov => "Campo de visión vertical",
@@ -382,6 +406,7 @@ impl SettingId {
             SettingId::Fullscreen
             | SettingId::Vsync
             | SettingId::ShowFps
+            | SettingId::DebugPanel
             | SettingId::VoiceEnabled
             | SettingId::VoicePositional => SettingKind::Toggle,
             SettingId::MinimapPosition => SettingKind::Action,
@@ -407,6 +432,10 @@ pub struct Settings {
     pub fov: f32,
     /// Contador de FPS en la esquina superior izquierda.
     pub show_fps: bool,
+    /// Panel de depuración F3 (posición, rendimiento...). Vive en ajustes
+    /// para que se pueda activar desde General, con F3 o con el botón táctil
+    /// sin que haya dos estados que se pisen.
+    pub debug_panel: bool,
     pub minimap_x: f32,
     pub minimap_y: f32,
     /// Volumen general (incluye voz, música y efectos).
@@ -450,6 +479,7 @@ impl Default for Settings {
             mouse_sensitivity: 0.095,
             fov: 75.0,
             show_fps: true,
+            debug_panel: false,
             minimap_x: 0.85,
             minimap_y: 0.15,
             master_volume: 1.0,
@@ -536,6 +566,7 @@ impl Settings {
             SettingId::Fullscreen => self.fullscreen = !self.fullscreen,
             SettingId::Vsync => self.vsync = !self.vsync,
             SettingId::ShowFps => self.show_fps = !self.show_fps,
+            SettingId::DebugPanel => self.debug_panel = !self.debug_panel,
             SettingId::VoiceEnabled => self.voice_enabled = !self.voice_enabled,
             SettingId::VoicePositional => self.voice_positional = !self.voice_positional,
             SettingId::VoiceMode => {
@@ -597,6 +628,7 @@ impl Settings {
             SettingId::Fullscreen => yes_no(self.fullscreen),
             SettingId::Vsync => yes_no(self.vsync),
             SettingId::ShowFps => yes_no(self.show_fps),
+            SettingId::DebugPanel => yes_no(self.debug_panel),
             SettingId::VoiceEnabled => yes_no(self.voice_enabled),
             SettingId::VoicePositional => yes_no(self.voice_positional),
             SettingId::VoiceMode => self.voice_mode.label().to_string(),
@@ -644,13 +676,33 @@ impl SettingsUiState {
 
     pub fn rows(&self) -> usize {
         match self.category {
-            SettingsCategory::Controls => BindAction::ALL.len(),
+            // Sensibilidad arriba, reasignaciones de teclas debajo: la fila
+            // seleccionada comparte un único espacio de índices.
+            SettingsCategory::PhysicalControls => {
+                self.category.settings().len() + BindAction::ALL.len()
+            }
             other => other.settings().len(),
         }
     }
 
     pub fn selected_id(&self) -> Option<SettingId> {
         self.category.settings().get(self.selected).copied()
+    }
+
+    /// Índice en `BindAction::ALL` de la fila seleccionada, si es una fila de
+    /// reasignación de teclas (no una opción normal).
+    pub fn selected_bind(&self) -> Option<usize> {
+        if self.category != SettingsCategory::PhysicalControls {
+            return None;
+        }
+        let base = self.category.settings().len();
+        // `then_some` evalúa ya la resta: con `selected < base` habría
+        // restas sin comprobar en enteros sin signo.
+        if self.selected >= base {
+            Some(self.selected - base)
+        } else {
+            None
+        }
     }
 
     pub fn move_selection(&mut self, delta: i32) {
@@ -934,6 +986,35 @@ mod tests {
             SettingId::Vsync.description(),
             "Reduce tirones y cortes de pantalla (Recomendado)"
         );
+        // En Android no hay ventanas: el ajuste no aparece en la categoría.
+        #[cfg(target_os = "android")]
+        assert!(!video.contains(&SettingId::Fullscreen));
+    }
+
+    #[test]
+    fn la_sensibilidad_vive_en_controles_fisicos_y_f3_en_general() {
+        let fisicos = SettingsCategory::PhysicalControls.settings();
+        assert!(fisicos.contains(&SettingId::MouseSensitivity));
+        assert!(
+            !SettingsCategory::General
+                .settings()
+                .contains(&SettingId::MouseSensitivity)
+        );
+        let general = SettingsCategory::General.settings();
+        assert!(general.contains(&SettingId::DebugPanel));
+        assert!(matches!(SettingId::DebugPanel.kind(), SettingKind::Toggle));
+        // Controles físicos: la opción ocupa la primera fila y las teclas
+        // siguen debajo en el mismo espacio de índices.
+        let mut state = SettingsUiState {
+            category: SettingsCategory::PhysicalControls,
+            ..Default::default()
+        };
+        assert_eq!(state.rows(), fisicos.len() + BindAction::ALL.len());
+        assert_eq!(state.selected_id(), Some(SettingId::MouseSensitivity));
+        assert_eq!(state.selected_bind(), None);
+        state.move_selection(1);
+        assert_eq!(state.selected_id(), None);
+        assert_eq!(state.selected_bind(), Some(0));
     }
 
     #[test]
