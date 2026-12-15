@@ -114,26 +114,15 @@ impl ModCatalog {
     }
 }
 
-/// Piel resuelta al arrancar. Si la selección guardada ya no existe o falla,
-/// se usa la piel predeterminada y se devuelve un aviso para la UI.
+/// Resultado de cargar una entrada concreta del catálogo: su piel y sus
+/// scripts. La selección guardada al arrancar se resuelve con
+/// [`load_selected_textures`] y [`load_selected_scripts`].
 pub struct LoadedSkin {
     pub skin: Option<Skin>,
     /// Intérprete del `mod.lua` activo. Puede existir sin piel (addon) o
     /// convivir con ella en los mods mixtos.
     pub runtime: Option<ModRuntime>,
     pub active_id: Option<String>,
-    pub warning: Option<String>,
-}
-
-impl LoadedSkin {
-    fn default_skin(warning: Option<String>) -> Self {
-        Self {
-            skin: None,
-            runtime: None,
-            active_id: None,
-            warning,
-        }
-    }
 }
 
 impl SkinManifest {
@@ -389,18 +378,34 @@ pub fn load_entry(gl: &glow::Context, entry: &ModEntry) -> Result<LoadedSkin, St
         skin,
         runtime,
         active_id: entry.id().map(str::to_string),
-        warning: None,
     })
 }
 
-/// Resuelve la selección guardada al arrancar. Si el `id` ya no existe o el
-/// mod falla, se cae a la piel predeterminada con un aviso para la UI.
+/// Piel resuelta al arrancar, separada de los scripts para que la pantalla
+/// de carga pueda mostrar las etapas «texturas» y «scripts Lua» por
+/// separado. Si la selección guardada ya no existe o falla, se usa la piel
+/// procedimental y se devuelve un aviso para la UI.
+pub struct SelectedTextures {
+    pub skin: Option<Skin>,
+    pub active_id: Option<String>,
+    pub warning: Option<String>,
+    /// Mod del que faltan por cargar sus scripts (`mod.lua`); se pasa a
+    /// [`load_selected_scripts`] en la etapa siguiente.
+    pub scripts_id: Option<String>,
+}
+
+/// Carga solo la parte gráfica de la selección guardada (etapa «texturas»).
+/// Los scripts se piden aparte con [`load_selected_scripts`].
 ///
-/// - Campo ausente (`None`): comportamiento histórico, primer mod válido que
-///   se pueda cargar; si no hay ninguno, piel procedimental.
+/// - Campo ausente (`None`): comportamiento histórico, primer mod válido cuya
+///   piel se pueda cargar; si no hay ninguno, piel procedimental.
 /// - `Some("")`: piel procedimental.
 /// - `Some(id)`: ese mod; si ya no existe o falla, piel procedimental y aviso.
-pub fn load_selected(gl: &glow::Context, catalog: &ModCatalog, saved: Option<&str>) -> LoadedSkin {
+pub fn load_selected_textures(
+    gl: &glow::Context,
+    catalog: &ModCatalog,
+    saved: Option<&str>,
+) -> SelectedTextures {
     match saved {
         None => {
             let mut errors = Vec::new();
@@ -409,8 +414,15 @@ pub fn load_selected(gl: &glow::Context, catalog: &ModCatalog, saved: Option<&st
                 .iter()
                 .filter(|entry| entry.is_valid() && entry.has_skin())
             {
-                match load_entry(gl, entry) {
-                    Ok(loaded) => return loaded,
+                match load_entry_skin(gl, entry) {
+                    Ok(skin) => {
+                        return SelectedTextures {
+                            skin,
+                            active_id: entry.id().map(str::to_string),
+                            warning: None,
+                            scripts_id: scripts_id(entry),
+                        };
+                    }
                     Err(e) => errors.push(format!("{}: {e}", entry.name())),
                 }
             }
@@ -419,36 +431,103 @@ pub fn load_selected(gl: &glow::Context, catalog: &ModCatalog, saved: Option<&st
             } else {
                 Some(format!("Ningún mod se pudo cargar: {}", errors.join("; ")))
             };
-            LoadedSkin::default_skin(warning)
+            SelectedTextures {
+                skin: None,
+                active_id: None,
+                warning,
+                scripts_id: None,
+            }
         }
-        Some("") => LoadedSkin::default_skin(None),
+        Some("") => SelectedTextures {
+            skin: None,
+            active_id: None,
+            warning: None,
+            scripts_id: None,
+        },
         Some(id) => {
             if let Some(entry) = catalog.find(id) {
-                match load_entry(gl, entry) {
-                    Ok(mut loaded) => {
-                        loaded.warning = None;
-                        loaded
-                    }
-                    Err(e) => LoadedSkin::default_skin(Some(format!(
-                        "No se pudo cargar '{}': {e}",
-                        entry.name()
-                    ))),
+                match load_entry_skin(gl, entry) {
+                    Ok(skin) => SelectedTextures {
+                        skin,
+                        active_id: entry.id().map(str::to_string),
+                        warning: None,
+                        scripts_id: scripts_id(entry),
+                    },
+                    Err(e) => SelectedTextures {
+                        skin: None,
+                        active_id: None,
+                        warning: Some(format!("No se pudo cargar '{}': {e}", entry.name())),
+                        scripts_id: None,
+                    },
                 }
             } else if let Some(entry) = catalog.find_any(id) {
                 let reason = entry
                     .error
                     .clone()
                     .unwrap_or_else(|| "mod no válido".to_string());
-                LoadedSkin::default_skin(Some(format!(
-                    "El mod guardado '{}' no es válido: {reason}",
-                    entry.name()
-                )))
+                SelectedTextures {
+                    skin: None,
+                    active_id: None,
+                    warning: Some(format!(
+                        "El mod guardado '{}' no es válido: {reason}",
+                        entry.name()
+                    )),
+                    scripts_id: None,
+                }
             } else {
-                LoadedSkin::default_skin(Some(format!(
-                    "El mod guardado '{id}' ya no está en mods/."
-                )))
+                SelectedTextures {
+                    skin: None,
+                    active_id: None,
+                    warning: Some(format!("El mod guardado '{id}' ya no está en mods/.")),
+                    scripts_id: None,
+                }
             }
         }
+    }
+}
+
+/// Carga el intérprete del `mod.lua` del mod elegido en
+/// [`load_selected_textures`] (etapa «scripts Lua»). Devuelve `None` si el
+/// mod no tiene scripts o si el intérprete falla: la piel ya está cargada y
+/// un `mod.lua` roto no debe tirar abajo el resto de la carga (el motivo se
+/// deja en el log).
+pub fn load_selected_scripts(catalog: &ModCatalog, id: Option<&str>) -> Option<ModRuntime> {
+    let id = id?;
+    let entry = catalog.find(id)?;
+    if !entry.has_scripts() {
+        return None;
+    }
+    match load_runtime(entry, ModHost::Client) {
+        Ok(runtime) => Some(runtime),
+        Err(err) => {
+            log::error!(
+                "no se pudieron cargar los scripts de '{}': {err}",
+                entry.name()
+            );
+            None
+        }
+    }
+}
+
+/// Carga la piel de una entrada sin tocar sus scripts. Un addon sin piel
+/// (`Ok(None)`) no es un error: puede llevar scripts y nada más.
+fn load_entry_skin(gl: &glow::Context, entry: &ModEntry) -> Result<Option<Skin>, String> {
+    if let Some(error) = &entry.error {
+        return Err(error.clone());
+    }
+    if entry.has_skin() {
+        load_skin(gl, entry).map(Some)
+    } else {
+        Ok(None)
+    }
+}
+
+/// Id del mod si declara scripts que convenga cargar en la etapa siguiente.
+fn scripts_id(entry: &ModEntry) -> Option<String> {
+    if entry.has_scripts() {
+        entry.id().map(str::to_string)
+    } else {
+        None
     }
 }
 
@@ -755,6 +834,26 @@ mod = {
         assert!(catalog.appearance_entries(None).is_empty());
         // Un id que ya no existe tampoco inventa una fila.
         assert!(catalog.appearance_entries(Some("fantasma")).is_empty());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn los_scripts_se_cargan_en_su_propia_etapa() {
+        let root = temp_dir("scripts");
+        make_mod(&root, "bueno", "bueno", true);
+        make_mod(&root, "roto", "roto", false);
+        let catalog = scan_mods_in(&root);
+
+        // La etapa «scripts Lua» pide el intérprete del mod elegido en la
+        // etapa de texturas.
+        assert!(load_selected_scripts(&catalog, Some("bueno")).is_some());
+        // Un mod roto no tira abajo el resto de la carga: no hay runtime y
+        // el motivo se deja en el log.
+        assert!(load_selected_scripts(&catalog, Some("roto")).is_none());
+        // Ids inexistentes o selección desactivada no cargan nada.
+        assert!(load_selected_scripts(&catalog, Some("fantasma")).is_none());
+        assert!(load_selected_scripts(&catalog, None).is_none());
 
         let _ = fs::remove_dir_all(&root);
     }

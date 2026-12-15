@@ -329,6 +329,25 @@ Los logs se muestran en el chat (vía `ScriptLog`). Un error de sintaxis o una
 excepción en un script se convierte en un log de nivel `error` con el nombre
 del archivo y se pinta en rojo en el chat.
 
+## Pantalla de carga
+
+Al arrancar y al entrar a partida se usa la misma pantalla: la etapa actual
+en texto pequeño arriba a la izquierda («Cargando mapa…», «Cargando
+texturas…», «Cargando scripts Lua…») y una barra de progreso a todo ancho al
+pie de la pantalla. Las etapas y su progreso viven en `client/src/loading.rs`.
+
+- **Arranque**: el renderer se crea con un mundo vacío y la piel
+  procedimental para poder pintar la pantalla enseguida; después, una etapa
+  por frame, se construye la malla del mapa, se decodifica la piel guardada
+  y se carga el `mod.lua` del mod activo. Cada etapa se muestra como mínimo
+  0,4 s para que dé tiempo a leerla; al terminar se entra al menú.
+- **Unión a partida**: «Conectando…» hasta el `Welcome` del servidor y
+  después «Cargando mapa…», que espera el `WorldState` (los eventos de red
+  se procesan durante la carga, así que el mapa se construye antes de
+  aparecer en partida). Si el servidor anuncia el mapa base (revisión 0) no
+  vendrá ningún `WorldState` y no hay nada que esperar; si el mundo no
+  llega en 4 s se entra igualmente para no dejar la pantalla colgada.
+
 ## Estructura
 
 ```
@@ -363,6 +382,8 @@ Dentro de `client/src`:
 - `ui/text.rs` — campos de texto reutilizables (cursor, selección, portapapeles).
 - `chat.rs` — estado del chat (historial, desvanecimiento, scroll, autocompletado).
 - `voice.rs` — captura, remuestreo, PTT/umbral y mezcla de audio.
+- `loading.rs` — etapas de la pantalla de carga (arranque y unión), sus
+  textos y el progreso de la barra.
 - `music.rs` — bus de música con salida perezosa, volumen general × música y
   API `play_file`/`stop` para pistas base y futuras pistas de scripts/mods.
 - `ragdoll.rs` — simulación Verlet del cuerpo al morir (siete partículas con

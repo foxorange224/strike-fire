@@ -2160,12 +2160,16 @@ void main() {
         action
     }
 
+    /// Pantalla de carga: la etapa actual en texto pequeño arriba a la
+    /// izquierda (con el estado de conexión debajo, si lo hay) y una barra
+    /// de progreso a todo ancho al pie de la pantalla.
     pub fn draw_loading(
         &mut self,
         gl: &glow::Context,
         width: u32,
         height: u32,
         progress: f32,
+        stage: &str,
         status: Option<ConnectionStatus>,
     ) {
         unsafe {
@@ -2176,39 +2180,42 @@ void main() {
         let px = self.hud.scale();
         let mpx = hud::text_scale_from(px);
         let (w, h) = (width as f32, height as f32);
-        let cx = (w * 0.5).round();
-        let title = "Cargando...";
-        let title_px = mpx * 2.0;
-        centered_shadow(
-            &mut self.hud,
-            cx,
-            h * 0.45,
-            title_px,
-            [0.9, 0.95, 1.0, 1.0],
-            title,
-        );
-        let bar_w = 300.0 * px;
-        let bar_h = 20.0 * px;
-        let bx = (cx - bar_w * 0.5).round();
-        let by = (h * 0.55).round();
-        self.hud.rect(bx, by, bar_w, bar_h, [0.2, 0.2, 0.25, 0.9]);
+        let margin = (14.0 * px).round();
+
+        // Etapa actual, arriba a la izquierda. El tamaño es el de cualquier
+        // texto pequeño de la interfaz y se acota al ancho de la pantalla
+        // para que una etiqueta larga no se salga por la derecha.
+        let max_width = (w - margin * 2.0).max(1.0);
+        let stage_px = self
+            .hud
+            .text_pixel_to_fit(max_width, stage)
+            .min(mpx)
+            .max(1.0);
         self.hud
-            .rect(bx, by, bar_w * progress, bar_h, [0.3, 0.7, 0.4, 0.9]);
+            .text_shadow(margin, margin, stage_px, [0.9, 0.95, 1.0, 1.0], stage);
+
         if let Some(status) = status {
             let label = status.label();
-            let label_px = self
+            let status_px = self
                 .hud
-                .text_pixel_to_fit((w - 32.0 * px).max(1.0), label)
-                .min(mpx);
-            centered_shadow(
-                &mut self.hud,
-                cx,
-                (by + bar_h + 16.0 * px).round(),
-                label_px,
-                status.color(),
-                label,
-            );
+                .text_pixel_to_fit(max_width, label)
+                .min(mpx)
+                .max(1.0);
+            let y = margin + (stage_px * 7.0 + 6.0 * px).round();
+            self.hud
+                .text_shadow(margin, y, status_px, status.color(), label);
         }
+
+        // Barra a todo ancho al pie: sin margen a los lados, para que el
+        // ancho recorrido indique el total cargado.
+        let bar_h = (6.0 * px).round().max(3.0);
+        let by = (h - bar_h).floor();
+        self.hud.rect(0.0, by, w, bar_h, [0.1, 0.12, 0.16, 0.95]);
+        let filled = (w * progress.clamp(0.0, 1.0)).round();
+        if filled > 0.0 {
+            self.hud.rect(0.0, by, filled, bar_h, [0.3, 0.7, 0.4, 1.0]);
+        }
+
         let _ = self.hud.draw(gl);
         unsafe {
             gl.disable(glow::BLEND);

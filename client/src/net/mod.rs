@@ -78,6 +78,10 @@ pub struct NetClient {
     /// Nombre definitivo asignado por el servidor; puede llevar sufijo si el
     /// elegido ya estaba en uso.
     welcome_name: Arc<Mutex<Option<String>>>,
+    /// Revisión del mundo que anunció el último `Welcome`. 0 significa mapa
+    /// base: en ese caso el servidor no enviará `WorldState` y la etapa
+    /// «Cargando mapa…» de la unión no tiene nada que esperar.
+    welcome_world_revision: Arc<Mutex<u32>>,
     /// Eventos no periódicos (impactos, granadas, entradas/salidas). Los
     /// snapshots van aparte porque solo interesa el último; estos se conservan.
     events: Arc<Mutex<Vec<ServerMsg>>>,
@@ -115,6 +119,7 @@ impl NetClient {
         let session_id = new_session_id(&socket);
         let id = Arc::new(Mutex::new(None));
         let welcome_name = Arc::new(Mutex::new(None));
+        let welcome_world_revision = Arc::new(Mutex::new(0u32));
         let events = Arc::new(Mutex::new(Vec::new()));
         let voice = Arc::new(Mutex::new(Vec::new()));
         let ping_ms = Arc::new(AtomicU32::new(0));
@@ -130,6 +135,7 @@ impl NetClient {
         let input_history2 = input_history.clone();
         let id2 = id.clone();
         let welcome_name2 = welcome_name.clone();
+        let welcome_world_revision2 = welcome_world_revision.clone();
         let events2 = events.clone();
         let voice2 = voice.clone();
         let ping_ms2 = ping_ms.clone();
@@ -201,13 +207,19 @@ impl NetClient {
                                     id: wid,
                                     name,
                                     tick: welcome_tick,
-                                    ..
+                                    world_revision,
                                 } => {
-                                    if let Ok(mut id) = id2.lock() {
-                                        *id = Some(*wid);
+                                    // La revisión se publica antes que el id:
+                                    // quien ve `id()` ya debe poder saber si
+                                    // el servidor mandará `WorldState`.
+                                    if let Ok(mut revision) = welcome_world_revision2.lock() {
+                                        *revision = *world_revision;
                                     }
                                     if let Ok(mut assigned) = welcome_name2.lock() {
                                         *assigned = Some(name.clone());
+                                    }
+                                    if let Ok(mut id) = id2.lock() {
+                                        *id = Some(*wid);
                                     }
                                     // Un Hello repetido (Welcome perdido) no
                                     // debe reiniciar la interpolación ni la
@@ -338,6 +350,7 @@ impl NetClient {
             next_input_seq: AtomicU32::new(0),
             id,
             welcome_name,
+            welcome_world_revision,
             events,
             voice,
             ping_ms,
@@ -478,6 +491,16 @@ impl NetClient {
     /// Nombre que asignó el servidor (saneado y sin duplicados).
     pub fn welcome_name(&self) -> Option<String> {
         self.welcome_name.lock().ok().and_then(|n| n.clone())
+    }
+
+    /// Revisión del mundo que anunció el último `Welcome`. 0 (o todavía sin
+    /// `Welcome`) significa mapa base: el servidor no enviará `WorldState`.
+    pub fn welcome_world_revision(&self) -> u32 {
+        self.welcome_world_revision
+            .lock()
+            .ok()
+            .map(|rev| *rev)
+            .unwrap_or(0)
     }
 
     /// Vacía la cola de eventos no periódicos. El render llama a esto una vez

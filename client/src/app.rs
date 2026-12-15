@@ -42,6 +42,9 @@ use winit::window::WindowId;
 
 use crate::gamepad::GamepadState;
 use crate::input::InputState;
+use crate::loading::{
+    LOAD_JOIN_MAP_TIMEOUT, LOAD_STAGE_MIN, LoadOrigin, LoadStage, loading_progress,
+};
 use crate::platform::{GlWindow, dialog, graphics};
 use crate::ragdoll::Ragdoll;
 use crate::render::player::PlayerView;
@@ -490,6 +493,20 @@ pub struct App {
     /// morir para que la respiración no dé un salto.
     anim_time: f32,
     loading_timer: f32,
+    /// Origen de la pantalla de carga (arranque del proceso o unión) y etapa
+    /// que se está mostrando ahora mismo.
+    load_origin: LoadOrigin,
+    load_stage: LoadStage,
+    /// Segundos llevados en la etapa actual; es lo que mueve la barra.
+    load_stage_timer: f32,
+    /// `false` mientras la etapa actual no haya ejecutado su trabajo. Cada
+    /// etapa trabaja una sola vez, en el primer frame con contexto GL.
+    load_stage_started: bool,
+    /// Un `WorldState` completo se ha aplicado durante la unión: la etapa
+    /// «Cargando mapa…» ya tiene su materia prima.
+    join_world_received: bool,
+    /// Mod del que faltan por cargar los scripts en la etapa siguiente.
+    pending_scripts_id: Option<String>,
     /// Fase del ciclo de caminar/brazos, en radianes.
     walk_phase: f32,
     /// Amplitud del ciclo (0 quieto, 1 caminando, >1 esprintando).
@@ -634,7 +651,15 @@ impl App {
             player,
             camera,
             view_mode: ViewMode::FirstPerson,
-            app_state: AppState::Menu,
+            // La app arranca en la pantalla de carga: las etapas de mapa,
+            // texturas y scripts se ejecutan tras crear el renderer.
+            app_state: AppState::Loading,
+            load_origin: LoadOrigin::Startup,
+            load_stage: LoadStage::Map,
+            load_stage_timer: 0.0,
+            load_stage_started: false,
+            join_world_received: false,
+            pending_scripts_id: None,
             menu_screen: MenuScreen::Main,
             settings_return_pause: false,
             settings,
@@ -2141,9 +2166,12 @@ impl App {
                 .gl
                 .clear(glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT);
         }
-        let progress = (self.loading_timer / 0.6).clamp(0.0, 1.0);
-        let status = self.net.as_ref().map(|_| self.stats.connection);
-        renderer.draw_loading(&gl_window.gl, width, height, progress, status);
+        let progress = loading_progress(self.load_origin, self.load_stage, self.load_stage_timer);
+        let stage = self.load_stage.label();
+        // El estado de conexión solo tiene sentido al unirse; al arrancar no
+        // hay red de por medio.
+        let status = (self.load_origin == LoadOrigin::Join).then_some(self.stats.connection);
+        renderer.draw_loading(&gl_window.gl, width, height, progress, stage, status);
     }
 
     fn render_menu(&mut self) {
@@ -2373,8 +2401,9 @@ impl App {
                 self.rebinding = None;
                 self.text_fields.blur();
                 self.chat.close();
-                self.app_state = AppState::Loading;
-                self.loading_timer = 0.0;
+                // Jugar offline: sin red, así que la carga empieza por el
+                // mapa en lugar de por la conexión.
+                self.start_join_loading();
             }
             MenuAction::OpenPlay => {
                 self.text_fields.blur();
@@ -2736,8 +2765,7 @@ impl App {
                 self.net_needs_realign = false;
                 self.settings.recent_server = addr.to_string();
                 let _ = self.settings.save();
-                self.app_state = AppState::Loading;
-                self.loading_timer = 0.0;
+                self.start_join_loading();
             }
             Err(e) => {
                 let message = format!("No se pudo conectar a {addr}: {e}");
@@ -2745,6 +2773,145 @@ impl App {
                 self.find_error = Some(message);
             }
         }
+    }
+
+    /// Pone la pantalla de carga en modo unión. Sin red (jugar offline) no
+    /// hay nada que conectar, así que se empieza directamente por el mapa.
+    fn start_join_loading(&mut self) {
+        self.app_state = AppState::Loading;
+        self.loading_timer = 0.0;
+        self.load_origin = LoadOrigin::Join;
+        self.join_world_received = false;
+        let stage = if self.net.is_some() {
+            LoadStage::Connecting
+        } else {
+            LoadStage::Map
+        };
+        self.enter_load_stage(stage);
+    }
+
+    /// Cambia a otra etapa de la pantalla de carga y reinicia su reloj. El
+    /// trabajo de la etapa se ejecuta en el siguiente tick, cuando ya hay
+    /// renderer.
+    fn enter_load_stage(&mut self, stage: LoadStage) {
+        self.load_stage = stage;
+        self.load_stage_timer = 0.0;
+        self.load_stage_started = false;
+    }
+
+    /// Avanza la pantalla de carga: primero ejecuta el trabajo de la etapa
+    /// actual (una sola vez) y, cuando lleva el tiempo mínimo visible, pasa
+    /// a la siguiente. Sin renderer todavía no hay nada que hacer.
+    fn tick_loading(&mut self, frame_dt: f32) {
+        self.load_stage_timer += frame_dt;
+        if self.renderer.is_none() {
+            return;
+        }
+        if !self.load_stage_started {
+            self.load_stage_started = true;
+            self.run_load_stage();
+        }
+        if self.load_stage_timer < LOAD_STAGE_MIN {
+            return;
+        }
+        match self.load_origin {
+            LoadOrigin::Startup => self.tick_startup_load(),
+            LoadOrigin::Join => self.tick_join_load(),
+        }
+    }
+
+    /// Trabajo real de la etapa actual. Se ejecuta una sola vez por etapa:
+    /// en la unión el mapa lo manda el servidor y aquí no toca nada.
+    fn run_load_stage(&mut self) {
+        match self.load_stage {
+            LoadStage::Map => {
+                if self.load_origin == LoadOrigin::Startup {
+                    self.rebuild_world_mesh();
+                }
+            }
+            LoadStage::Textures => {
+                let selected = {
+                    let Some(gl_window) = self.gl_window.as_ref() else {
+                        return;
+                    };
+                    loader::load_selected_textures(
+                        &gl_window.gl,
+                        &self.mod_catalog,
+                        self.settings.skin_mod.as_deref(),
+                    )
+                };
+                self.active_skin = selected.active_id;
+                self.mods_notice = selected.warning;
+                self.pending_scripts_id = selected.scripts_id;
+                if let (Some(gl_window), Some(renderer)) =
+                    (self.gl_window.as_ref(), self.renderer.as_mut())
+                    && let Err(err) = renderer.replace_skin(&gl_window.gl, selected.skin)
+                {
+                    log::error!("no se pudo aplicar la piel: {err}");
+                }
+            }
+            LoadStage::Scripts => {
+                let pending = self.pending_scripts_id.take();
+                self.mod_runtime =
+                    loader::load_selected_scripts(&self.mod_catalog, pending.as_deref());
+            }
+            // No aparecen en el arranque.
+            LoadStage::Connecting => {}
+        }
+    }
+
+    /// Arranque: mapa, texturas y scripts; al terminar, al menú principal.
+    fn tick_startup_load(&mut self) {
+        match self.load_stage {
+            LoadStage::Map => self.enter_load_stage(LoadStage::Textures),
+            LoadStage::Textures => self.enter_load_stage(LoadStage::Scripts),
+            LoadStage::Scripts => {
+                log::info!("carga inicial completada");
+                self.app_state = AppState::Menu;
+                self.menu_cooldown = 0.0;
+            }
+            // No aparece en el arranque.
+            LoadStage::Connecting => {}
+        }
+    }
+
+    /// Unión: la etapa de conexión avanza con el `Welcome` y la del mapa
+    /// cuando el mundo llega del servidor (o se agota el margen por si los
+    /// fragmentos se pierden). Un mapa base (revisión 0) no traerá
+    /// `WorldState`, así que no hay nada que esperar.
+    fn tick_join_load(&mut self) {
+        match self.load_stage {
+            LoadStage::Connecting => {
+                if self.net.is_none() || self.net.as_ref().is_some_and(|net| net.id().is_some()) {
+                    self.enter_load_stage(LoadStage::Map);
+                }
+            }
+            LoadStage::Map => {
+                let server_revision = self
+                    .net
+                    .as_ref()
+                    .map(|net| net.welcome_world_revision())
+                    .unwrap_or(0);
+                let ready = self.join_world_received
+                    || server_revision == 0
+                    || self.load_stage_timer > LOAD_JOIN_MAP_TIMEOUT;
+                if ready {
+                    self.enter_playing();
+                }
+            }
+            // No aparecen al unirse.
+            LoadStage::Textures | LoadStage::Scripts => {}
+        }
+    }
+
+    /// Salta de la pantalla de carga a la partida.
+    fn enter_playing(&mut self) {
+        self.reset_player();
+        self.text_fields.blur();
+        self.chat.close();
+        self.app_state = AppState::Playing;
+        self.menu_cooldown = 0.0;
+        self.grab_cursor();
     }
 
     /// Vuelve a la búsqueda de servidores mostrando el motivo. Se usa cuando
@@ -2945,6 +3112,8 @@ impl App {
             .retain(|(revision, ..)| is_newer(*revision, self.world_revision));
         self.world_gap_since = None;
         self.rebuild_world_mesh();
+        // Durante la unión esto es lo que espera la etapa «Cargando mapa…».
+        self.join_world_received = true;
         log::info!(
             "mundo resincronizado: revisión {}, {} bloques, {} huecos",
             state.revision,
@@ -2988,6 +3157,8 @@ impl App {
             // anterior. El servidor nuevo reenvía su `WorldState` si hace
             // falta; hasta entonces no se arrastra geometría vieja.
             self.reset_world();
+            // Y la etapa «Cargando mapa…» vuelve a esperar ese mundo nuevo.
+            self.join_world_received = false;
             if let Some(name) = welcome_name
                 && self.assigned_name.as_deref() != Some(name.as_str())
             {
@@ -3832,29 +4003,28 @@ impl App {
                 log::warn!("conexión rechazada: {reason}");
                 self.abort_connection(reason);
             } else {
-                // Con red, la partida no empieza hasta recibir el Welcome (o
-                // hasta agotar 4 s). Antes se entraba a jugar a los 0.6 s y el
-                // jugador caía/movía antes de que el servidor lo conociera.
-                let connected = self
-                    .net
-                    .as_ref()
-                    .map(|net| net.id().is_some())
-                    .unwrap_or(true);
-                if self.loading_timer > 0.6 && (connected || self.loading_timer > 4.0) {
-                    if self.net.is_some() && !connected {
+                if self.load_origin == LoadOrigin::Join {
+                    // Con red, la partida no empieza hasta recibir el Welcome
+                    // (o hasta agotar 4 s); antes se entraba a jugar a los
+                    // 0.6 s y el jugador caía/movía antes de que el servidor
+                    // lo conociera. Los eventos se procesan aquí porque el
+                    // `WorldState` es la materia prima de la etapa
+                    // «Cargando mapa…»; los snapshots siguen pospuestos al
+                    // primer frame en partida, como hasta ahora.
+                    self.sync_net_session();
+                    self.handle_net_events();
+                    let connected = self.net.as_ref().is_some_and(|net| net.id().is_some());
+                    if self.net.is_some() && !connected && self.loading_timer > 4.0 {
                         log::warn!("sin Welcome tras 4 s; se vuelve a la búsqueda");
                         self.abort_connection(
                             "Sin respuesta del servidor (4 s). Comprueba la IP y el firewall."
                                 .to_string(),
                         );
-                    } else {
-                        self.reset_player();
-                        self.text_fields.blur();
-                        self.chat.close();
-                        self.app_state = AppState::Playing;
-                        self.menu_cooldown = 0.0;
-                        self.grab_cursor();
                     }
+                }
+                // Tras un rechazo o un aborto la app ya no está cargando.
+                if self.app_state == AppState::Loading {
+                    self.tick_loading(frame_dt);
                 }
             }
             if let Some(gl_window) = &self.gl_window {
@@ -4920,21 +5090,29 @@ impl ApplicationHandler for App {
         }
         self.gl_info = Some(info.clone());
 
-        let loader::LoadedSkin {
-            skin,
-            runtime,
-            active_id,
-            warning,
-        } = loader::load_selected(
-            &gl_window.gl,
-            &self.mod_catalog,
-            self.settings.skin_mod.as_deref(),
-        );
-        self.active_skin = active_id;
-        self.mod_runtime = runtime;
-        self.mods_notice = warning;
+        // Primer arranque: solo se crean los recursos mínimos para pintar la
+        // pantalla de carga (mundo vacío y piel procedural); el mapa, las
+        // texturas y los scripts los cargan sus etapas. Al reanudar desde el
+        // menú o una partida —Android destruye la superficie al pasar a
+        // segundo plano— no hay pantalla de carga y se carga todo de una vez.
+        let staged_load =
+            self.app_state == AppState::Loading && self.load_origin == LoadOrigin::Startup;
+        let (world, skin) = if staged_load {
+            (World::empty(), None)
+        } else {
+            let selected = loader::load_selected_textures(
+                &gl_window.gl,
+                &self.mod_catalog,
+                self.settings.skin_mod.as_deref(),
+            );
+            self.active_skin = selected.active_id;
+            self.mods_notice = selected.warning;
+            self.mod_runtime =
+                loader::load_selected_scripts(&self.mod_catalog, selected.scripts_id.as_deref());
+            (self.world.clone(), selected.skin)
+        };
 
-        let renderer = match Renderer::new(&gl_window.gl, &self.world, skin) {
+        let renderer = match Renderer::new(&gl_window.gl, &world, skin) {
             Ok(renderer) => renderer,
             Err(err) => {
                 self.graphics_failure(
@@ -4944,6 +5122,11 @@ impl ApplicationHandler for App {
                 return;
             }
         };
+        if staged_load {
+            // Si la superficie se destruyó a mitad de la carga, las etapas
+            // empiezan de nuevo: todas son idempotentes.
+            self.enter_load_stage(LoadStage::Map);
+        }
 
         let size = gl_window.window.inner_size();
         self.size = (size.width, size.height);

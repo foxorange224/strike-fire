@@ -119,6 +119,20 @@ pub struct World {
 }
 
 impl World {
+    /// Mundo vacío: un suelo continuo sin bloques ni huecos. Lo usa la
+    /// pantalla de carga de arranque como marcador de posición mientras la
+    /// etapa «Cargando mapa…» construye la malla del mapa real.
+    pub fn empty() -> Self {
+        Self {
+            floor: Floor {
+                min: Vec2::splat(-16.0),
+                max: Vec2::splat(16.0),
+                holes: Vec::new(),
+            },
+            blocks: Vec::new(),
+        }
+    }
+
     /// ¿Está este punto (XZ) sobre un hueco del piso?
     pub fn is_hole(&self, position: Vec2) -> bool {
         self.floor.holes.iter().any(|hole| hole.contains(position))
