@@ -610,14 +610,19 @@ pub fn discover_lan(timeout_ms: u64) -> Vec<LanServer> {
     let mut out: Vec<LanServer> = Vec::new();
     let sock = match std::net::UdpSocket::bind(format!("0.0.0.0:{}", DISCOVERY_PORT)) {
         Ok(s) => s,
-        Err(_) => return out,
+        Err(err) => {
+            log::warn!("descubrimiento LAN: no se pudo enlazar {DISCOVERY_PORT}: {err}");
+            return out;
+        }
     };
     let _ = sock.set_read_timeout(Some(std::time::Duration::from_millis(timeout_ms)));
     let mut buf = [0u8; 1024];
+    let mut received = 0u32;
     let start = std::time::Instant::now();
     while start.elapsed() < std::time::Duration::from_millis(timeout_ms) {
         match sock.recv_from(&mut buf) {
             Ok((n, from)) => {
+                received += 1;
                 let text = String::from_utf8_lossy(&buf[..n]);
                 if let Some(server) = parse_announcement(&text, from)
                     && !out.iter().any(|s| s.addr == server.addr)
@@ -631,9 +636,16 @@ pub fn discover_lan(timeout_ms: u64) -> Vec<LanServer> {
             {
                 break;
             }
-            Err(_) => break,
+            Err(err) => {
+                log::warn!("descubrimiento LAN: recv falló: {err}");
+                break;
+            }
         }
     }
+    log::info!(
+        "descubrimiento LAN: {received} datagrama(s), {} servidor(es) en {timeout_ms} ms",
+        out.len()
+    );
     out
 }
 

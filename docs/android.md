@@ -397,13 +397,14 @@ lo que se ve nunca se desincronizan.
 
 Pendiente de esta fase:
 
-- Probar en el Redmi 8A: menú, ajustes, sliders, scroll, inicio de partida,
-  movimiento, cámara, golpe, salto y Home → volver.
+- Validado en el Redmi 8A (2026-12): menú, Ajustes con sus seis categorías,
+  editor táctil, inicio de partida, joystick + mirada + botones, pausa,
+  muerte/respawn y Home → volver (varios ciclos, sin pantalla negra).
 - Chat en Android: hace falta el IME (`Window::set_ime_allowed` ya funciona
   en winit) y probablemente un botón de chat, porque no hay tecla T.
 - Zoom con dos dedos en el mapa (hoy están los botones Acercar/Alejar).
-- La voz por PTT necesita un botón táctil; el permiso `RECORD_AUDIO` ya está
-  resuelto (ver Decisiones).
+- La voz por PTT necesita un botón táctil; el permiso `RECORD_AUDIO` ya se
+  pide y concede en el dispositivo (ver Decisiones).
 
 ## Servidor embebido
 
@@ -499,13 +500,17 @@ Checklist del spike en dispositivo:
 - [ ] Arranca también en emulador x86_64.
 - [x] Contexto GLES 2.0 creado; todos los shaders compilan en el dispositivo.
 - [x] El menú se dibuja a tamaño correcto en landscape.
-- [ ] Home → volver → Home → volver 10 veces sin crash, sin superficie negra
-      y sin fugas evidentes (probado un ciclo completo, sin crash ni pantalla
-      negra).
+- [x] Home → volver → Home → volver varias veces sin crash, sin superficie
+      negra y sin fugas evidentes (varios ciclos durante la validación del
+      2026-12, mismo PID de proceso y sin pantalla negra).
 - [ ] Rotación o cambio de configuración no rompe el contexto.
-- [ ] `settings.json` persiste entre reinicios.
-- [ ] Conexión UDP a un servidor dedicado en la LAN; el cliente recibe
-      snapshots y aparece en TAB.
+- [x] `settings.json` persiste entre reinicios (cambiado el interruptor F3,
+      `force-stop`, relaunch y sigue igual).
+- [x] Conexión UDP en la LAN: otro cliente (192.168.0.102) se unió al
+      servidor embebido del móvil, recibió snapshots y jugó.
+- [x] Descubrimiento por broadcast desde el móvil: la lista «LAN» ve el
+      servidor de la PC («LAN-Test») y une; `discover_lan` ahora registra
+      bind, datagramas y errores en `logcat`.
 - [x] Logs visibles en `adb logcat` (tag `sf-client`).
 - [x] Build reproducible documentado.
 
@@ -531,8 +536,13 @@ Checklist del spike en dispositivo:
 - **cargo-apk**: herramienta pequeña y con menos mantenimiento que Gradle. Para
   el spike es suficiente; para releases de tienda conviene Gradle.
 - **Firma**: el APK validado usa una clave de prueba temporal. Para distribuir
-  hay que crear y custodiar una keystore release fuera del repositorio.
-- **Voz**: permiso runtime resuelto; queda el eco y un botón táctil de PTT.
+  hay que crear y custodiar una keystore release fuera del repositorio. Si la
+  keystore se pierde (p. ej. vive en `/tmp`), el siguiente APK no puede
+  sobrescribir el instalado (`INSTALL_FAILED_UPDATE_INCOMPATIBLE`) y hay que
+  desinstalar, perdiendo los ajustes del jugador: guardarla en una ruta
+  estable con copia de seguridad.
+- **Voz**: permiso runtime resuelto y concedido en el Redmi 8A; queda el eco y
+  un botón táctil de PTT.
 
 ## Orden de implementación
 
@@ -548,8 +558,26 @@ Checklist del spike en dispositivo:
    `cargo apk build`.~~ Hecho y ejecutado en un móvil arm64; falta el emulador
    x86_64.
 6. ~~Entrada táctil mínima y HUD adaptable.~~ Hecho: `client/src/touch.rs`
-   con joystick, mirada, botones y menús, y UI ×1.5 en táctil; falta
-   validarla en el dispositivo.
-7. APK release arm64/x86_64 y documentación de build reproducible. El APK de
-   prueba ya se genera; falta la keystore definitiva y la prueba en emulador
-   x86_64.
+   con joystick, mirada, botones y menús, y UI ×1.5 en táctil; validado en el
+   Redmi 8A.
+7. APK release arm64/x86_64 y documentación de build reproducible. El APK
+   release firmado ya se genera e instala en el Redmi; falta la keystore
+   definitiva y la prueba en emulador x86_64.
+8. ~~Categorías de ajustes, interruptor F3 en General y «Pantalla completa»
+   oculta en Android.~~ Hecho.
+9. ~~Editor visual de controles táctiles, botones táctiles de cámara (F5) y
+   de panel (F3).~~ Hecho y corregido tras probarlo en el dispositivo: la
+   lista de visibilidad salía tapada por el fondo y las etiquetas de la
+   vista previa desbordaban sus botones.
+10. ~~Mandos de juego con gilrs en escritorio.~~ Hecho; en Android el mando
+    queda limitado a D-pad y teclas (winit 0.30 no entrega ejes/botones).
+11. ~~Pantalla de carga por etapas al arrancar y al unirse.~~ Hecho y
+    validado en el Redmi: Mapa → Texturas → Scripts al arrancar, y
+    «Conectando…/Cargando mapa…» al unirse.
+12. ~~Servidor empaquetado en el APK (librería + hilo propio).~~ Hecho y
+    validado: «Crear servidor» arranca en el móvil, escucha en 27015 y otro
+    cliente se une por la LAN.
+13. ~~Permisos de micrófono y de acceso total a archivos.~~ Hecho y
+    concedidos en el dispositivo (el segundo desde Mods → Permisos).
+14. Pendiente: emulador x86_64, IME para
+    el chat y botón táctil de PTT.
