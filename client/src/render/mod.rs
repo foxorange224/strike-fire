@@ -3397,6 +3397,10 @@ void main() {
             gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
         }
 
+        // Fondo de la pantalla, por debajo de todo lo demás: si se dibuja al
+        // final tapa la lista de visibilidad, que se pinta antes.
+        self.hud.rect(0.0, 0.0, w, h, [0.018, 0.032, 0.065, 1.0]);
+
         // Barra inferior: el control de tamaño por encima de los botones.
         let button_h = (38.0 * px).max(26.0);
         let button_w = (170.0 * px).min((w - 80.0 * px) / 3.0).max(90.0);
@@ -3579,7 +3583,6 @@ void main() {
         }
 
         // --- Lienzo y controles en miniatura ----------------------------
-        self.hud.rect(0.0, 0.0, w, h, [0.018, 0.032, 0.065, 1.0]);
         self.hud
             .rect(pane_x, pane_y, pane_w, pane_h, [0.03, 0.05, 0.09, 1.0]);
         self.hud
@@ -3618,7 +3621,15 @@ void main() {
             self.hud.rect(bx, by + bh - r, bw, r, rim);
             self.hud.rect(bx, by, r, bh, rim);
             self.hud.rect(bx + bw - r, by, r, bh, rim);
-            let label_px = (mpx * view_scale).max(7.0);
+            // La etiqueta debe caber dentro del botón en miniatura: con un
+            // suelo fijo de 7 px salía más grande que el propio botón y se
+            // montaba con los vecinos. Mínimo 2 px, que es lo que cabe con
+            // el font de píxeles del HUD (a 1 px es ilegible).
+            let label_px = self
+                .hud
+                .text_pixel_to_fit((bw * 0.92).max(1.0), button.label())
+                .round()
+                .clamp(2.0, (mpx * view_scale * 2.0).max(2.0));
             let tw = self.hud.text_width(label_px, button.label());
             self.hud.text_shadow(
                 (bx + (bw - tw) * 0.5).round(),
