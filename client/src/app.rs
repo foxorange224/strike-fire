@@ -464,6 +464,11 @@ pub struct App {
     remote_melee: HashMap<u32, f32>,
     /// Índice de la acción que espera una tecla nueva en Ajustes → Controles.
     rebinding: Option<usize>,
+    /// MAYÚS y acento en curso del teclado en pantalla.
+    kb: crate::keyboard::KeyboardState,
+    /// Dedos activos y distancia entre los dos primeros (zoom del mapa).
+    active_touches: Vec<(u64, (f32, f32))>,
+    pinch_dist: Option<f32>,
     pub server_max_players: u32,
     pub server_mode: GameMode,
     server_create_selected: usize,
@@ -688,6 +693,9 @@ impl App {
             disconnecting_timer: 0.0,
             remote_melee: HashMap::new(),
             rebinding: None,
+            kb: crate::keyboard::KeyboardState::default(),
+            active_touches: Vec::new(),
+            pinch_dist: None,
             server_max_players: 10,
             server_mode: GameMode::Ffa,
             server_create_selected: 0,
@@ -3936,6 +3944,15 @@ impl App {
         self.anim_time += frame_dt;
         self.chat.tick(frame_dt);
         self.text_fields.tick(frame_dt);
+        // Teclado en pantalla: MAYÚS/acentos se reinician en cuanto se oculta
+        // y la geometría se calcula una vez por frame, antes de tomar los
+        // préstamos del renderer, para apoyar el chat sobre él y dibujarlo
+        // encima de todo.
+        let keyboard_shown = self.keyboard_visible();
+        if !keyboard_shown {
+            self.kb = crate::keyboard::KeyboardState::default();
+        }
+        let keyboard = keyboard_shown.then(|| self.keyboard_layout());
         self.settings_ui.tick(frame_dt);
         self.minimap_editor.tick(frame_dt);
         self.touch_editor.tick(frame_dt);
@@ -4080,7 +4097,8 @@ impl App {
             let ptt = self.app_state == AppState::Playing
                 && !self.chat.open
                 && !self.map_open
-                && self.input.is_down(self.settings.keys.push_to_talk);
+                && (self.input.is_down(self.settings.keys.push_to_talk)
+                    || self.touch.is_held(TouchButton::Talk));
             for (seq, data) in self.voice.poll_frames(ptt, 3) {
                 net.send_voice(seq, &data);
             }
@@ -4675,6 +4693,7 @@ impl App {
         self.text_fields.clear_layouts();
         let chat_visible =
             self.app_state == AppState::Playing && !self.map_open && self.cinematic_amount < 0.05;
+        let kb_top = keyboard.as_ref().map(|kb| kb.rect.1);
         if chat_visible {
             let connected = self
                 .net
@@ -4690,7 +4709,13 @@ impl App {
                 input,
                 "",
                 connected,
+                kb_top,
             );
+        }
+        // El teclado va el último: por encima de chat, menús y overlay.
+        if let Some(kb) = &keyboard {
+            let enter = if self.chat.open { "ENVIAR" } else { "LISTO" };
+            renderer.draw_touch_keyboard(&gl_window.gl, width, height, kb, &self.kb, enter);
         }
 
         if let Err(err) = gl_window.swap_buffers() {
@@ -4760,6 +4785,41 @@ impl App {
         hit_field
     }
 
+    /// ¿Debe mostrarse el teclado en pantalla? Solo con un campo enfocado,
+    /// en el chat o en un menú, y tras el primer toque: en escritorio sin
+    /// táctil manda el teclado físico y no debe aparecer.
+    fn keyboard_visible(&self) -> bool {
+        self.touch.seen
+            && self.text_fields.focused().is_some()
+            && (self.chat.open || self.app_state == AppState::Menu)
+    }
+
+    /// Geometría del teclado para el tamaño actual. La app y el renderer la
+    /// calculan con los mismos datos, igual que con `TouchLayout`.
+    fn keyboard_layout(&self) -> crate::keyboard::KeyboardLayout {
+        let (w, h) = (self.size.0 as f32, self.size.1 as f32);
+        crate::keyboard::KeyboardLayout::with_size(w, h, crate::render::ui_scale(w, h))
+    }
+
+    /// Pulsación del teclado en pantalla: escribe, borra o actúa sobre el
+    /// chat según lo que decida `KeyboardState::press`.
+    fn keyboard_key(&mut self, key: crate::keyboard::Key) {
+        use crate::keyboard::Press;
+        match self.kb.press(key) {
+            Press::Text(text) => {
+                self.text_fields.insert_text(&text);
+            }
+            Press::Backspace => {
+                self.text_fields
+                    .handle_key(KeyCode::Backspace, false, false);
+            }
+            Press::Enter if self.chat.open => self.send_chat(),
+            Press::Close if self.chat.open => self.close_chat(),
+            Press::Enter | Press::Close => self.text_fields.blur(),
+            Press::State => {}
+        }
+    }
+
     /// Traduce un toque de la pantalla a la intención del jugador o del menú.
     ///
     /// En partida el joystick vive abajo a la izquierda, el resto de la
@@ -4779,6 +4839,25 @@ impl App {
         );
         let pos = (event.location.x as f32, event.location.y as f32);
         self.touch.seen = true;
+        // Registro de dedos activos para el zoom del mapa con dos dedos.
+        match event.phase {
+            TouchPhase::Started => self.active_touches.push((event.id, pos)),
+            TouchPhase::Moved => {
+                if let Some(entry) = self
+                    .active_touches
+                    .iter_mut()
+                    .find(|(id, _)| *id == event.id)
+                {
+                    entry.1 = pos;
+                }
+            }
+            TouchPhase::Ended | TouchPhase::Cancelled => {
+                self.active_touches.retain(|(id, _)| *id != event.id);
+                if self.active_touches.len() < 2 {
+                    self.pinch_dist = None;
+                }
+            }
+        }
         match event.phase {
             TouchPhase::Started => self.touch_started(&layout, event.id, pos),
             TouchPhase::Moved => self.touch_moved(&layout, event.id, pos),
@@ -4792,6 +4871,14 @@ impl App {
         // Cargando no hay nada que tocar; ignorar el dedo evita dejar un clic
         // latente que la primera pantalla de menú activaría sola.
         if self.app_state == AppState::Loading {
+            return;
+        }
+        // El teclado en pantalla se lleva los toques de su zona antes que
+        // cualquier otra capa (chat abierto o campo de menú enfocado).
+        if self.keyboard_visible()
+            && let Some(key) = self.keyboard_layout().hit(pos.0, pos.1)
+        {
+            self.keyboard_key(key);
             return;
         }
         let playing = self.app_state == AppState::Playing;
@@ -4862,6 +4949,25 @@ impl App {
 
     /// Mueve un dedo activo: mirada, joystick o puntero de menú.
     fn touch_moved(&mut self, layout: &TouchLayout, id: u64, pos: (f32, f32)) {
+        // Con dos dedos sobre el mapa se hace zoom en lugar de arrastrar:
+        // el factor es la variación de la distancia entre dedos, con el
+        // mismo rango que la rueda del ratón (1x..4x).
+        if self.map_open {
+            if self.active_touches.len() >= 2 {
+                let (a, b) = (self.active_touches[0].1, self.active_touches[1].1);
+                let dist = ((a.0 - b.0).powi(2) + (a.1 - b.1).powi(2)).sqrt();
+                if let Some(prev) = self.pinch_dist
+                    && prev > 1.0
+                    && dist > 1.0
+                {
+                    let factor = (dist / prev).clamp(0.85, 1.2);
+                    self.map_zoom = (self.map_zoom * factor).clamp(1.0, 4.0);
+                }
+                self.pinch_dist = Some(dist);
+                return;
+            }
+            self.pinch_dist = None;
+        }
         if self.touch.look_move(id, pos) {
             return;
         }
@@ -4973,7 +5079,16 @@ impl App {
                     self.settings.debug_panel = !self.settings.debug_panel;
                 }
             }
-            TouchButton::Jump | TouchButton::Sneak | TouchButton::Sprint => {}
+            TouchButton::Chat => {
+                if playing && !self.map_open {
+                    if self.chat.open {
+                        self.close_chat();
+                    } else {
+                        self.open_chat(false);
+                    }
+                }
+            }
+            TouchButton::Jump | TouchButton::Sneak | TouchButton::Sprint | TouchButton::Talk => {}
         }
     }
 }

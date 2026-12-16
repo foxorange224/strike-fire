@@ -8,6 +8,7 @@ mod app;
 mod chat;
 mod gamepad;
 mod input;
+mod keyboard;
 mod loading;
 mod music;
 mod net;

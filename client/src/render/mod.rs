@@ -5027,6 +5027,9 @@ void main() {
         input: &mut crate::ui::TextInput,
         _my_name: &str,
         connected: bool,
+        // Borde superior del teclado en pantalla: con teclado, el chat se
+        // ancla sobre él en vez de sobre la barra de vida.
+        kb_top: Option<f32>,
     ) {
         let hud = &mut self.hud;
         hud.begin(width as f32, height as f32);
@@ -5041,7 +5044,12 @@ void main() {
         let box_x = 8.0 * px;
         // El chat se ancla por encima de la barra de vida (que ocupa los
         // últimos 32 px). Antes llegaba hasta el borde inferior y tapaba el HP.
-        let chat_bottom = 44.0 * px;
+        // Con el teclado en pantalla se apoya sobre él, para que el campo de
+        // escritura no quede tapado por las teclas.
+        let chat_bottom = match kb_top {
+            Some(top) => (h - top) + 8.0 * px,
+            None => 44.0 * px,
+        };
         let line_h = 9.0 * text_px;
         let max_chars = ((box_w - 16.0 * px) / (6.0 * text_px)).floor().max(8.0) as usize;
         let visible = chat.visible(if chat.open {
@@ -5091,7 +5099,11 @@ void main() {
                 [0.96, 0.98, 1.0, 1.0],
                 "Escribe un mensaje o /comando",
             );
-            let hint = "Tab autocompleta · Enter envía · Esc cierra";
+            let hint = if kb_top.is_some() {
+                "Escribe con el teclado · ENVIAR envía · CERRAR cierra"
+            } else {
+                "Tab autocompleta · Enter envía · Esc cierra"
+            };
             let hint_px = px.min(hud.text_pixel_to_fit(box_w - 16.0 * px, hint));
             hud.text_shadow(
                 box_x + 8.0 * px,
@@ -5144,6 +5156,66 @@ void main() {
 
         if let Err(e) = hud.draw(gl) {
             log::error!("hud chat: {e}");
+        }
+        unsafe {
+            gl.disable(glow::BLEND);
+        }
+    }
+
+    /// Teclado en pantalla para el táctil: caja, teclas y etiquetas. Se
+    /// dibuja el último, por encima de chat y menús, con la misma geometría
+    /// que usa la app para el hit-test (`keyboard::KeyboardLayout`).
+    pub fn draw_touch_keyboard(
+        &mut self,
+        gl: &glow::Context,
+        width: u32,
+        height: u32,
+        layout: &crate::keyboard::KeyboardLayout,
+        state: &crate::keyboard::KeyboardState,
+        enter: &str,
+    ) {
+        let hud = &mut self.hud;
+        hud.begin(width as f32, height as f32);
+        unsafe {
+            gl.enable(glow::BLEND);
+            gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
+        }
+        let px = hud.scale();
+        let rim = (2.0 * px).max(2.0);
+        let (kx, ky, kw, kh) = layout.rect;
+        hud.rect(kx, ky, kw, kh, [0.03, 0.04, 0.07, 0.94]);
+        hud.rect(kx, ky, kw, rim, [0.35, 0.55, 0.85, 0.8]);
+        let text_px = hud.text_scale();
+        for (key, rect) in layout.keys() {
+            let (x, y, w, h) = *rect;
+            let active = matches!(key, crate::keyboard::Key::Shift if state.shift)
+                || matches!(key, crate::keyboard::Key::Compose if state.compose);
+            let base = match key {
+                crate::keyboard::Key::Enter => [0.16, 0.42, 0.24, 0.95],
+                crate::keyboard::Key::Close => [0.45, 0.20, 0.20, 0.95],
+                _ if active => [0.30, 0.50, 0.82, 0.95],
+                crate::keyboard::Key::Char(_) => [0.10, 0.13, 0.19, 0.95],
+                _ => [0.14, 0.17, 0.24, 0.95],
+            };
+            hud.rect(x, y, w, h, base);
+            hud.rect(x, y, w, rim, [0.65, 0.75, 0.92, 0.55]);
+            hud.rect(x, y + h - rim, w, rim, [0.05, 0.07, 0.10, 0.55]);
+            let label = crate::keyboard::key_label(*key, *state, enter);
+            let label_px = hud
+                .text_pixel_to_fit(w - 8.0 * px, &label)
+                .min(text_px)
+                .max(2.0);
+            centered_shadow(
+                hud,
+                (x + w * 0.5).round(),
+                (y + h * 0.5 - 3.5 * label_px).round(),
+                label_px,
+                [1.0, 1.0, 1.0, 0.95],
+                &label,
+            );
+        }
+        if let Err(e) = hud.draw(gl) {
+            log::error!("hud teclado: {e}");
         }
         unsafe {
             gl.disable(glow::BLEND);

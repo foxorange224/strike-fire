@@ -35,11 +35,15 @@ pub enum TouchButton {
     Camera,
     /// Panel de depuración (equivalente a F3).
     Debug,
+    /// Abre el chat con el teclado en pantalla (equivalente a T).
+    Chat,
+    /// Pulsar para hablar (equivalente a la tecla de push-to-talk).
+    Talk,
 }
 
 impl TouchButton {
     /// Todos los botones, en el orden en que se dibujan.
-    pub const ALL: [TouchButton; 9] = [
+    pub const ALL: [TouchButton; 11] = [
         TouchButton::Jump,
         TouchButton::Sneak,
         TouchButton::Sprint,
@@ -49,6 +53,8 @@ impl TouchButton {
         TouchButton::Map,
         TouchButton::Camera,
         TouchButton::Debug,
+        TouchButton::Chat,
+        TouchButton::Talk,
     ];
 
     pub fn label(self) -> &'static str {
@@ -62,15 +68,17 @@ impl TouchButton {
             TouchButton::Map => "MAPA",
             TouchButton::Camera => "VISTA",
             TouchButton::Debug => "F3",
+            TouchButton::Chat => "CHAT",
+            TouchButton::Talk => "VOZ",
         }
     }
 
-    /// `true` mientras el dedo sigue encima: movimiento. El resto son de un
-    /// solo toque y ejecutan su acción al pulsarlos.
+    /// `true` mientras el dedo sigue encima: movimiento y pulsar para hablar.
+    /// El resto son de un solo toque y ejecutan su acción al pulsarlos.
     pub fn is_hold(self) -> bool {
         matches!(
             self,
-            TouchButton::Jump | TouchButton::Sneak | TouchButton::Sprint
+            TouchButton::Jump | TouchButton::Sneak | TouchButton::Sprint | TouchButton::Talk
         )
     }
 }
@@ -219,14 +227,23 @@ impl TouchLayout {
                 TouchButton::Debug,
                 (width - margin - top * 4.0 - gap * 3.0, margin, top, top),
             ),
+            (
+                TouchButton::Chat,
+                (width - margin - top * 5.0 - gap * 4.0, margin, top, top),
+            ),
             // Columna derecha, de abajo arriba: salto, golpe y granada, con
-            // agacharse a la izquierda del salto.
+            // agacharse a la izquierda del salto y la voz a la izquierda de
+            // la granada (mantener para transmitir).
             (TouchButton::Jump, (right, jump_y, size, size)),
             (TouchButton::Sneak, (right - size - gap, jump_y, size, size)),
             (TouchButton::Melee, (right, jump_y - size - gap, size, size)),
             (
                 TouchButton::Grenade,
                 (right, jump_y - (size + gap) * 2.0, size, size),
+            ),
+            (
+                TouchButton::Talk,
+                (right - size - gap, jump_y - (size + gap) * 2.0, size, size),
             ),
             // Esprint por encima del joystick, en la esquina inferior izquierda.
             (TouchButton::Sprint, (margin, sprint_y, size, size)),
@@ -721,7 +738,7 @@ mod tests {
                 "{button:?} sale de la pantalla"
             );
         }
-        assert_eq!(TouchButton::ALL.len(), 9);
+        assert_eq!(TouchButton::ALL.len(), 11);
     }
 
     #[test]
