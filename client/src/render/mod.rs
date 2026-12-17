@@ -4525,9 +4525,13 @@ void main() {
         let btn_h = (36.0 * px).max(24.0);
 
         // Viewport rectangular 3:2, con sitio para el título y los botones.
+        // Usa todo el alto disponible: `max_h` ya descuenta título, gaps,
+        // botones y márgenes, y el ancho no puede pasarse de la pantalla.
+        // Un tope anterior del 58 % de la altura dejaba el mapa a medias en
+        // móviles de alta densidad.
         let max_w = (w - margin * 2.0).max(160.0);
         let max_h = (h - margin * 2.0 - title_h - gap * 2.0 - btn_h).max(120.0);
-        let mut map_h = (h * 0.58).min(max_h);
+        let mut map_h = max_h;
         let mut map_w = map_h * 1.5;
         if map_w > max_w {
             map_w = max_w;
@@ -5367,8 +5371,24 @@ fn setting_value(settings: &Settings, id: SettingId, devices: &VoiceDevices) -> 
 /// Escala del HUD para un tamaño de ventana. Debe coincidir con
 /// `hud::Hud::begin`; se usa para calcular la vista previa antes de que el
 /// HUD prepare el frame y para maquetar los controles táctiles.
+/// Base de la escala de UI, sin redondear: crece de forma continua con el
+/// tamaño de la pantalla (1× en 1280×760, 1,42× en 1920×1080…).
+pub(crate) fn ui_scale_base(width: f32, height: f32) -> f32 {
+    (height / 760.0).min(width / 1280.0).clamp(1.0, 3.0)
+}
+
 pub(crate) fn ui_scale(width: f32, height: f32) -> f32 {
-    let base = (height / 760.0).min(width / 1280.0).round().clamp(1.0, 3.0);
+    let base = ui_scale_base(width, height);
+    // En escritorio la escala sigue siendo un escalón entero (1, 2, 3), como
+    // siempre: el aspecto de la UI no cambia. En Android, en cambio, el
+    // escalón dejaba los 1080p con la misma escala que los 720p, y unos
+    // botones de 108 px salen ~6 mm en un móvil de 5,1" (frente a ~10 mm en
+    // uno de 6,2" con la misma escala): el redondeo a la baja era el motivo.
+    let base = if cfg!(target_os = "android") {
+        base
+    } else {
+        base.round()
+    };
     base * hud::TOUCH_UI_MUL
 }
 
@@ -5606,7 +5626,28 @@ fn centered_shadow(hud: &mut hud::Hud, cx: f32, y: f32, pixel: f32, color: [f32;
 
 #[cfg(test)]
 mod tests {
-    use super::{minimap_geometry, minimap_layout, snap_to_grid};
+    use super::{minimap_geometry, minimap_layout, snap_to_grid, ui_scale, ui_scale_base};
+
+    #[test]
+    fn la_escala_de_ui_crece_con_la_pantalla() {
+        // 1280×760 es la referencia: exactamente 1×.
+        assert_eq!(ui_scale_base(1280.0, 760.0), 1.0);
+        // Un 1080p escala más que un 720p: antes el redondeo a la baja
+        // dejaba a ambos en el mismo escalón y la UI salía ~40 % más
+        // pequeña en pantalla de más píxeles.
+        let samsung = ui_scale_base(1920.0, 1080.0);
+        assert!(
+            samsung > 1.4 && samsung < 1.43,
+            "1920×1080 debe escalar ~1,42×, dio {samsung}"
+        );
+        assert_eq!(ui_scale_base(1520.0, 720.0), 1.0, "sin bajar de 1×");
+        assert_eq!(ui_scale_base(6400.0, 3000.0), 3.0, "tope en 3×");
+        assert_eq!(ui_scale_base(320.0, 240.0), 1.0, "suelo en 1×");
+        // En escritorio la escala efectiva sigue siendo un entero: el
+        // aspecto de la UI no cambia (TOUCH_UI_MUL es 1.0 fuera de Android).
+        assert_eq!(ui_scale(1920.0, 1080.0), 1.0);
+        assert_eq!(ui_scale(1280.0, 760.0), 1.0);
+    }
 
     #[test]
     fn la_posicion_del_minimapa_se_guarda_normalizada() {
