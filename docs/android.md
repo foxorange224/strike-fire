@@ -8,8 +8,10 @@ instalados en el equipo de desarrollo; `cargo check` para Android y
 Adreno 505): arranque, extracción de assets, render del menú con GLES y
 Home → volver, y en un Samsung Galaxy S4 GT-I9505 (Android 11 / API 30,
 Adreno 320, **solo armeabi-v7a**): menú, partida a 60 FPS con overlay
-táctil, chat con teclado en pantalla (escribir, ENVIAR, LISTO) y botón VOZ.
-Falta probar el emulador x86_64 y el zoom con dos dedos.
+táctil, chat con teclado en pantalla (escribir, ENVIAR, LISTO) y botón VOZ,
+y en un emulador x86_64 (API 35, GL software llvmpipe): instalación con
+`primaryCpuAbi=x86_64`, arranque, extracción de assets y menú. Falta probar
+el zoom con dos dedos.
 
 El código incluye: entrada `cdylib`/`android_main`, logging a logcat,
 GLES 2.0, cabeceras de shader por perfil, ciclo de vida
@@ -475,6 +477,23 @@ cargo install cargo-apk
 adb devices
 ```
 
+Emulador x86_64 (probado con la imagen `system-images;android-35;google_apis;x86_64`
+y el emulador 37.1.11 descargados a mano, sin `sdkmanager`):
+
+- El AVD se crea a mano si `avdmanager` se niega (exige los `package.xml` de
+  un `sdkmanager` intacto): un `.ini` en `~/.android/avd/` y un `config.ini`
+  con `image.sysdir.1=system-images/android-35/google_apis/x86_64/`.
+- El emulador 37 «trampolina» a un binario legacy inexistente si el SDK no
+  está instalado por `sdkmanager`: `AEMU_NO_TRAMPOLINE=1` lo evita.
+- `platforms` debe contener un enlace `android-37` → `android-37.2`
+  (`cargo-apk` solo entiende números) y `system-images` debe apuntar a la
+  imagen; con el SDK montado bajo `/tmp`, esos enlaces y la keystore se
+  pierden en cada reinicio (la keystore ya vive en `~/.android`).
+- `screencap` falla con permisos en `/sdcard`: usar `/data/local/tmp/`.
+- Con 3,7 GiB de RAM el emulador + swiftshader + el juego no caben: el
+  Android interno empieza a matar procesos. Es una limitación de la máquina
+  de desarrollo, no del juego.
+
 Build y ejecución:
 
 ```bash
@@ -526,7 +545,10 @@ Estado del código:
 Checklist del spike en dispositivo:
 
 - [x] El APK instala y arranca en un dispositivo API 26+ arm64.
-- [ ] Arranca también en emulador x86_64.
+- [x] Arranca también en emulador x86_64 (API 35, GL software llvmpipe;
+      instalado con `primaryCpuAbi=x86_64`). La partida en el emulador no se
+      llegó a probar: con 3,7 GiB de RAM el propio Android del emulador
+      empezó a matar procesos.
 - [x] Contexto GLES 2.0 creado; todos los shaders compilan en el dispositivo.
 - [x] El menú se dibuja a tamaño correcto en landscape.
 - [x] Home → volver → Home → volver varias veces sin crash, sin superficie
@@ -545,10 +567,11 @@ Checklist del spike en dispositivo:
 
 ## Riesgos y bloqueos
 
-- **Validación en dos dispositivos**: Redmi 8A arm64 (LMODroid 6.2 / API 35,
-  Adreno 505) y Samsung Galaxy S4 armv7 (Android 11 / API 30, Adreno 320).
-  Faltan el emulador x86_64 y otros drivers GLES; el ciclo de vida repetido y
-  la rotación tampoco se han estresado.
+- **Validación en dos dispositivos y un emulador**: Redmi 8A arm64
+  (LMODroid 6.2 / API 35, Adreno 505), Samsung Galaxy S4 armv7 (Android 11 /
+  API 30, Adreno 320) y emulador x86_64 (API 35, GL software llvmpipe, hasta
+  el menú). Faltan otros drivers GLES reales; el ciclo de vida repetido y la
+  rotación tampoco se han estresado.
 - **Arranque con la pantalla apagada**: si la actividad se crea estando el
   display en `Dozing` (p. ej. lanzada por `adb` con el móvil bloqueado), el
   juego queda en negro para siempre: no llega el log de GL ni ningún error,
@@ -572,12 +595,13 @@ Checklist del spike en dispositivo:
   Si falla, el juego debe seguir sin voz/música.
 - **cargo-apk**: herramienta pequeña y con menos mantenimiento que Gradle. Para
   el spike es suficiente; para releases de tienda conviene Gradle.
-- **Firma**: el APK validado usa una clave de prueba temporal. Para distribuir
-  hay que crear y custodiar una keystore release fuera del repositorio. Si la
-  keystore se pierde (p. ej. vive en `/tmp`), el siguiente APK no puede
-  sobrescribir el instalado (`INSTALL_FAILED_UPDATE_INCOMPATIBLE`) y hay que
-  desinstalar, perdiendo los ajustes del jugador: guardarla en una ruta
-  estable con copia de seguridad.
+- **Firma**: el APK validado usa una clave de prueba autofirmada, guardada en
+  `$HOME/.android/strike-fire-release.jks` (fuera del repositorio y de
+  `/tmp`, que se vacía al reiniciar: una primera clave vivió allí y se perdió
+  con un reinicio del sistema). Si la keystore se pierde, el siguiente APK no
+  puede sobrescribir el instalado (`INSTALL_FAILED_UPDATE_INCOMPATIBLE`) y hay
+  que desinstalar, perdiendo los ajustes del jugador: conviene hacer copia de
+  seguridad de esa ruta.
 - **Voz**: permiso runtime resuelto y concedido en el Redmi 8A; queda el eco y
   un botón táctil de PTT.
 
@@ -592,14 +616,15 @@ Checklist del spike en dispositivo:
 4. ~~Assets y rutas internas; mods y música.~~ Hecho; la extracción se probó
    desde cero con `pm clear`; el audio queda por validar.
 5. ~~Instalar SDK/NDK/targets y ejecutar `scripts/package-android-assets.sh` +
-   `cargo apk build`.~~ Hecho y ejecutado en un móvil arm64; falta el emulador
-   x86_64.
+   `cargo apk build`.~~ Hecho y ejecutado en un móvil arm64 y en el
+   emulador x86_64.
 6. ~~Entrada táctil mínima y HUD adaptable.~~ Hecho: `client/src/touch.rs`
    con joystick, mirada, botones y menús, y UI ×1.5 en táctil; validado en el
    Redmi 8A.
-7. APK release armv7/arm64/x86_64 y documentación de build reproducible. El APK
-   release firmado ya se genera e instala en el Redmi; falta la keystore
-   definitiva y la prueba en emulador x86_64.
+7. APK release armv7/arm64/x86_64 y documentación de build reproducible. El
+   APK release firmado se genera con la keystore de `$HOME/.android` y se ha
+   instalado en el Redmi, en el Samsung y en el emulador x86_64; falta la
+   keystore definitiva de distribución.
 8. ~~Categorías de ajustes, interruptor F3 en General y «Pantalla completa»
    oculta en Android.~~ Hecho.
 9. ~~Editor visual de controles táctiles, botones táctiles de cámara (F5) y
@@ -616,6 +641,7 @@ Checklist del spike en dispositivo:
     cliente se une por la LAN.
 13. ~~Permisos de micrófono y de acceso total a archivos.~~ Hecho y
     concedidos en el dispositivo (el segundo desde Mods → Permisos).
-14. Pendiente: emulador x86_64 y zoom con dos dedos. ~~Teclado en pantalla,
-    botones CHAT/VOZ~~ Validado en el Samsung armv7 (2026-12): chat con
-    teclado, ENVIAR/LISTO y VOZ.
+14. Pendiente: zoom con dos dedos. ~~Teclado en pantalla, botones CHAT/VOZ,
+    emulador x86_64~~ Validado en el Samsung armv7 (2026-12): chat con
+    teclado, ENVIAR/LISTO y VOZ; y en el emulador x86_64: instalación,
+    arranque y menú.

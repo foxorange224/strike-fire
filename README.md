@@ -26,7 +26,7 @@ ES 2.0 (GLSL ES 100) en Android.
 | **Mods Lua puros** (manifiesto `mod.lua`, texturas por clave, `SF_MODS_DIR`) | ✅ |
 | **Netcode v6** (inputs con `seq`/ack, snapshots a 30 Hz, interpolación, revisión y resync del mundo) | ✅ |
 | **Rich Presence de Discord** (pantalla, partida, mapa, grupo, cronómetro) | ✅ |
-| **Android** (NativeActivity, ciclo de vida, GLES 2.0, assets internos, entrada táctil, UI ×1.5) | 🟡 APK armv7/arm64/x86_64 compilado; táctil validado en Redmi 8A (arm64) y Galaxy S4 (armv7); falta zoom con dos dedos y el emulador x86_64 |
+| **Android** (NativeActivity, ciclo de vida, GLES 2.0, assets internos, entrada táctil, UI ×1.5) | 🟡 APK armv7/arm64/x86_64 firmado; táctil validado en Redmi 8A (arm64) y Galaxy S4 (armv7); emulador x86_64 hasta el menú; falta zoom con dos dedos |
 
 ## Próximo bloque
 
@@ -38,9 +38,11 @@ la entrada táctil está validada (joystick, mirada, botones, menús con
 clic/arrastre, editor de controles, carga por etapas, servidor embebido y
 permisos). El bloque del teclado en pantalla y los botones CHAT y VOZ
 también está validado en el Galaxy S4: escribir «hola» y ENVIAR en el chat,
-teclado con LISTO en los campos del menú y VOZ mantenido (azul). Quedan el
-zoom con dos dedos, la prueba en un emulador x86_64 y la keystore definitiva,
-siguiendo la
+teclado con LISTO en los campos del menú y VOZ mantenido (azul). El emulador
+x86_64 (API 35, GL software) también instala y arranca el APK con
+`primaryCpuAbi=x86_64` y dibuja el menú; la partida en el emulador no llega
+a probarse porque la máquina de desarrollo (3,7 GiB) se queda sin RAM. Quedan
+el zoom con dos dedos y la keystore definitiva, siguiendo la
 [guía Android](docs/android.md). El netcode v6 conserva su
 [documento de diseño](docs/v6-red.md) como referencia.
 
@@ -286,7 +288,9 @@ categoría.
   Derecha, Saltar, Agacharse / deslizar, Esprintar, Granada, Cambiar cámara,
   Pulsar para hablar, Mirar arriba / abajo / izquierda / derecha). La mirada
   con teclado usa las flechas por defecto y también se puede reasignar; con
-  mando, el stick derecho.
+  mando, el stick derecho. Validado en escritorio: manteniendo las flechas en
+  partida gira la cámara (yaw y pitch) y en los menús siguen navegando la
+  selección; el chat abierto las reserva para su historial.
 - Los ajustes (FOV, posición del minimapa, volúmenes, dispositivos de voz,
   umbral, posición de audio, nombre, sensibilidad, pantalla completa y VSync)
   se guardan en `settings.json`.
