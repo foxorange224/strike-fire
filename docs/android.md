@@ -487,8 +487,19 @@ y el emulador 37.1.11 descargados a mano, sin `sdkmanager`):
   está instalado por `sdkmanager`: `AEMU_NO_TRAMPOLINE=1` lo evita.
 - `platforms` debe contener un enlace `android-37` → `android-37.2`
   (`cargo-apk` solo entiende números) y `system-images` debe apuntar a la
-  imagen; con el SDK montado bajo `/tmp`, esos enlaces y la keystore se
-  pierden en cada reinicio (la keystore ya vive en `~/.android`).
+  imagen; con el SDK montado bajo `/tmp`, esos enlaces se pierden en cada
+  reinicio del sistema (la keystore ya vive en `~/.android` y no se toca).
+  Reconstruirlos es instantáneo:
+
+  ```bash
+  SDK=/tmp/opencode/android-sdk; mkdir -p $SDK/platforms
+  for d in add-ons build-tools ndk platform-tools tools; do
+    ln -sfn "/opt/android-sdk/$d" "$SDK/$d"
+  done
+  ln -sfn /opt/android-sdk/platforms/android-37.2 $SDK/platforms/android-37
+  ln -sfn ~/.cache/sf-android-sdk/emulator $SDK/emulator
+  ln -sfn ~/.cache/sf-android-sdk/system-images $SDK/system-images
+  ```
 - `screencap` falla con permisos en `/sdcard`: usar `/data/local/tmp/`.
 - Con 3,7 GiB de RAM el emulador + swiftshader + el juego no caben: el
   Android interno empieza a matar procesos. Es una limitación de la máquina
