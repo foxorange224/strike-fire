@@ -8,17 +8,18 @@ instalados en el equipo de desarrollo; `cargo check` para Android y
 Adreno 505): arranque, extracción de assets, render del menú con GLES y
 Home → volver, y en un Samsung Galaxy S4 GT-I9505 (Android 11 / API 30,
 Adreno 320, **solo armeabi-v7a**): menú, partida a 60 FPS con overlay
-táctil, chat con teclado en pantalla (escribir, ENVIAR, LISTO) y botón VOZ,
+táctil, chat con teclado en pantalla (escribir, ENVIAR, LISTO), botón VOZ,
+zoom del mapa con dos dedos (pinch) y con los botones «Acercar/Alejar»,
 y en un emulador x86_64 (API 35, GL software llvmpipe): instalación con
-`primaryCpuAbi=x86_64`, arranque, extracción de assets y menú. Falta probar
-el zoom con dos dedos.
+`primaryCpuAbi=x86_64`, arranque, extracción de assets y menú.
 
 El código incluye: entrada `cdylib`/`android_main`, logging a logcat,
 GLES 2.0, cabeceras de shader por perfil, ciclo de vida
 `suspend`/`resume`, extracción de assets al almacenamiento interno, `arboard`
 excluido, metadatos de `cargo-apk`, entrada táctil (joystick, mirada, botones
-y menús) e interfaz agrandada en táctil. Faltan el teclado en pantalla (IME)
-para escribir en el chat.
+y menús), interfaz agrandada en táctil (escala continua, sin escalones, para
+que un 1080p no quede con los mismos botones que un 720p) y teclado QWERTY
+propio en pantalla (winit 0.30 no entrega IME en Android).
 
 Objetivo del spike: demostrar que el cliente actual puede arrancar en Android
 con **minSdk 26**, **NativeActivity**, ciclo de vida correcto y **OpenGL ES
@@ -41,8 +42,8 @@ completa y el chat de voz quedan fuera del primer corte.
 | Portapapeles (`arboard`) | Excluido en Android | Queda detrás de `cfg(not(target_os = "android"))`; la UI de texto usa un stub sin portapapeles. |
 | Diálogos nativos (`rfd`) | No aplica | `rfd` solo se enlaza en Linux/Windows; el fallback registra el error y cierra. |
 | `sysinfo` / F3 | Implementado | En Android se usa `System::new()` y solo se refrescan CPU y memoria; `System::new_all()` escanea procesos con `kcmp`, que seccomp bloquea en Android (SIGSYS). |
-| Entrada | **Implementado, sin validar en dispositivo** | `client/src/touch.rs` traduce `WindowEvent::Touch` a joystick, mirada, botones virtuales y puntero de menú; el overlay se dibuja en el HUD. Falta probarlo en el móvil. |
-| Empaquetado | **APK compilado y probado** | `strike-fire.apk` armv7/arm64/x86_64, firmado con clave de prueba; arranca y dibuja en arm64. Falta probar x86_64 y armv7. |
+| Entrada | **Implementado y validado en dispositivo** | `client/src/touch.rs` traduce `WindowEvent::Touch` a joystick, mirada, botones virtuales y puntero de menú; el overlay se dibuja en el HUD. Validado en Redmi y Galaxy S4 (incluido el pinch del mapa). |
+| Empaquetado | **APK compilado y probado** | `strike-fire.apk` armv7/arm64/x86_64, firmado con clave de prueba; instalado en el Galaxy S4 (armv7), en el Redmi (arm64) y en el emulador (x86_64). |
 
 ## Decisiones
 
@@ -264,9 +265,17 @@ para el parser de ambos perfiles.
 ### Escalado de UI
 
 `ui_scale` (y `Hud::begin`, que debe coincidir) se deriva del alto y ancho en
-píxeles: base entera de 1× a 3×, y en Android se multiplica por
-`hud::TOUCH_UI_MUL = 1.5`. Así la interfaz crece un 50 % en el móvil sin
-romper el escritorio, que sigue con el mismo número entero de siempre.
+píxeles: base de 1× a 3× —entera en escritorio, **continua en Android**
+(`ui_scale_base`)— y en Android se multiplica por `hud::TOUCH_UI_MUL = 1,5`.
+
+El redondeo a escalón entero era un problema real en móvil: 1080×1920 da
+1,42 y 720×1520 da 0,95, y al redondear **ambos caían en 1×**. Un botón de
+108 px son ~10 mm en el Redmi (6,2") pero ~6,4 mm en el Galaxy S4 (5,1"), el
+mismo número de píxeles sobre muchos más píxeles por pulgada: el usuario lo
+reportó como controles «pequeñísimos». Con la base continua el S4 pasa a
+2,13× (botones ~40 % mayores) y el Redmi se queda en 1,5×, sin cambios. En
+escritorio nada cambia: la escala sigue siendo un entero con
+`cfg!(target_os = "android")`, para no alterar el aspecto ya validado.
 
 El texto no usa esa escala directamente: `hud::text_scale_from` devuelve un
 tamaño entero de glifo (2 px en escritorio; 3 px en táctil a 1.5×, tope 3),
@@ -277,7 +286,10 @@ redondea al dibujar.
 Comprobado a 1520×720 (Redmi 8A en horizontal): el menú principal con sus
 cinco botones, Ajustes con sus dos columnas, la pausa y el HUD de juego caben
 sin solapes. La tabla de TAB usa su propia fuente más pequeña
-(`row_px = px * 0.8`) y también cabe.
+(`row_px = px * 0.8`) y también cabe. Y a 1920×1080 (Galaxy S4) con la escala
+nueva de 2,13×: el menú principal sigue cabiendo sin desbordes y los botones
+del HUD y el joystick crecen un ~40 % (test
+`la_escala_de_ui_crece_con_la_pantalla`).
 
 ## Sistema de archivos, assets y settings
 
@@ -433,8 +445,12 @@ Pendiente de esta fase:
   «<Jugador> hola»), campo **Nombre** del menú → teclado con **LISTO** (el
   fix de `render_menu`), botón **VOZ** (se resalta en azul manteniéndolo) y
   overlay completo a 60 FPS.
-- Pendiente: zoom con dos dedos en el mapa; hace falta un gesto real de dos
-  dedos (`adb input` solo mueve un puntero).
+- Validado en el Samsung (2026-12): **zoom con dos dedos** en el mapa (el
+  pinch del usuario cambió `X1.0` al separar y al juntar) y «Acercar +»
+  hasta `X1.6`. Con este bloque la escala de UI pasó de 1,5× a 2,13× en
+  1080p y el mapa dejó de quedarse en el 58 % de la altura: botones ~40 %
+  más grandes y mapa a pantalla completa, sin desbordes en el menú.
+  (`adb input` solo mueve un puntero, el gesto tiene que ser real.)
 
 ## Servidor embebido
 
@@ -630,8 +646,8 @@ Checklist del spike en dispositivo:
    `cargo apk build`.~~ Hecho y ejecutado en un móvil arm64 y en el
    emulador x86_64.
 6. ~~Entrada táctil mínima y HUD adaptable.~~ Hecho: `client/src/touch.rs`
-   con joystick, mirada, botones y menús, y UI ×1.5 en táctil; validado en el
-   Redmi 8A.
+   con joystick, mirada, botones y menús, y UI ×1,5 (Redmi) a ×2,13 (Galaxy
+   S4, escala continua) en táctil; validado en los dos.
 7. APK release armv7/arm64/x86_64 y documentación de build reproducible. El
    APK release firmado se genera con la keystore de `$HOME/.android` y se ha
    instalado en el Redmi, en el Samsung y en el emulador x86_64; falta la
@@ -652,7 +668,9 @@ Checklist del spike en dispositivo:
     cliente se une por la LAN.
 13. ~~Permisos de micrófono y de acceso total a archivos.~~ Hecho y
     concedidos en el dispositivo (el segundo desde Mods → Permisos).
-14. Pendiente: zoom con dos dedos. ~~Teclado en pantalla, botones CHAT/VOZ,
-    emulador x86_64~~ Validado en el Samsung armv7 (2026-12): chat con
-    teclado, ENVIAR/LISTO y VOZ; y en el emulador x86_64: instalación,
-    arranque y menú.
+14. ~~Zoom con dos dedos, teclado en pantalla, botones CHAT/VOZ, emulador
+    x86_64.~~ Validado en el Samsung armv7 (2026-12): chat con teclado,
+    ENVIAR/LISTO y VOZ, y pinch + botones de zoom en el mapa; y en el
+    emulador x86_64: instalación, arranque y menú.
+15. Pendiente: keystore de producción (la de `~/.android` es de prueba) y
+    la Redmi 8A con el APK nuevo (firma cambiada: hay que desinstalar).

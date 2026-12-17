@@ -26,7 +26,7 @@ ES 2.0 (GLSL ES 100) en Android.
 | **Mods Lua puros** (manifiesto `mod.lua`, texturas por clave, `SF_MODS_DIR`) | ✅ |
 | **Netcode v6** (inputs con `seq`/ack, snapshots a 30 Hz, interpolación, revisión y resync del mundo) | ✅ |
 | **Rich Presence de Discord** (pantalla, partida, mapa, grupo, cronómetro) | ✅ |
-| **Android** (NativeActivity, ciclo de vida, GLES 2.0, assets internos, entrada táctil, UI ×1.5) | 🟡 APK armv7/arm64/x86_64 firmado; táctil validado en Redmi 8A (arm64) y Galaxy S4 (armv7); emulador x86_64 hasta el menú; falta zoom con dos dedos |
+| **Android** (NativeActivity, ciclo de vida, GLES 2.0, assets internos, entrada táctil, UI ×1,5–2,13) | 🟡 APK armv7/arm64/x86_64 firmado; táctil validado en Redmi 8A (arm64) y Galaxy S4 (armv7), incluido el zoom del mapa; emulador x86_64 hasta el menú |
 
 ## Próximo bloque
 
@@ -38,11 +38,17 @@ la entrada táctil está validada (joystick, mirada, botones, menús con
 clic/arrastre, editor de controles, carga por etapas, servidor embebido y
 permisos). El bloque del teclado en pantalla y los botones CHAT y VOZ
 también está validado en el Galaxy S4: escribir «hola» y ENVIAR en el chat,
-teclado con LISTO en los campos del menú y VOZ mantenido (azul). El emulador
+teclado con LISTO en los campos del menú y VOZ mantenido (azul). También en
+el Galaxy S4 está validado el zoom del mapa (pinch de dos dedos, comprobado
+por el usuario, y botones «Acercar/Alejar»), junto a un fix de escala: la UI
+se redondeaba a escalones enteros y en 1080p salía tan pequeña como en 720p
+(ahora escala continua en Android, +42 % de botones, y el mapa llena la
+pantalla; escritorio y Redmi intactos). El emulador
 x86_64 (API 35, GL software) también instala y arranca el APK con
 `primaryCpuAbi=x86_64` y dibuja el menú; la partida en el emulador no llega
 a probarse porque la máquina de desarrollo (3,7 GiB) se queda sin RAM. Quedan
-el zoom con dos dedos y la keystore definitiva, siguiendo la
+la keystore definitiva y repetir la validación en la Redmi 8A con el APK
+nuevo (firma cambiada), siguiendo la
 [guía Android](docs/android.md). El netcode v6 conserva su
 [documento de diseño](docs/v6-red.md) como referencia.
 
