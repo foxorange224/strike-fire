@@ -3,10 +3,11 @@
 Estado: **APK compilado, firmado y probado en un móvil arm64, con entrada
 táctil**. El SDK, el NDK, los targets `*-linux-android` y `cargo-apk` están
 instalados en el equipo de desarrollo; `cargo check` para Android y
-`cargo apk build --release` terminan correctamente para `arm64-v8a` y
-`x86_64`. Se ha validado en un Redmi 8A (LMODroid 6.2 / API 35, Adreno 505):
-arranque, extracción de assets, render del menú con GLES y Home → volver.
-Falta probar el emulador x86_64 y los controles táctiles en el dispositivo.
+`cargo apk build --release` terminan correctamente para `armeabi-v7a`,
+`arm64-v8a` y `x86_64`. Se ha validado en un Redmi 8A (LMODroid 6.2 / API 35,
+Adreno 505): arranque, extracción de assets, render del menú con GLES y
+Home → volver. Falta probar el emulador x86_64, los controles táctiles en el
+dispositivo y un móvil armv7 (32 bits).
 
 El código incluye: entrada `cdylib`/`android_main`, logging a logcat,
 GLES 2.0, cabeceras de shader por perfil, ciclo de vida
@@ -29,7 +30,7 @@ completa y el chat de voz quedan fuera del primer corte.
 | Renderer | Implementado | Las fuentes no llevan `#version`; `Shader::new` antepone GLSL 120 de escritorio o GLSL ES 100 con precisión en fragmento. |
 | `glow` | Implementado | `RGBA8` sustituido por `RGBA` en texturas y atlas. |
 | Red UDP | Implementado | Permiso `INTERNET`; el transporte v6 no cambia. |
-| Lua (`mlua`, `vendored`) | Compilado | Lua en C cross-compilado con el NDK r30 para ambas ABIs. |
+| Lua (`mlua`, `vendored`) | Compilado | Lua en C cross-compilado con el NDK r30 para las tres ABIs. |
 | Audio (`cpal 0.18`) | Implementado sin validar | Usa **solo AAudio** (no hay backend OpenSL); requiere API 26, que coincide con el minSdk elegido. |
 | Música (`rodio`) | Implementado sin validar | Va sobre cpal; los assets se extraen del APK. |
 | Ajustes y mods | Implementado | `internal_data_path`, `set_current_dir` y extracción de `assets/` y `mods/` con manifiesto. |
@@ -37,7 +38,7 @@ completa y el chat de voz quedan fuera del primer corte.
 | Diálogos nativos (`rfd`) | No aplica | `rfd` solo se enlaza en Linux/Windows; el fallback registra el error y cierra. |
 | `sysinfo` / F3 | Implementado | En Android se usa `System::new()` y solo se refrescan CPU y memoria; `System::new_all()` escanea procesos con `kcmp`, que seccomp bloquea en Android (SIGSYS). |
 | Entrada | **Implementado, sin validar en dispositivo** | `client/src/touch.rs` traduce `WindowEvent::Touch` a joystick, mirada, botones virtuales y puntero de menú; el overlay se dibuja en el HUD. Falta probarlo en el móvil. |
-| Empaquetado | **APK compilado y probado** | `strike-fire.apk` arm64/x86_64, firmado con clave de prueba; arranca y dibuja en arm64. Falta probar x86_64. |
+| Empaquetado | **APK compilado y probado** | `strike-fire.apk` armv7/arm64/x86_64, firmado con clave de prueba; arranca y dibuja en arm64. Falta probar x86_64 y armv7. |
 
 ## Decisiones
 
@@ -49,8 +50,9 @@ completa y el chat de voz quedan fuera del primer corte.
 - **GLES 2.0**, no GLES 3.x. El renderer ya evita VAOs, FBOs y
   `layout(location=)`; pedir GLES 2.0 maximiza compatibilidad y mantiene el
   mismo camino que OpenGL 2.1 de escritorio.
-- **ABIs del primer corte**: `arm64-v8a` para dispositivo real y `x86_64` para
-  emulador. `armeabi-v7a` se puede añadir después; no cambia el código.
+- **ABIs**: `armv7` (32 bits, móviles antiguos), `arm64-v8a` para dispositivo
+  real y `x86_64` para emulador. La tercera ABI solo añade tiempo de build;
+  no cambia el código.
 - **cargo-apk** para el spike (menos piezas, sin Gradle). Si el proyecto crece
   o hace falta firmar releases con un flujo propio, se migra a Gradle +
   `cargo-ndk` sin tocar el código Rust.
@@ -101,7 +103,11 @@ README de la versión instalada):
 [package.metadata.android]
 package = "com.strikefire.game"
 apk_name = "strike-fire"
-build_targets = ["aarch64-linux-android", "x86_64-linux-android"]
+build_targets = [
+    "aarch64-linux-android",
+    "armv7-linux-androideabi",
+    "x86_64-linux-android",
+]
 assets = "android-assets"
 strip = "strip"
 
@@ -455,7 +461,7 @@ Prerrequisitos en la máquina de build:
 export ANDROID_HOME="$HOME/Android/Sdk"
 export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.2.12479018"
 
-rustup target add aarch64-linux-android x86_64-linux-android
+rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
 cargo install cargo-apk
 
 # Emulador o dispositivo
@@ -503,8 +509,9 @@ Estado del código:
 - [x] Extracción de assets/mods al almacenamiento interno y settings relativos.
 - [x] `arboard` excluido y metadatos de `cargo-apk` + script de assets.
 - [x] `cargo check --target x86_64-linux-android` sin warnings.
-- [x] `cargo apk build --release --lib` para arm64 y x86_64; `aapt` confirma
-      minSdk 26, target 37, GLES 2.0, NativeActivity y permiso `INTERNET`.
+- [x] `cargo apk build --release --lib` para armv7, arm64 y x86_64; `aapt`
+      confirma minSdk 26, target 37, GLES 2.0, NativeActivity y permiso
+      `INTERNET`.
 - [x] Arranque y menú renderizado en Redmi 8A arm64 (API 35, Adreno 505).
 - [x] Extracción de assets en el primer arranque y persistencia tras `pm clear`.
 - [x] Home → volver: se libera el contexto y se recrea GL sin cerrar el proceso.
@@ -575,7 +582,7 @@ Checklist del spike en dispositivo:
 6. ~~Entrada táctil mínima y HUD adaptable.~~ Hecho: `client/src/touch.rs`
    con joystick, mirada, botones y menús, y UI ×1.5 en táctil; validado en el
    Redmi 8A.
-7. APK release arm64/x86_64 y documentación de build reproducible. El APK
+7. APK release armv7/arm64/x86_64 y documentación de build reproducible. El APK
    release firmado ya se genera e instala en el Redmi; falta la keystore
    definitiva y la prueba en emulador x86_64.
 8. ~~Categorías de ajustes, interruptor F3 en General y «Pantalla completa»

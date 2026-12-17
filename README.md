@@ -26,7 +26,7 @@ ES 2.0 (GLSL ES 100) en Android.
 | **Mods Lua puros** (manifiesto `mod.lua`, texturas por clave, `SF_MODS_DIR`) | ✅ |
 | **Netcode v6** (inputs con `seq`/ack, snapshots a 30 Hz, interpolación, revisión y resync del mundo) | ✅ |
 | **Rich Presence de Discord** (pantalla, partida, mapa, grupo, cronómetro) | ✅ |
-| **Android** (NativeActivity, ciclo de vida, GLES 2.0, assets internos, entrada táctil, UI ×1.5) | 🟡 APK arm64/x86_64 compilado; táctil validado en el Redmi 8A; falta probar x86_64 |
+| **Android** (NativeActivity, ciclo de vida, GLES 2.0, assets internos, entrada táctil, UI ×1.5) | 🟡 APK armv7/arm64/x86_64 compilado; táctil validado en el Redmi 8A; falta probar x86_64 y un móvil armv7 |
 
 ## Próximo bloque
 
@@ -116,14 +116,14 @@ limita a Windows 8.1/10 porque Windows 11 no tiene edición de 32 bits.
 
 ### Build Android
 
-El cliente Android usa **NativeActivity**, `minSdk 26`, ABIs `arm64-v8a` y
-`x86_64`, y contexto **GLES 2.0**. Necesita SDK/NDK, los targets de Rust y
-`cargo-apk`:
+El cliente Android usa **NativeActivity**, `minSdk 26`, ABIs `armeabi-v7a`,
+`arm64-v8a` y `x86_64`, y contexto **GLES 2.0**. Necesita SDK/NDK, los
+targets de Rust y `cargo-apk`:
 
 ```bash
 export ANDROID_HOME="$HOME/Android/Sdk"
 export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.2.12479018"
-rustup target add aarch64-linux-android x86_64-linux-android
+rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
 cargo install cargo-apk
 
 scripts/package-android-assets.sh
@@ -141,7 +141,7 @@ El primer arranque copia los assets y mods empaquetados al almacenamiento
 interno de la app y cambia ahí el directorio de trabajo; `settings.json` y los
 mods añadidos por el usuario persisten entre reinicios. Los logs van a
 `adb logcat -s sf-client`. El APK de este repositorio se ha compilado,
-verificado (minSdk 26, target 37, GLES 2.0, arm64/x86_64) y probado en un
+verificado (minSdk 26, target 37, GLES 2.0, armv7/arm64/x86_64) y probado en un
 móvil arm64 API 35; el emulador x86_64 sigue pendiente.
 
 ### Gráficos y DirectX 9.0c

@@ -84,7 +84,13 @@ sf-server = { path = "../server" }
 [package.metadata.android]
 package = "com.strikefire.game"
 apk_name = "strike-fire"
-build_targets = ["aarch64-linux-android", "x86_64-linux-android"]
+# armv7 (32 bits) para móviles antiguos; arm64 para los actuales y x86_64
+# para el emulador.
+build_targets = [
+    "aarch64-linux-android",
+    "armv7-linux-androideabi",
+    "x86_64-linux-android",
+]
 assets = "android-assets"
 strip = "strip"
 
