@@ -215,6 +215,49 @@ impl GameMode {
             GameMode::Teams => "Por dos equipos",
         }
     }
+
+    /// Modo a partir del texto que el servidor anuncia en la LAN
+    /// (`ffa`/`teams`, o ya traducido).
+    pub fn from_announce(mode: &str) -> Self {
+        if mode.eq_ignore_ascii_case("teams") || mode.contains("equipo") {
+            GameMode::Teams
+        } else {
+            GameMode::Ffa
+        }
+    }
+}
+
+impl MenuScreen {
+    /// Nombre de la pantalla para el Rich Presence de Discord.
+    pub fn label(self) -> &'static str {
+        match self {
+            MenuScreen::Main => "Menú principal",
+            MenuScreen::Play => "Jugar",
+            MenuScreen::Mods => "Mods",
+            MenuScreen::Appearance => "Apariencia",
+            MenuScreen::Settings => "Ajustes",
+            MenuScreen::MinimapEditor => "Editor de minimapa",
+            MenuScreen::TouchEditor => "Editor de controles",
+            MenuScreen::CreateServer => "Creando servidor",
+            MenuScreen::FindServer => "Buscando partida",
+        }
+    }
+}
+
+/// Lo que se sabe del servidor de la sesión en curso: es lo que el Rich
+/// Presence de Discord publica mientras se juega. `connect_addr` lo rellena
+/// con los metadatos del anuncio LAN (o solo con la dirección) y
+/// `start_server` lo sustituye por los del servidor recién creado.
+#[derive(Clone, Debug)]
+struct GameSession {
+    /// Nombre visible (anuncio LAN) o dirección; `None` si no se conoce.
+    server: Option<String>,
+    /// Mapa, si lo anuncia el servidor o lo eligió el host.
+    map: Option<String>,
+    /// Modo ya traducido («Por dos equipos»…).
+    mode: Option<String>,
+    /// Aforo; 0 = desconocido, en cuyo caso no se publica el grupo.
+    max_players: u32,
 }
 
 /// Estado visible de la conexión de red. Se muestra en el HUD y en las
@@ -483,6 +526,13 @@ pub struct App {
     /// el socket espera respuestas; antes `discover_lan` bloqueaba el hilo de
     /// eventos hasta 1 s y pulsar R varias veces congelaba el juego.
     find_scan: Option<std::sync::mpsc::Receiver<Vec<crate::net::LanServer>>>,
+    /// Rich Presence de Discord: solo se publica cuando cambia algo.
+    presence: crate::discord::Presence,
+    /// Epoch (segundos) en que empezó la partida actual; es el cronómetro
+    /// que Discord muestra y se borra al salir de la partida.
+    presence_start: Option<i64>,
+    /// Lo que se sabe del servidor de la sesión en curso (para Discord).
+    session: Option<GameSession>,
     mouse_pos: (f32, f32),
     mouse_left_down: bool,
     /// Dedicados de pantalla táctil: joystick, mirada, botones y puntero de
@@ -704,6 +754,9 @@ impl App {
             find_server_selected: 0,
             find_error: None,
             find_scan: None,
+            presence: crate::discord::Presence::new(),
+            presence_start: None,
+            session: None,
             mouse_pos: (0.0, 0.0),
             mouse_left_down: false,
             touch: TouchState::new(),
@@ -985,6 +1038,7 @@ impl App {
     fn finish_disconnect(&mut self) {
         self.disconnecting_timer = 0.0;
         self.net = None;
+        self.session = None;
         self.net_players.clear();
         self.remote_players.clear();
         self.remote_poses.clear();
@@ -2478,7 +2532,9 @@ impl App {
             }
             MenuAction::Quit => {
                 // process::exit no ejecuta Drop: la desconexión limpia tiene
-                // que enviarse aquí antes de terminar.
+                // que enviarse aquí antes de terminar, igual que el aviso a
+                // Discord para que no quede la partida publicada.
+                self.presence.shutdown();
                 if let Some(net) = self.net.take() {
                     net.disconnect();
                 }
@@ -2555,6 +2611,13 @@ impl App {
             self.server_mode.label()
         );
         self.server_error = None;
+        // Lo que se publica en el Rich Presence mientras dure la sesión.
+        let hosting = GameSession {
+            server: Some(name.clone()),
+            map: Some(map.clone()),
+            mode: Some(self.server_mode.label().to_string()),
+            max_players: self.server_max_players,
+        };
         // Escuchar en todas las interfaces para que otros equipos de la LAN
         // puedan entrar. El cliente local conecta a loopback: anunciar
         // 127.0.0.1 a los demás no funcionaría, y antes el servidor se ataba
@@ -2628,7 +2691,10 @@ impl App {
                 }
             }
             match connect.parse() {
-                Ok(addr) => self.connect_addr(addr),
+                Ok(addr) => {
+                    self.connect_addr(addr);
+                    self.session = Some(hosting);
+                }
                 Err(err) => {
                     let message = format!("Dirección local inválida ({connect}): {err}");
                     log::error!("{message}");
@@ -2702,7 +2768,10 @@ impl App {
             // Conectar al servidor recién lanzado. Si aún no ha hecho bind, el
             // hilo de red reintenta el Hello periódicamente.
             match connect.parse() {
-                Ok(addr) => self.connect_addr(addr),
+                Ok(addr) => {
+                    self.connect_addr(addr);
+                    self.session = Some(hosting);
+                }
                 Err(err) => {
                     let message = format!("Dirección local inválida ({connect}): {err}");
                     log::error!("{message}");
@@ -2766,6 +2835,25 @@ impl App {
         self.connect_addr(addr);
     }
 
+    /// Datos de sesión para unirse a `addr`: los metadatos del anuncio LAN si
+    /// la dirección está en la lista de servidores; si no, solo la dirección.
+    fn session_for(&self, addr: std::net::SocketAddr) -> GameSession {
+        if let Some(found) = self.find_servers.iter().find(|s| s.addr == addr) {
+            return GameSession {
+                server: Some(found.name.clone()),
+                map: Some(found.map.clone()),
+                mode: Some(GameMode::from_announce(&found.mode).label().to_string()),
+                max_players: found.max_players,
+            };
+        }
+        GameSession {
+            server: Some(addr.to_string()),
+            map: None,
+            mode: None,
+            max_players: 0,
+        }
+    }
+
     fn connect_addr(&mut self, addr: std::net::SocketAddr) {
         match crate::net::NetClient::connect(addr, &self.settings.player_name) {
             Ok(nc) => {
@@ -2786,6 +2874,10 @@ impl App {
                 self.net_needs_realign = false;
                 self.settings.recent_server = addr.to_string();
                 let _ = self.settings.save();
+                // Lo que se sabe del servidor (anuncio LAN o solo la
+                // dirección) alimenta el Rich Presence mientras se juega.
+                let session = self.session_for(addr);
+                self.session = Some(session);
                 self.start_join_loading();
             }
             Err(e) => {
@@ -2803,6 +2895,10 @@ impl App {
         self.loading_timer = 0.0;
         self.load_origin = LoadOrigin::Join;
         self.join_world_received = false;
+        // Sin red no hay servidor que describir en el Rich Presence.
+        if self.net.is_none() {
+            self.session = None;
+        }
         let stage = if self.net.is_some() {
             LoadStage::Connecting
         } else {
@@ -3966,6 +4062,9 @@ impl App {
             self.kb = crate::keyboard::KeyboardState::default();
         }
         let keyboard = keyboard_shown.then(|| self.keyboard_layout());
+        // Rich Presence de Discord: antes de los retornos tempranos, para que
+        // el menú, la carga y la pausa también se publiquen.
+        self.update_presence();
         self.settings_ui.tick(frame_dt);
         self.minimap_editor.tick(frame_dt);
         self.touch_editor.tick(frame_dt);
@@ -4798,9 +4897,73 @@ impl App {
         hit_field
     }
 
+    /// ¿El servidor de la partida lo lanzó este mismo cliente?
+    fn hosting(&self) -> bool {
+        #[cfg(target_os = "android")]
+        return self.server_control.is_some() || self.server_thread.is_some();
+        #[cfg(not(target_os = "android"))]
+        self.server_process.is_some()
+    }
+
+    /// Publica en Discord lo que está haciendo el jugador. Solo manda cuando
+    /// cambia algo, así que se puede llamar en cada frame.
+    fn update_presence(&mut self) {
+        let playing = matches!(self.app_state, AppState::Playing | AppState::Paused);
+        if playing {
+            self.presence_start
+                .get_or_insert_with(crate::discord::now_secs);
+        } else {
+            self.presence_start = None;
+        }
+        let start = self.presence_start;
+        let players = if self.net.is_some() {
+            (self.net_players.len() as u32).max(1)
+        } else {
+            1
+        };
+        let session = self.session.as_ref();
+        let server = session.and_then(|s| s.server.as_deref());
+        let info = match self.app_state {
+            AppState::Menu => crate::discord::info(
+                &crate::discord::Scene::Menu {
+                    screen: self.menu_screen.label(),
+                },
+                start,
+            ),
+            AppState::Loading => crate::discord::info(
+                &crate::discord::Scene::Loading {
+                    stage: self.load_stage.label(),
+                    server,
+                },
+                start,
+            ),
+            AppState::Playing | AppState::Paused => {
+                let m = crate::discord::Match {
+                    map: session.and_then(|s| s.map.as_deref()),
+                    server,
+                    mode: session.and_then(|s| s.mode.as_deref()),
+                    players,
+                    max_players: session.map_or(0, |s| s.max_players),
+                    hosting: self.hosting(),
+                    dead: self.dead,
+                    map_open: self.map_open,
+                    chat_open: self.chat.open,
+                };
+                let scene = if self.app_state == AppState::Paused {
+                    crate::discord::Scene::Paused(m)
+                } else {
+                    crate::discord::Scene::Playing(m)
+                };
+                crate::discord::info(&scene, start)
+            }
+        };
+        self.presence.update(info);
+    }
+
     /// ¿Debe mostrarse el teclado en pantalla? Solo con un campo enfocado,
     /// en el chat o en un menú, y tras el primer toque: en escritorio sin
-    /// táctil manda el teclado físico y no debe aparecer.
+    /// táctil manda el teclado físico y no debe aparecer. Los ajustes abiertos
+    /// desde la pausa cambian a `Menu`, así que este caso los cubre.
     fn keyboard_visible(&self) -> bool {
         self.touch.seen
             && self.text_fields.focused().is_some()
@@ -5316,6 +5479,7 @@ impl ApplicationHandler for App {
                 log::info!("cerrando");
                 // Aviso limpio al servidor para que elimine la sesión al
                 // instante, sin esperar el timeout, y apague si éramos host.
+                self.presence.shutdown();
                 if let Some(net) = self.net.take() {
                     net.disconnect();
                 }

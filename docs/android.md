@@ -69,6 +69,10 @@ completa y el chat de voz quedan fuera del primer corte.
   `WindowInsetsController` (API 30+) o con los flags `SYSTEM_UI_FLAG_*`
   (API 26–29), y se reaplican al reanudar y al recuperar el foco. En Android
   la opción "Pantalla completa" de Ajustes no aparece.
+- **Rich Presence de Discord**: solo en escritorio (`client/src/discord.rs`,
+  con `discord-rich-presence` tras `cfg(not(target_os = "android"))`). La app
+  de Discord en Android no expone IPC, así que en móvil `Presence` es un
+  marcador de posición sin efectos; el resto del código compila igual.
 
 ## Estructura de build
 

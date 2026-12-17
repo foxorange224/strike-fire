@@ -25,6 +25,7 @@ ES 2.0 (GLSL ES 100) en Android.
 | **TDM y servidor dedicado** (equipos equilibrados, sin fuego amigo, `--dedicated`) | ✅ |
 | **Mods Lua puros** (manifiesto `mod.lua`, texturas por clave, `SF_MODS_DIR`) | ✅ |
 | **Netcode v6** (inputs con `seq`/ack, snapshots a 30 Hz, interpolación, revisión y resync del mundo) | ✅ |
+| **Rich Presence de Discord** (pantalla, partida, mapa, grupo, cronómetro) | ✅ |
 | **Android** (NativeActivity, ciclo de vida, GLES 2.0, assets internos, entrada táctil, UI ×1.5) | 🟡 APK arm64/x86_64 compilado; táctil validado en el Redmi 8A; falta probar x86_64 |
 
 ## Próximo bloque
@@ -319,6 +320,23 @@ pista que reproducir.
 - API preparada para el futuro puente cliente→scripts/mods:
   `MusicPlayer::play_file(ruta, bucle)` y `MusicPlayer::stop()`. La ganancia se
   aplica en un único punto, así que cualquier pista nueva hereda el ajuste.
+
+## Discord
+
+El cliente publica **Rich Presence** en escritorio (`client/src/discord.rs`):
+la pantalla del menú, la etapa de carga, el mapa y el servidor de la partida,
+el grupo `n/m jugadores`, matices (pausa, muerte, chat, mapa) y un cronómetro
+desde que se entró en la partida. En Android no existe el IPC de Discord, así
+que el módulo es un marcador de posición.
+
+- **App ID**: `1582918963527163957` (portal de desarrolladores de Discord).
+- **Imágenes**: sube `branding/banner.png` (1024×576) como `banner` y
+  `branding/icon.png` (1024×1024) como `icon` en Rich Presence → Art Assets.
+- El arte es reproducible: `python3 scripts/make-branding.py` (parsea la
+  fuente bitmap de `client/src/render/font.rs`, así que el logotipo es el
+  mismo que el del HUD).
+- Discord no tiene que estar abierto: si no lo está se reintenta cada 15 s;
+  si se cierra en mitad de la partida se reconecta al siguiente cambio.
 
 ## Scripts Lua
 

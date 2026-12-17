@@ -54,6 +54,9 @@ rodio = { version = "0.23", default-features = false, features = [
 # Common Controls v6. xdg-portal no permite etiquetas personalizadas.
 [target.'cfg(not(target_os = "android"))'.dependencies]
 arboard = { workspace = true }
+# Rich Presence de Discord por el IPC local. En Android la app de Discord no
+# expone IPC, así que allí el módulo `discord` es un marcador de posición.
+discord-rich-presence = "1.1"
 
 # Mandos de juego. En Android no se compila: winit 0.30 no le entrega ejes
 # ni botones de mando a la aplicación.
