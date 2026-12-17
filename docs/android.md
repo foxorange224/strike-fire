@@ -6,8 +6,10 @@ instalados en el equipo de desarrollo; `cargo check` para Android y
 `cargo apk build --release` terminan correctamente para `armeabi-v7a`,
 `arm64-v8a` y `x86_64`. Se ha validado en un Redmi 8A (LMODroid 6.2 / API 35,
 Adreno 505): arranque, extracción de assets, render del menú con GLES y
-Home → volver. Falta probar el emulador x86_64, los controles táctiles en el
-dispositivo y un móvil armv7 (32 bits).
+Home → volver, y en un Samsung Galaxy S4 GT-I9505 (Android 11 / API 30,
+Adreno 320, **solo armeabi-v7a**): menú, partida a 60 FPS con overlay
+táctil, chat con teclado en pantalla (escribir, ENVIAR, LISTO) y botón VOZ.
+Falta probar el emulador x86_64 y el zoom con dos dedos.
 
 El código incluye: entrada `cdylib`/`android_main`, logging a logcat,
 GLES 2.0, cabeceras de shader por perfil, ciclo de vida
@@ -424,8 +426,13 @@ Pendiente de esta fase:
 - Validado en el Redmi 8A (2026-12): menú, Ajustes con sus seis categorías,
   editor táctil, inicio de partida, joystick + mirada + botones, pausa,
   muerte/respawn y Home → volver (varios ciclos, sin pantalla negra).
-- Pendiente de validar en el dispositivo: teclado en pantalla (chat y campos
-  de menú), botones CHAT y VOZ, y zoom con dos dedos en el mapa.
+- Validado en el Samsung Galaxy S4 armv7 (2026-12, Android 11 / API 30,
+  Adreno 320): chat → teclado en pantalla (escribir «hola», ENVIAR publica
+  «<Jugador> hola»), campo **Nombre** del menú → teclado con **LISTO** (el
+  fix de `render_menu`), botón **VOZ** (se resalta en azul manteniéndolo) y
+  overlay completo a 60 FPS.
+- Pendiente: zoom con dos dedos en el mapa; hace falta un gesto real de dos
+  dedos (`adb input` solo mueve un puntero).
 
 ## Servidor embebido
 
@@ -538,10 +545,18 @@ Checklist del spike en dispositivo:
 
 ## Riesgos y bloqueos
 
-- **Validación en un solo dispositivo**: probado en un Redmi 8A arm64
-  (LMODroid 6.2 / API 35, Adreno 505). Faltan el emulador x86_64 y otros
-  drivers GLES; el ciclo de vida repetido y la rotación tampoco se han
-  estresado.
+- **Validación en dos dispositivos**: Redmi 8A arm64 (LMODroid 6.2 / API 35,
+  Adreno 505) y Samsung Galaxy S4 armv7 (Android 11 / API 30, Adreno 320).
+  Faltan el emulador x86_64 y otros drivers GLES; el ciclo de vida repetido y
+  la rotación tampoco se han estresado.
+- **Arranque con la pantalla apagada**: si la actividad se crea estando el
+  display en `Dozing` (p. ej. lanzada por `adb` con el móvil bloqueado), el
+  juego queda en negro para siempre: no llega el log de GL ni ningún error,
+  el hilo `android_main` se queda en el bucle `Poll` al 100 % de CPU y ni
+  encender la pantalla ni un ciclo Home → volver lo recuperan (hay que
+  `force-stop` y relanzar con la pantalla encendida). Los arranques normales,
+  con el display activo, no fallan. Diagnosticarlo de raíz exigiría un
+  backtrace nativo (root) o más logs alrededor de `App::new`/`resumed`.
 - **Syscalls bloqueadas por seccomp**: `sysinfo::System::new_all()` usa `kcmp`
   para escanear procesos y Android lo mata con SIGSYS; no volver a usarlo en
   Android (ya corregido en `system.rs`).
@@ -601,6 +616,6 @@ Checklist del spike en dispositivo:
     cliente se une por la LAN.
 13. ~~Permisos de micrófono y de acceso total a archivos.~~ Hecho y
     concedidos en el dispositivo (el segundo desde Mods → Permisos).
-14. Pendiente: emulador x86_64; validar en el dispositivo el teclado en
-    pantalla, los botones CHAT/VOZ y el zoom con dos dedos (implementados
-    en `d088483`).
+14. Pendiente: emulador x86_64 y zoom con dos dedos. ~~Teclado en pantalla,
+    botones CHAT/VOZ~~ Validado en el Samsung armv7 (2026-12): chat con
+    teclado, ENVIAR/LISTO y VOZ.

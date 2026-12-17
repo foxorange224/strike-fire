@@ -26,19 +26,21 @@ ES 2.0 (GLSL ES 100) en Android.
 | **Mods Lua puros** (manifiesto `mod.lua`, texturas por clave, `SF_MODS_DIR`) | ✅ |
 | **Netcode v6** (inputs con `seq`/ack, snapshots a 30 Hz, interpolación, revisión y resync del mundo) | ✅ |
 | **Rich Presence de Discord** (pantalla, partida, mapa, grupo, cronómetro) | ✅ |
-| **Android** (NativeActivity, ciclo de vida, GLES 2.0, assets internos, entrada táctil, UI ×1.5) | 🟡 APK armv7/arm64/x86_64 compilado; táctil validado en el Redmi 8A; falta probar x86_64 y un móvil armv7 |
+| **Android** (NativeActivity, ciclo de vida, GLES 2.0, assets internos, entrada táctil, UI ×1.5) | 🟡 APK armv7/arm64/x86_64 compilado; táctil validado en Redmi 8A (arm64) y Galaxy S4 (armv7); falta zoom con dos dedos y el emulador x86_64 |
 
 ## Próximo bloque
 
-El APK Android compila, está firmado y ya se ha probado en un Redmi 8A
-(LMODroid 6.2 / API 35, Adreno 505): arranca, extrae los assets, dibuja el
-menú con GLES, sobrevive a Home → volver y la entrada táctil está validada
-en el dispositivo (joystick, mirada, botones, menús con clic/arrastre,
-editor de controles, carga por etapas, servidor embebido y permisos). El
-último bloque añade el teclado en pantalla para el chat, los botones
-táctiles CHAT y VOZ y el zoom con dos dedos del mapa (pendientes de probar
-en el móvil). Faltan también la prueba en un emulador x86_64 y la keystore
-definitiva, siguiendo la
+El APK Android compila (armv7/arm64/x86_64), está firmado y ya se ha probado
+en un Redmi 8A (LMODroid 6.2 / API 35, Adreno 505) y en un Galaxy S4
+GT-I9505 (Android 11 / API 30, Adreno 320, solo armeabi-v7a): arrancan,
+extraen los assets, dibujan el menú con GLES, sobreviven a Home → volver y
+la entrada táctil está validada (joystick, mirada, botones, menús con
+clic/arrastre, editor de controles, carga por etapas, servidor embebido y
+permisos). El bloque del teclado en pantalla y los botones CHAT y VOZ
+también está validado en el Galaxy S4: escribir «hola» y ENVIAR en el chat,
+teclado con LISTO en los campos del menú y VOZ mantenido (azul). Quedan el
+zoom con dos dedos, la prueba en un emulador x86_64 y la keystore definitiva,
+siguiendo la
 [guía Android](docs/android.md). El netcode v6 conserva su
 [documento de diseño](docs/v6-red.md) como referencia.
 
