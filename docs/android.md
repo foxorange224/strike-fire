@@ -377,8 +377,22 @@ lo que se ve nunca se desincronizan.
   dinámico donde se apoya el dedo, eje acotado al radio); el resto de la
   pantalla gira la cámara con `Camera::look_delta`, acumulado una vez por
   frame y con `sensibilidad * 1.8`. Los botones virtuales son SALTO,
-  AGACHAR y ESGRINT (mantenidos) y GOLPE, GRANADA, PAUSA y MAPA (de un
-  toque). Varios dedos conviven: joystick + mirada + botón a la vez.
+  AGACHAR, ESGRINT y VOZ (mantenidos) y GOLPE, GRANADA, PAUSA, MAPA, VISTA,
+  F3 y CHAT (de un toque). Varios dedos conviven: joystick + mirada + botón
+  a la vez.
+- **Teclado en pantalla** (`client/src/keyboard.rs`): winit 0.30 en Android
+  no entrega el texto del IME del sistema —el backend nativo no implementa
+  `InputConnection`, así que `set_ime_allowed` solo mostraría el teclado sin
+  que llegue ni `Ime::Commit` ni teclas con carácter—. En su lugar hay un
+  QWERTY propio de 5 filas (MAYÚS, acento `´`+vocal → á/é/í/ó/ú/ñ, BORRAR,
+  ESPACIO, ENVIAR/LISTO y CERRAR), con geometría pura que el renderer
+  dibuja y la app pulsa con el mismo cálculo (patrón `TouchLayout`). El
+  teclado se dibuja el último, el chat se apoya sobre su borde superior y
+  MAYÚS/acentos se reinician en cuanto se oculta. ENVIAR envía el chat y
+  CERRAR lo cierra; en campos de menú ambas solo ocultan el teclado.
+- **Zoom con dos dedos**: sobre el mapa, la variación de la distancia entre
+  los dos dedos escala `map_zoom` (1x..4x, igual que la rueda) y mientras
+  hay dos dedos no se arrastra el mapa.
 - **Menús, pausa, mapa y chat**: un solo dedo hace de ratón. El clic se
   resuelve al soltar si el dedo no se movió más de 16 px; por encima es un
   arrastre y desplaza Ajustes/MODS/APARIENCIA/chat con el mismo sentido que
@@ -400,11 +414,8 @@ Pendiente de esta fase:
 - Validado en el Redmi 8A (2026-12): menú, Ajustes con sus seis categorías,
   editor táctil, inicio de partida, joystick + mirada + botones, pausa,
   muerte/respawn y Home → volver (varios ciclos, sin pantalla negra).
-- Chat en Android: hace falta el IME (`Window::set_ime_allowed` ya funciona
-  en winit) y probablemente un botón de chat, porque no hay tecla T.
-- Zoom con dos dedos en el mapa (hoy están los botones Acercar/Alejar).
-- La voz por PTT necesita un botón táctil; el permiso `RECORD_AUDIO` ya se
-  pide y concede en el dispositivo (ver Decisiones).
+- Pendiente de validar en el dispositivo: teclado en pantalla (chat y campos
+  de menú), botones CHAT y VOZ, y zoom con dos dedos en el mapa.
 
 ## Servidor embebido
 
@@ -579,5 +590,6 @@ Checklist del spike en dispositivo:
     cliente se une por la LAN.
 13. ~~Permisos de micrófono y de acceso total a archivos.~~ Hecho y
     concedidos en el dispositivo (el segundo desde Mods → Permisos).
-14. Pendiente: emulador x86_64, IME para
-    el chat y botón táctil de PTT.
+14. Pendiente: emulador x86_64; validar en el dispositivo el teclado en
+    pantalla, los botones CHAT/VOZ y el zoom con dos dedos (implementados
+    en `d088483`).

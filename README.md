@@ -25,16 +25,19 @@ ES 2.0 (GLSL ES 100) en Android.
 | **TDM y servidor dedicado** (equipos equilibrados, sin fuego amigo, `--dedicated`) | ✅ |
 | **Mods Lua puros** (manifiesto `mod.lua`, texturas por clave, `SF_MODS_DIR`) | ✅ |
 | **Netcode v6** (inputs con `seq`/ack, snapshots a 30 Hz, interpolación, revisión y resync del mundo) | ✅ |
-| **Android** (NativeActivity, ciclo de vida, GLES 2.0, assets internos, entrada táctil, UI ×1.5) | 🟡 APK arm64/x86_64 compilado y probado en móvil arm64; falta validar el táctil en el dispositivo y probar x86_64 |
+| **Android** (NativeActivity, ciclo de vida, GLES 2.0, assets internos, entrada táctil, UI ×1.5) | 🟡 APK arm64/x86_64 compilado; táctil validado en el Redmi 8A; falta probar x86_64 |
 
 ## Próximo bloque
 
 El APK Android compila, está firmado y ya se ha probado en un Redmi 8A
 (LMODroid 6.2 / API 35, Adreno 505): arranca, extrae los assets, dibuja el
-menú con GLES y sobrevive a Home → volver. Ya incluye entrada táctil
-(joystick, mirada, botones virtuales y menús con clic/arrastre) e interfaz
-agrandada un 50 % en móvil, aunque falta validarla en el dispositivo. Faltan
-también la prueba en un emulador x86_64 y la keystore definitiva, siguiendo la
+menú con GLES, sobrevive a Home → volver y la entrada táctil está validada
+en el dispositivo (joystick, mirada, botones, menús con clic/arrastre,
+editor de controles, carga por etapas, servidor embebido y permisos). El
+último bloque añade el teclado en pantalla para el chat, los botones
+táctiles CHAT y VOZ y el zoom con dos dedos del mapa (pendientes de probar
+en el móvil). Faltan también la prueba en un emulador x86_64 y la keystore
+definitiva, siguiendo la
 [guía Android](docs/android.md). El netcode v6 conserva su
 [documento de diseño](docs/v6-red.md) como referencia.
 
@@ -201,6 +204,11 @@ carácter `/`). El cuadro está abajo a la izquierda, el historial se
 desvanece con el tiempo y se desplaza con la rueda del ratón, `PageUp`/
 `PageDown` o las flechas del historial. Al abrirlo se enfoca el campo de
 entrada; `Enter` envía, `Esc` lo cierra y vuelve a capturar el ratón.
+
+En táctil no hay tecla T: el botón **CHAT** del overlay abre el mismo
+cuadro y se escribe con el [teclado en pantalla](docs/android.md#entrada-táctil)
+(QWERTY con MAYÚS y acento `´`+vocal → á/é/í/ó/ú/ñ); **ENVIAR** envía y
+**CERRAR** cierra, igual que `Enter` y `Esc`.
 
 - Los mensajes de jugadores se envían al servidor, que los difunde a todos.
 - Los avisos de conexión/desconexión se muestran en la esquina superior
@@ -380,6 +388,12 @@ Dentro de `client/src`:
 - `system.rs` — CPU, memoria y GPU para el panel F3; si el driver no expone el
   uso de la GPU se muestra `GPU: N/D`.
 - `ui/text.rs` — campos de texto reutilizables (cursor, selección, portapapeles).
+- `touch.rs` — entrada táctil: joystick, mirada, botones virtuales, puntero de
+  menús y su editor; geometría y tests sin winit ni GL.
+- `gamepad.rs` — mandos con gilrs en escritorio (en Android, D-pad y teclas);
+  mapea a los mismos botones que el overlay táctil.
+- `keyboard.rs` — teclado en pantalla para el táctil (QWERTY, MAYÚS, acento
+  `´`+vocal); la app y el renderer comparten su geometría.
 - `chat.rs` — estado del chat (historial, desvanecimiento, scroll, autocompletado).
 - `voice.rs` — captura, remuestreo, PTT/umbral y mezcla de audio.
 - `loading.rs` — etapas de la pantalla de carga (arranque y unión), sus

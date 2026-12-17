@@ -2486,6 +2486,19 @@ impl App {
                 std::process::exit(0);
             }
         }
+
+        // Teclado en pantalla: también en el menú, para los campos de texto
+        // (apodo, IP, nombre de servidor/mapa). Va el último, por encima de
+        // todo lo demás.
+        let keyboard = self.keyboard_visible().then(|| self.keyboard_layout());
+        if let (Some(gl_window), Some(renderer), Some(kb)) = (
+            self.gl_window.as_ref(),
+            self.renderer.as_mut(),
+            keyboard.as_ref(),
+        ) {
+            let enter = if self.chat.open { "ENVIAR" } else { "LISTO" };
+            renderer.draw_touch_keyboard(&gl_window.gl, width, height, kb, &self.kb, enter);
+        }
     }
 
     /// Cierra el servidor local si sigue vivo. Se usa al salir y al crear
@@ -5324,6 +5337,8 @@ impl ApplicationHandler for App {
                 self.input.clear();
                 self.sprint_latched = false;
                 self.touch.clear_active();
+                self.active_touches.clear();
+                self.pinch_dist = None;
                 self.release_cursor();
             }
             WindowEvent::Focused(true) => {
