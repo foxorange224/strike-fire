@@ -40,7 +40,7 @@ use winit::event_loop::{ActiveEventLoop, DeviceEvents};
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::window::WindowId;
 
-use crate::gamepad::GamepadState;
+use crate::gamepad::{GamepadState, LOOK_PIXELS_PER_SECOND};
 use crate::input::InputState;
 use crate::loading::{
     LOAD_JOIN_MAP_TIMEOUT, LOAD_STAGE_MIN, LoadOrigin, LoadStage, loading_progress,
@@ -4046,6 +4046,36 @@ impl App {
         }
     }
 
+    /// Mirada con las teclas de flechas mantenidas, reasignables en
+    /// **Controles** (por defecto las flechas del teclado).
+    ///
+    /// Devuelve el delta en píxeles equivalentes de ratón para `dt` segundos,
+    /// con el signo del ratón (derecha = positivo, arriba = negativo) y la
+    /// misma velocidad que el stick derecho del mando. El guarda de la mirada
+    /// en `render_frame` excluye chat, mapa, muerte y menús, donde las
+    /// flechas siguen siendo navegación e historial del chat.
+    fn key_look(&self, dt: f32) -> (f32, f32) {
+        let keys = &self.settings.keys;
+        let mut dx = 0.0;
+        let mut dy = 0.0;
+        if self.input.is_down(keys.look_left) {
+            dx -= 1.0;
+        }
+        if self.input.is_down(keys.look_right) {
+            dx += 1.0;
+        }
+        if self.input.is_down(keys.look_up) {
+            dy -= 1.0;
+        }
+        if self.input.is_down(keys.look_down) {
+            dy += 1.0;
+        }
+        (
+            dx * LOOK_PIXELS_PER_SECOND * dt,
+            dy * LOOK_PIXELS_PER_SECOND * dt,
+        )
+    }
+
     fn render_frame(&mut self) {
         self.poll_lan_scan();
         let (frame_dt, info) = self.pump_time();
@@ -4219,11 +4249,12 @@ impl App {
         // La mirada con el dedo se aplica una vez por frame, antes de mandar
         // la intención al servidor. Si no toca (o no corresponde: muerte,
         // mapa, chat) el delta se descarta en vez de acumularse. El stick
-        // derecho del mando entra por el mismo camino, ya convertido en
-        // píxeles equivalentes de ratón.
+        // derecho del mando y las teclas de flechas del teclado entran por el
+        // mismo camino, ya convertidos en píxeles equivalentes de ratón.
         let (touch_dx, touch_dy) = self.touch.take_look_delta();
         let (pad_dx, pad_dy) = self.gamepad.take_look_delta();
-        let (look_dx, look_dy) = (touch_dx + pad_dx, touch_dy + pad_dy);
+        let (key_dx, key_dy) = self.key_look(frame_dt);
+        let (look_dx, look_dy) = (touch_dx + pad_dx + key_dx, touch_dy + pad_dy + key_dy);
         if (look_dx != 0.0 || look_dy != 0.0)
             && self.app_state == AppState::Playing
             && !self.dead

@@ -284,7 +284,9 @@ categoría.
   salga del eje vertical) o haciendo clic sobre el track.
 - Las teclas se pueden reasignar en **Controles** (Avanzar, Retroceder, Izquierda,
   Derecha, Saltar, Agacharse / deslizar, Esprintar, Granada, Cambiar cámara,
-  Pulsar para hablar).
+  Pulsar para hablar, Mirar arriba / abajo / izquierda / derecha). La mirada
+  con teclado usa las flechas por defecto y también se puede reasignar; con
+  mando, el stick derecho.
 - Los ajustes (FOV, posición del minimapa, volúmenes, dispositivos de voz,
   umbral, posición de audio, nombre, sensibilidad, pantalla completa y VSync)
   se guardan en `settings.json`.

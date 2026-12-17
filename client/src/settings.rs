@@ -28,10 +28,14 @@ pub enum BindAction {
     Grenade,
     View,
     PushToTalk,
+    LookUp,
+    LookDown,
+    LookLeft,
+    LookRight,
 }
 
 impl BindAction {
-    pub const ALL: [BindAction; 10] = [
+    pub const ALL: [BindAction; 14] = [
         BindAction::Forward,
         BindAction::Back,
         BindAction::Left,
@@ -42,6 +46,10 @@ impl BindAction {
         BindAction::Grenade,
         BindAction::View,
         BindAction::PushToTalk,
+        BindAction::LookUp,
+        BindAction::LookDown,
+        BindAction::LookLeft,
+        BindAction::LookRight,
     ];
 
     pub fn label(self) -> &'static str {
@@ -56,6 +64,10 @@ impl BindAction {
             BindAction::Grenade => "Granada",
             BindAction::View => "Cambiar cámara",
             BindAction::PushToTalk => "Pulsar para hablar",
+            BindAction::LookUp => "Mirar arriba",
+            BindAction::LookDown => "Mirar abajo",
+            BindAction::LookLeft => "Mirar izquierda",
+            BindAction::LookRight => "Mirar derecha",
         }
     }
 
@@ -71,6 +83,10 @@ impl BindAction {
             BindAction::Grenade => keys.grenade,
             BindAction::View => keys.view,
             BindAction::PushToTalk => keys.push_to_talk,
+            BindAction::LookUp => keys.look_up,
+            BindAction::LookDown => keys.look_down,
+            BindAction::LookLeft => keys.look_left,
+            BindAction::LookRight => keys.look_right,
         }
     }
 
@@ -86,6 +102,10 @@ impl BindAction {
             BindAction::Grenade => keys.grenade = key,
             BindAction::View => keys.view = key,
             BindAction::PushToTalk => keys.push_to_talk = key,
+            BindAction::LookUp => keys.look_up = key,
+            BindAction::LookDown => keys.look_down = key,
+            BindAction::LookLeft => keys.look_left = key,
+            BindAction::LookRight => keys.look_right = key,
         }
     }
 }
@@ -105,6 +125,12 @@ pub struct KeyBindings {
     pub grenade: KeyCode,
     pub view: KeyCode,
     pub push_to_talk: KeyCode,
+    /// Mirada con teclado: por defecto las flechas, reasignables igual que el
+    /// resto (el usuario pidió que fuera configurable).
+    pub look_up: KeyCode,
+    pub look_down: KeyCode,
+    pub look_left: KeyCode,
+    pub look_right: KeyCode,
 }
 
 impl Default for KeyBindings {
@@ -122,6 +148,12 @@ impl Default for KeyBindings {
             grenade: KeyCode::KeyG,
             view: KeyCode::F5,
             push_to_talk: KeyCode::KeyV,
+            // La mirada por teclado arranca en las flechas (petición del
+            // usuario); el stick derecho del mando es el otro camino.
+            look_up: KeyCode::ArrowUp,
+            look_down: KeyCode::ArrowDown,
+            look_left: KeyCode::ArrowLeft,
+            look_right: KeyCode::ArrowRight,
         }
     }
 }
@@ -945,6 +977,43 @@ mod tests {
         assert_eq!(back.keys.sneak, KeyCode::KeyC);
         assert_eq!(back.keys.push_to_talk, KeyCode::KeyB);
         assert_eq!(back.keys.forward, KeyCode::KeyW);
+    }
+
+    #[test]
+    fn la_mirada_por_teclado_empieza_en_las_flechas_y_es_reasignable() {
+        let keys = KeyBindings::default();
+        assert_eq!(keys.look_up, KeyCode::ArrowUp);
+        assert_eq!(keys.look_down, KeyCode::ArrowDown);
+        assert_eq!(keys.look_left, KeyCode::ArrowLeft);
+        assert_eq!(keys.look_right, KeyCode::ArrowRight);
+
+        // Las cuatro acciones existen en la lista de controles y escriben
+        // sobre el campo que luego lee la cámara.
+        for action in [
+            BindAction::LookUp,
+            BindAction::LookDown,
+            BindAction::LookLeft,
+            BindAction::LookRight,
+        ] {
+            assert!(
+                BindAction::ALL.contains(&action),
+                "{} debe aparecer en Controles",
+                action.label()
+            );
+        }
+        let mut keys = KeyBindings::default();
+        BindAction::LookRight.set(&mut keys, KeyCode::KeyI);
+        assert_eq!(BindAction::LookRight.key(&keys), KeyCode::KeyI);
+        assert_eq!(keys.look_right, KeyCode::KeyI);
+
+        // Un settings.json anterior (sin esos campos) conserva las flechas:
+        // `#[serde(default)]` rellena con los valores por defecto.
+        let antiguo = r#"{"player_name":"Viejo"}"#;
+        let back: Settings = serde_json::from_str(antiguo).expect("deserializa antiguo");
+        assert_eq!(back.keys.look_up, KeyCode::ArrowUp);
+        assert_eq!(back.keys.look_down, KeyCode::ArrowDown);
+        assert_eq!(back.keys.look_left, KeyCode::ArrowLeft);
+        assert_eq!(back.keys.look_right, KeyCode::ArrowRight);
     }
 
     #[test]

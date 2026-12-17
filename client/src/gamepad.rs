@@ -22,11 +22,12 @@
 
 use crate::touch::TouchButton;
 
-/// Delta de mirada, en píxeles equivalentes de ratón, que pide el stick
-/// derecho a máxima desviación por segundo. Con la sensibilidad por defecto
-/// (0.095 × 1.8) son unos 150°/s: rápido, pero no imposible de seguir.
-#[cfg(any(not(target_os = "android"), test))]
-const LOOK_PIXELS_PER_SECOND: f32 = 900.0;
+/// Píxeles de ratón equivalentes por segundo con el stick derecho al tope
+/// (unos 150°/s con la sensibilidad por defecto). La mirada con las flechas
+/// del teclado usa la misma velocidad, para que cambiar de dispositivo no
+/// cambie el ritmo. Sin `cfg`: en Android el módulo del mando es un stub,
+/// pero la mirada por teclado externo también existe allí.
+pub(crate) const LOOK_PIXELS_PER_SECOND: f32 = 900.0;
 
 /// Zona muerta del stick, con reescalado para que el resto del recorrido
 /// siga llegando a 1.0 (sin el reescalado el mando se quedaría corto).
