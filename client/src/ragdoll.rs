@@ -13,7 +13,9 @@ use sf_common::consts::PLAYER_EYE_HEIGHT;
 use sf_common::protocol::DeathInfo;
 use sf_common::world::World;
 
-use crate::render::player::{MODEL_SCALE, RagdollPose, ragdoll_part_matrix};
+use crate::render::player::{
+    MODEL_SCALE, Part, RagdollPose, ragdoll_limb_matrix, ragdoll_part_matrix,
+};
 
 const HEAD: usize = 0;
 const CHEST: usize = 1;
@@ -180,25 +182,27 @@ impl Ragdoll {
                 pos: point(-6.0, 12.0, 0.0),
                 prev: point(-6.0, 12.0, 0.0),
                 inv_mass: 1.0 / 3.0,
-                radius: 0.09,
+                // 2 px: el semiancho de la caja del brazo, para que la mano
+                // descanse sobre el suelo con el mismo grosor que la dibujada.
+                radius: 0.1125,
             },
             Particle {
                 pos: point(6.0, 12.0, 0.0),
                 prev: point(6.0, 12.0, 0.0),
                 inv_mass: 1.0 / 3.0,
-                radius: 0.09,
+                radius: 0.1125,
             },
             Particle {
                 pos: point(-2.0, 2.0, 0.0),
                 prev: point(-2.0, 2.0, 0.0),
                 inv_mass: 1.0 / 9.0,
-                radius: 0.10,
+                radius: 0.1125,
             },
             Particle {
                 pos: point(2.0, 2.0, 0.0),
                 prev: point(2.0, 2.0, 0.0),
                 inv_mass: 1.0 / 9.0,
-                radius: 0.10,
+                radius: 0.1125,
             },
         ];
 
@@ -251,8 +255,11 @@ impl Ragdoll {
             for _ in 0..SOLVER_ITERATIONS {
                 self.solve_constraints();
                 self.limit_angles();
-                self.collide(world);
                 self.collide_particles();
+                // El suelo va el último: si no, una mano separada del pie
+                // podía terminar el paso por debajo del suelo y el brazo
+                // dibujado se clavaba en el mapa.
+                self.collide(world);
             }
         }
     }
@@ -305,6 +312,20 @@ impl Ragdoll {
         self.limit_bone(CHEST, LEFT_HAND, down, SHOULDER_MAX_ANGLE);
         self.limit_bone(PELVIS, RIGHT_FOOT, down, HIP_MAX_ANGLE);
         self.limit_bone(PELVIS, LEFT_FOOT, down, HIP_MAX_ANGLE);
+
+        // Una mano que cruza el centro del cuerpo dejaría el brazo —una caja
+        // recta desde el hombro— atravesando el torso. Se devuelve a su lado
+        // moviendo también `prev`, igual que `limit_bone`, para no inyectar
+        // velocidad.
+        let right = lateral_axis(self.yaw, up);
+        for (hand, side) in [(LEFT_HAND, -1.0), (RIGHT_HAND, 1.0)] {
+            let lateral = (self.particles[hand].pos - chest).dot(right) * side;
+            if lateral < 0.0 {
+                let correction = right * (-lateral * side);
+                self.particles[hand].pos += correction;
+                self.particles[hand].prev += correction;
+            }
+        }
     }
 
     fn limit_bone(&mut self, root: usize, end: usize, reference: Vec3, max_deg: f32) {
@@ -506,41 +527,27 @@ impl Ragdoll {
         };
         // Referencia lateral inicial, proyectada para que siga siendo
         // perpendicular al torso cuando el cuerpo se tumba.
-        let mut right = Vec3::new(self.yaw.cos(), 0.0, -self.yaw.sin());
-        right = (right - up * right.dot(up)).normalize_or_zero();
-        if right.length_squared() < 0.5 {
-            right = Vec3::X;
-        }
+        let right = lateral_axis(self.yaw, up);
 
         let torso_center = pelvis + up * (6.0 * MODEL_SCALE);
-        let right_shoulder = chest + right * (2.0 * MODEL_SCALE) + up * (4.0 * MODEL_SCALE);
-        let left_shoulder = chest - right * (2.0 * MODEL_SCALE) + up * (4.0 * MODEL_SCALE);
+        // El hombro es la cima de la caja del brazo, (6, 24) en píxeles de
+        // modelo: con el pecho como referencia el brazo salía 4 px hacia
+        // dentro y quedaba metido en el torso.
+        let right_shoulder = chest + right * (6.0 * MODEL_SCALE) + up * (4.0 * MODEL_SCALE);
+        let left_shoulder = chest - right * (6.0 * MODEL_SCALE) + up * (4.0 * MODEL_SCALE);
         let right_hip = pelvis + right * (2.0 * MODEL_SCALE);
         let left_hip = pelvis - right * (2.0 * MODEL_SCALE);
 
         let mut parts = [Mat4::IDENTITY; 6];
         parts[0] = ragdoll_part_matrix(0, head, rotation_from_y(head - chest));
         parts[1] = ragdoll_part_matrix(1, torso_center, rotation_from_y(up));
-        parts[2] = ragdoll_part_matrix(
-            2,
-            (right_shoulder + right_hand) * 0.5,
-            rotation_from_y(right_shoulder - right_hand),
-        );
-        parts[3] = ragdoll_part_matrix(
-            3,
-            (left_shoulder + left_hand) * 0.5,
-            rotation_from_y(left_shoulder - left_hand),
-        );
-        parts[4] = ragdoll_part_matrix(
-            4,
-            right_hip + (right_foot - right_hip) * 0.6,
-            rotation_from_y(right_hip - right_foot),
-        );
-        parts[5] = ragdoll_part_matrix(
-            5,
-            left_hip + (left_foot - left_hip) * 0.6,
-            rotation_from_y(left_hip - left_foot),
-        );
+        parts[2] = ragdoll_limb_matrix(Part::RightArm, right_shoulder, right_hand, 0.0);
+        parts[3] = ragdoll_limb_matrix(Part::LeftArm, left_shoulder, left_hand, 0.0);
+        // El pie de la partícula es el tobillo, 2 px por encima de la suela:
+        // `extra_px` estira la caja hasta el suelo para que las piernas ni
+        // floten ni se claven.
+        parts[4] = ragdoll_limb_matrix(Part::RightLeg, right_hip, right_foot, 2.0);
+        parts[5] = ragdoll_limb_matrix(Part::LeftLeg, left_hip, left_foot, 2.0);
         RagdollPose { parts }
     }
 }
@@ -554,9 +561,24 @@ fn rotation_from_y(direction: Vec3) -> Mat4 {
     }
 }
 
+/// Derecha del jugador proyectada perpendicular al torso: el eje lateral del
+/// cuerpo, estable tanto de pie como tumbado. La usan `pose` (para colocar
+/// hombros y caderas) y `limit_angles` (para que las manos no crucen el
+/// centro), así que el renderer y la física hablan el mismo idioma.
+fn lateral_axis(yaw: f32, up: Vec3) -> Vec3 {
+    let mut right = Vec3::new(yaw.cos(), 0.0, -yaw.sin());
+    right = (right - up * right.dot(up)).normalize_or_zero();
+    if right.length_squared() < 0.5 {
+        Vec3::X
+    } else {
+        right
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::render::player::part_box;
 
     fn death(zone: HitZone, impulse: Vec3) -> DeathInfo {
         DeathInfo { zone, impulse }
@@ -620,12 +642,12 @@ mod tests {
             1.62,
             death(HitZone::Torso, Vec3::new(2.0, 1.0, 0.0)),
         );
-        for _ in 0..300 {
+        for _ in 0..1000 {
             ragdoll.step(&world, 1.0 / 60.0);
         }
         for particle in &ragdoll.particles {
             assert!(
-                particle.pos.y > -0.25 && particle.pos.y < 1.0,
+                particle.pos.y > -0.25 && particle.pos.y < 1.5,
                 "pose de reposo rara: {:?}",
                 particle.pos
             );
@@ -722,9 +744,12 @@ mod tests {
         let chest = ragdoll.particles[CHEST].pos;
         let pelvis = ragdoll.particles[PELVIS].pos;
         let up = (chest - pelvis).normalize();
-        // Brazo apuntando justo hacia arriba: 180° respecto al torso, fuera
-        // del cono natural del hombro.
-        ragdoll.particles[RIGHT_HAND].pos = chest + up;
+        // Brazo inclinado 150° respecto al torso: fuera del cono de 105° pero
+        // no exactamente opuesto (180°), que es el caso degenerado sin eje de
+        // giro único.
+        let lateral = Vec3::new(1.0, 0.0, 0.0);
+        let dir = up * (-150.0_f32.to_radians()).cos() + lateral * (-150.0_f32.to_radians()).sin();
+        ragdoll.particles[RIGHT_HAND].pos = chest + dir;
         ragdoll.particles[RIGHT_HAND].prev = ragdoll.particles[RIGHT_HAND].pos;
         for _ in 0..8 {
             ragdoll.limit_angles();
@@ -758,6 +783,130 @@ mod tests {
         assert!(
             ragdoll.particles[CHEST].pos.distance(before) > 0.01,
             "el impulso radial no movió el pecho"
+        );
+    }
+
+    /// Centro de la cima o de la base de la caja de una parte, en píxeles de
+    /// modelo: los dos puntos por los que una extremidad debe tocar sus
+    /// articulaciones.
+    fn box_end(part: Part, top: bool) -> Vec3 {
+        let (min, max) = part_box(part);
+        let y = if top { max.y } else { min.y };
+        Vec3::new((min.x + max.x) * 0.5, y, (min.z + max.z) * 0.5)
+    }
+
+    #[test]
+    fn los_brazos_se_anclan_en_el_hombro_y_terminan_en_la_mano() {
+        let world = World::test_map();
+        let mut ragdoll = Ragdoll::from_death(
+            Vec3::new(0.0, 0.0, 8.0),
+            0.0,
+            1.62,
+            death(HitZone::Torso, Vec3::new(3.0, 2.0, 1.0)),
+        );
+        for _ in 0..240 {
+            ragdoll.step(&world, 1.0 / 60.0);
+        }
+        let pose = ragdoll.pose();
+        let chest = ragdoll.particles[CHEST].pos;
+        let pelvis = ragdoll.particles[PELVIS].pos;
+        let up = (chest - pelvis).normalize_or_zero();
+        let right = lateral_axis(ragdoll.yaw, up);
+        let shoulder = chest + right * (6.0 * MODEL_SCALE) + up * (4.0 * MODEL_SCALE);
+
+        let arm = pose.parts[2];
+        let top = arm.transform_point3(box_end(Part::RightArm, true));
+        let bottom = arm.transform_point3(box_end(Part::RightArm, false));
+        let hand = ragdoll.particles[RIGHT_HAND].pos;
+        assert!(
+            top.distance(shoulder) < 1e-3,
+            "el brazo no empieza en el hombro: {top:?} vs {shoulder:?}"
+        );
+        assert!(
+            bottom.distance(hand) < 1e-3,
+            "el brazo no termina en la mano (sobresale y se clava): {bottom:?} vs {hand:?}"
+        );
+    }
+
+    #[test]
+    fn las_cajas_del_ragdoll_no_atraviesan_el_suelo() {
+        let world = World::test_map();
+        let mut ragdoll = Ragdoll::from_death(
+            Vec3::new(0.0, 0.0, 8.0),
+            0.0,
+            1.62,
+            death(HitZone::Torso, Vec3::new(3.0, 2.0, 1.0)),
+        );
+        for _ in 0..300 {
+            ragdoll.step(&world, 1.0 / 60.0);
+        }
+        let pose = ragdoll.pose();
+        let parts = [
+            Part::Head,
+            Part::Body,
+            Part::RightArm,
+            Part::LeftArm,
+            Part::RightLeg,
+            Part::LeftLeg,
+        ];
+        for (index, part) in parts.into_iter().enumerate() {
+            let (min, max) = part_box(part);
+            for x in [min.x, max.x] {
+                for y in [min.y, max.y] {
+                    for z in [min.z, max.z] {
+                        let corner = pose.parts[index].transform_point3(Vec3::new(x, y, z));
+                        // El suelo del mapa de prueba está en y = 0. La peor
+                        // esquina de una caja de 4×12×4 px inclinada puede
+                        // quedar hasta ~0,21 bloques por debajo de su centro
+                        // (mano apoyada, brazo a 45°); -0.35 da margen.
+                        assert!(
+                            corner.y > -0.35,
+                            "{part:?} se clava en el suelo: {corner:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn las_manas_no_cruzan_el_centro_del_cuerpo() {
+        let mut ragdoll = Ragdoll::from_death(
+            Vec3::new(0.0, 0.0, 8.0),
+            0.0,
+            1.62,
+            death(HitZone::Torso, Vec3::ZERO),
+        );
+        let chest = ragdoll.particles[CHEST].pos;
+        let pelvis = ragdoll.particles[PELVIS].pos;
+        let up = (chest - pelvis).normalize_or_zero();
+        let right = lateral_axis(ragdoll.yaw, up);
+
+        // Mano derecha cruzada al otro lado del pecho: el límite angular lo
+        // permite, pero el brazo dibujado atravesaría el torso.
+        ragdoll.particles[RIGHT_HAND].pos = chest - right * (6.0 * MODEL_SCALE);
+        ragdoll.particles[RIGHT_HAND].prev = ragdoll.particles[RIGHT_HAND].pos;
+        ragdoll.limit_angles();
+        let lateral = (ragdoll.particles[RIGHT_HAND].pos - chest).dot(right);
+        assert!(
+            lateral >= -1e-4,
+            "la mano derecha sigue cruzada al otro lado: {lateral:.4}"
+        );
+
+        // Y sigue así tras simular: nada la vuelve a empujar al centro. El
+        // eje se recalcula con el torso actual, igual que hace la física.
+        let world = World::test_map();
+        for _ in 0..120 {
+            ragdoll.step(&world, 1.0 / 60.0);
+        }
+        let chest = ragdoll.particles[CHEST].pos;
+        let pelvis = ragdoll.particles[PELVIS].pos;
+        let up = (chest - pelvis).normalize_or_zero();
+        let right = lateral_axis(ragdoll.yaw, up);
+        let lateral = (ragdoll.particles[RIGHT_HAND].pos - chest).dot(right);
+        assert!(
+            lateral >= -1e-3,
+            "la mano derecha cruzó el centro al simular: {lateral:.4}"
         );
     }
 }

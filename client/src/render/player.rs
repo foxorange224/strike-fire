@@ -17,7 +17,7 @@
 use std::mem::size_of;
 
 use bytemuck::{Pod, Zeroable};
-use glam::{Mat3, Mat4, Vec3};
+use glam::{Mat3, Mat4, Quat, Vec3};
 use glow::HasContext;
 use sf_common::consts::PLAYER_HEIGHT;
 use sf_common::lua::ModPose;
@@ -147,8 +147,8 @@ pub struct RagdollPose {
     pub parts: [Mat4; 6],
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Part {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Part {
     Head,
     Body,
     RightArm,
@@ -1021,6 +1021,36 @@ pub(crate) fn ragdoll_part_matrix(index: usize, center: Vec3, rotation: Mat4) ->
         * Mat4::from_translation(-center_px)
 }
 
+/// Matriz de una extremidad del ragdoll: la caja se ancla por su extremo
+/// superior (`top`, el hombro o la cadera) y se estira para terminar
+/// exactamente en `end` (la mano; en las piernas, el pie `end` más
+/// `extra_px` de talón). Así el brazo nunca se despega del hombro ni
+/// sobresale por la mano: sin este ajuste la caja, centrada en el punto
+/// medio con longitud fija, se clavaba en el suelo y atravesaba el torso.
+pub(crate) fn ragdoll_limb_matrix(part: Part, top: Vec3, end: Vec3, extra_px: f32) -> Mat4 {
+    let (min, max, _) = part_spec(part);
+    let top_px = Vec3::new((min.x + max.x) * 0.5, max.y, (min.z + max.z) * 0.5);
+    let length_px = max.y - min.y;
+    let span = (top - end).length() + extra_px * MODEL_SCALE;
+    let stretch = span / (length_px * MODEL_SCALE);
+    Mat4::from_translation(top)
+        * rotation_from_y(top - end)
+        * Mat4::from_scale(Vec3::new(MODEL_SCALE, MODEL_SCALE * stretch, MODEL_SCALE))
+        * Mat4::from_translation(-top_px)
+}
+
+/// Rotación que alinea el eje +Y del modelo con `direction`. El +Y de una
+/// caja va de la base a la cima, así que la cima queda apuntando a la
+/// articulación de la que cuelga la extremidad.
+fn rotation_from_y(direction: Vec3) -> Mat4 {
+    let direction = direction.normalize_or_zero();
+    if direction.length_squared() < 0.5 {
+        Mat4::IDENTITY
+    } else {
+        Mat4::from_quat(Quat::from_rotation_arc(Vec3::Y, direction))
+    }
+}
+
 /// Geometría y rectángulos de piel de cada parte, en píxeles de modelo. El
 /// orden de las caras es `+X, -X, +Y, -Y, +Z, -Z`.
 fn part_spec(part: Part) -> (Vec3, Vec3, [SkinRect; 6]) {
@@ -1098,6 +1128,13 @@ fn part_spec(part: Part) -> (Vec3, Vec3, [SkinRect; 6]) {
             ],
         ),
     }
+}
+
+/// Caja de una parte en píxeles de modelo, para las pruebas del ragdoll.
+#[cfg(test)]
+pub(crate) fn part_box(part: Part) -> (Vec3, Vec3) {
+    let (min, max, _) = part_spec(part);
+    (min, max)
 }
 
 /// Geometría del brazo del viewmodel: el mismo brazo derecho, alargado hacia
