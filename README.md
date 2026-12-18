@@ -46,7 +46,15 @@ se redondeaba a escalones enteros y en 1080p salía tan pequeña como en 720p
 pantalla; escritorio y Redmi intactos). El emulador
 x86_64 (API 35, GL software) también instala y arranca el APK con
 `primaryCpuAbi=x86_64` y dibuja el menú; la partida en el emulador no llega
-a probarse porque la máquina de desarrollo (3,7 GiB) se queda sin RAM. Quedan
+a probarse porque la máquina de desarrollo (3,7 GiB) se queda sin RAM. En
+escritorio, este bloque reencuadra la tabla de `Tab` (cabeceras y valores en
+sus columnas y, sin equipos, sin columna Equipo: desaparece «FFA») y manda
+los avisos de conexión/desconexión al chat, dejando la esquina superior
+izquierda solo con los FPS y la latencia; validado con dos clientes en
+displays Xvfb: «Jugador2 se ha conectado» y «se ha desconectado» aparecen en
+el chat y la esquina de los FPS queda limpia, además de los tests
+`las_columnas_del_marcador_estan_encuadradas` y
+`sin_equipos_desaparece_la_columna_ffa`. Quedan
 la keystore definitiva y repetir la validación en la Redmi 8A con el APK
 nuevo (firma cambiada), siguiendo la
 [guía Android](docs/android.md). El netcode v6 conserva su
@@ -188,6 +196,25 @@ En Linux el fallback usa el driver software del sistema (Mesa llvmpipe) con
 `MESA_LOADER_DRIVER_OVERRIDE=llvmpipe` (cubre GLX y EGL); no hay que empaquetar
 nada adicional.
 
+### Validación en displays virtuales (Xvfb)
+
+Para probar dos clientes en la misma máquina sin tocar el escritorio real se
+usa Xvfb (paquete `xorg-server-xvfb`):
+
+```bash
+Xvfb :1 -screen 0 1280x720x24 -nolisten tcp &
+Xvfb :2 -screen 0 1280x720x24 -nolisten tcp &
+DISPLAY=:1 ./target/debug/sf-client   # A: crea el servidor
+DISPLAY=:2 ./target/release/sf-client # B: se une por 127.0.0.1:27015
+DISPLAY=:1 import -window root captura.png   # captura de ese display
+```
+
+Sin gestor de ventanas las teclas solo llegan si antes se enfoca la ventana
+(`xdotool windowfocus $(xdotool search --name 'Strike Fire' | tail -1)`) y los
+clics XTEST funcionan directamente. **Nunca se captura el `root` del display
+real (`:0`)**: ahí está el escritorio con aplicaciones propias; las capturas
+siempre de `:1`/`:2`. Para cerrar la prueba: `pkill -x sf-client; pkill -x Xvfb`.
+
 ## Mapa
 
 El minimapa y el mapa completo (**M**) usan la misma flecha para el jugador.
@@ -222,10 +249,16 @@ cuadro y se escribe con el [teclado en pantalla](docs/android.md#entrada-táctil
 **CERRAR** cierra, igual que `Enter` y `Esc`.
 
 - Los mensajes de jugadores se envían al servidor, que los difunde a todos.
-- Los avisos de conexión/desconexión se muestran en la esquina superior
-  izquierda del HUD, no en el chat. El chat solo conserva lo útil: mensajes,
-  resultados de comandos y errores en rojo con `[Error]`; los avisos del
-  sistema y los comandos no llevan etiqueta.
+- Los avisos de conexión/desconexión van al propio chat, con la misma
+  apariencia que los mensajes del sistema (sin etiqueta), y desaparecen con el
+  resto del historial. La esquina superior izquierda del HUD se reserva para
+  los FPS, la latencia y el panel F3; todo lo demás (avisos, errores de
+  scripts Lua, apagado del servidor) se lee en el chat. El chat conserva
+  mensajes, resultados de comandos y errores en rojo con `[Error]`.
+- La tabla de `Tab` alinea cada cabecera con su valor en las mismas columnas
+  (Bajas, Muertes, Ping, Estado) y, cuando el partido no tiene equipos, no
+  muestra columna de equipo: no aparece «FFA». En partidas por equipos sí hay
+  columna Equipo y los jugadores sin equipo se pintan «—».
 - Los errores de comandos y excepciones de scripts Lua aparecen en rojo.
 
 ### Autocompletado (TAB)
@@ -416,7 +449,7 @@ Dentro de `client/src`:
   mano).
 - `app.rs` — bucle de `winit`, acumulador de ticks fijos, entrada → `InputCommand`,
   vista (F5), pantalla completa (F11), modo cine (F1), panel de depuración
-  (F3), mapa (M), nombre, avisos de conexión, *bobbing* y estadísticas.
+  (F3), mapa (M), nombre, estado de conexión, *bobbing* y estadísticas.
 - `system.rs` — CPU, memoria y GPU para el panel F3; si el driver no expone el
   uso de la GPU se muestra `GPU: N/D`.
 - `ui/text.rs` — campos de texto reutilizables (cursor, selección, portapapeles).

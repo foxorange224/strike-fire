@@ -24,7 +24,7 @@ use sf_common::lua::{ModAction, ModPose, ModRuntime, ModState};
 use sf_common::math::{look_dir, wrap_yaw};
 use sf_common::physics::{InputCommand, PlayerState};
 use sf_common::protocol::{
-    NetBlock, NetFloor, NetHole, PlayerState as NetPlayerState, ServerMsg, WorldStateChunk,
+    NetBlock, NetFloor, NetHole, PlayerState as NetPlayerState, ServerMsg, Team, WorldStateChunk,
 };
 use sf_common::seq::is_newer;
 use sf_common::tick::{FixedStepper, StepInfo};
@@ -656,8 +656,6 @@ pub struct App {
     map_zoom: f32,
     /// Desplazamiento del mapa completo respecto al centro del suelo.
     map_pan: Vec2,
-    /// Avisos de conexión/desconexión en pantalla, con su tiempo restante.
-    notices: Vec<(String, f32)>,
     pub voice: VoiceChat,
     /// Bus de música, independiente del chat de voz.
     pub music: MusicPlayer,
@@ -817,7 +815,6 @@ impl App {
             map_open: false,
             map_zoom: 1.0,
             map_pan: Vec2::ZERO,
-            notices: Vec::new(),
             voice: VoiceChat::new(),
             music,
         }
@@ -858,15 +855,6 @@ impl App {
             gl_window.release_cursor();
         }
         self.grabbed = false;
-    }
-
-    /// Añade un aviso al feed de pantalla. Los avisos viejos se recortan para
-    /// que una partida larga no acumule texto invisible.
-    fn push_notice(&mut self, text: String) {
-        if self.notices.len() >= 8 {
-            self.notices.remove(0);
-        }
-        self.notices.push((text, 6.0));
     }
 
     /// Copia el apodo del campo al ajuste persistente. Se permite vacío
@@ -1044,7 +1032,6 @@ impl App {
         self.remote_poses.clear();
         self.remote_melee.clear();
         self.remote_ragdolls.clear();
-        self.notices.clear();
         self.grenades.clear();
         self.map_open = false;
         self.cinematic = false;
@@ -2863,7 +2850,6 @@ impl App {
                 self.remote_players.clear();
                 self.remote_poses.clear();
                 self.remote_ragdolls.clear();
-                self.notices.clear();
                 self.cinematic = false;
                 self.cinematic_amount = 0.0;
                 self.map_open = false;
@@ -3452,14 +3438,9 @@ impl App {
                     self.chat.push(line);
                 }
                 ServerMsg::ScriptLog { log } => {
-                    // Los errores de scripts Lua se muestran en rojo dentro del
-                    // chat y también como aviso para que no pasen inadvertidos.
-                    let is_error = matches!(log.level, sf_common::script::ScriptLogLevel::Error);
-                    let text = log.message.clone();
+                    // Los errores de scripts Lua van en rojo al chat, que es
+                    // donde se leen los mensajes de sistema.
                     self.chat.push(log.to_chat());
-                    if is_error {
-                        self.push_notice(format!("Lua: {text}"));
-                    }
                 }
                 ServerMsg::ServerShutdown { restart } => {
                     if restart {
@@ -3542,12 +3523,20 @@ impl App {
                     if Some(id) == my_id {
                         log::info!("conectado como {name}");
                     } else {
-                        self.push_notice(format!("{name} se ha conectado ({})", team.label()));
+                        // Entradas y salidas son mensajes de sistema: van al
+                        // chat, no a la esquina de los FPS (eso es de
+                        // depuración). Sin etiqueta de equipo en FFA, donde
+                        // «(FFA)» no aportaba nada.
+                        let team = match team {
+                            Team::None => String::new(),
+                            other => format!(" ({})", other.label()),
+                        };
+                        self.chat.system(format!("{name} se ha conectado{team}"));
                     }
                 }
                 ServerMsg::PlayerLeft { id, name } => {
                     if Some(id) != my_id {
-                        self.push_notice(format!("{name} se ha desconectado"));
+                        self.chat.system(format!("{name} se ha desconectado"));
                     }
                 }
                 ServerMsg::MeleeSwing { attacker } => {
@@ -4119,10 +4108,6 @@ impl App {
             self.cinematic_amount = cine_target;
         }
 
-        for notice in &mut self.notices {
-            notice.1 -= frame_dt;
-        }
-        self.notices.retain(|notice| notice.1 > 0.0);
         self.stats.update(frame_dt, info.tick);
         self.stats.ping_ms = self.net.as_ref().map(|n| n.ping_ms()).unwrap_or(0);
         self.stats.reconnect_attempt = self.net.as_ref().map(|n| n.attempts()).unwrap_or(0);
@@ -4775,7 +4760,6 @@ impl App {
             self.cinematic_amount,
             self.map_open,
             self.view_mode.is_reverse(),
-            &self.notices,
             debug_info.as_ref(),
         );
 

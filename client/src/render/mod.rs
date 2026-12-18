@@ -147,6 +147,131 @@ pub struct Renderer {
     pub touch_overlay: Option<crate::touch::TouchOverlay>,
 }
 
+/// Una columna de la tabla del marcador (TAB): `x`/`w` son sus límites
+/// dentro del ancho útil del panel y `right` indica si el texto se alinea al
+/// borde derecho (números) o a la izquierda (texto).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ScoreCol {
+    pub x: f32,
+    pub w: f32,
+    pub right: bool,
+}
+
+/// Columnas del marcador, calculadas juntas para que la cabecera y el valor
+/// de cada columna compartan posición y alineación.
+///
+/// Antes las cabeceras se dibujaban todas a la izquierda y los números a la
+/// derecha: «Bajas» se quedaba sin valor, el de Bajas caía bajo «Muertes» y
+/// las muertes se pegaban al estado («2» + «Vivo» se leía «2Vivo»).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ScoreColumns {
+    pub name: ScoreCol,
+    /// Sin equipos reales no hay columna de equipo: en FFA una columna con
+    /// «FFA» en cada fila no decía nada y confundía.
+    pub team: Option<ScoreCol>,
+    pub kills: ScoreCol,
+    pub deaths: ScoreCol,
+    pub state: ScoreCol,
+    pub ping: ScoreCol,
+}
+
+impl ScoreColumns {
+    /// Cabeceras en orden, con su columna.
+    pub(crate) fn headers(self) -> Vec<(&'static str, ScoreCol)> {
+        let mut out = vec![
+            ("Nombre", self.name),
+            ("Bajas", self.kills),
+            ("Muertes", self.deaths),
+            ("Estado", self.state),
+            ("Ping", self.ping),
+        ];
+        if let Some(team) = self.team {
+            out.insert(1, ("Equipo", team));
+        }
+        out
+    }
+}
+
+/// Reparte entre las columnas del marcador el ancho útil `inner` del panel,
+/// empezando en la coordenada `origin` (borde izquierdo de la tabla).
+pub(crate) fn scoreboard_columns(origin: f32, inner: f32, has_team: bool) -> ScoreColumns {
+    let name_w = inner * if has_team { 0.36 } else { 0.44 };
+    let team_w = if has_team { inner * 0.12 } else { 0.0 };
+    let kills_w = inner * 0.10;
+    let deaths_w = inner * 0.11;
+    let state_w = inner * 0.15;
+    let ping_w = (inner - name_w - team_w - kills_w - deaths_w - state_w).max(20.0);
+
+    let mut x = origin;
+    let name = ScoreCol {
+        x,
+        w: name_w,
+        right: false,
+    };
+    x += name_w;
+    let team = has_team.then(|| {
+        let col = ScoreCol {
+            x,
+            w: team_w,
+            right: false,
+        };
+        x += team_w;
+        col
+    });
+    let kills = ScoreCol {
+        x,
+        w: kills_w,
+        right: true,
+    };
+    x += kills_w;
+    let deaths = ScoreCol {
+        x,
+        w: deaths_w,
+        right: true,
+    };
+    x += deaths_w;
+    let state = ScoreCol {
+        x,
+        w: state_w,
+        right: false,
+    };
+    x += state_w;
+    let ping = ScoreCol {
+        x,
+        w: ping_w,
+        right: true,
+    };
+
+    ScoreColumns {
+        name,
+        team,
+        kills,
+        deaths,
+        state,
+        ping,
+    }
+}
+
+/// Dibuja una celda con la alineación de su columna, dejando `pad` de
+/// separación con la siguiente: cabecera y valor acaban en el mismo sitio.
+fn score_cell(
+    hud: &mut hud::Hud,
+    col: ScoreCol,
+    pad: f32,
+    y: f32,
+    pixel: f32,
+    color: [f32; 4],
+    text: &str,
+) {
+    let tw = hud.text_width(pixel, text);
+    let x = if col.right {
+        (col.x + col.w - pad - tw).max(col.x)
+    } else {
+        col.x
+    };
+    hud.text_shadow(x.round(), y, pixel, color, text);
+}
+
 impl Renderer {
     pub fn new(
         gl: &glow::Context,
@@ -288,7 +413,6 @@ void main() {
         cinematic: f32,
         map_open: bool,
         reverse_view: bool,
-        notices: &[(String, f32)],
         debug: Option<&DebugInfo>,
     ) {
         // Durante el colapso se oculta el HUD normal: quedan la escena, la
@@ -403,7 +527,6 @@ void main() {
                 stats,
                 view,
                 melee_flash,
-                notices,
                 settings.show_fps,
                 debug,
             );
@@ -3799,7 +3922,6 @@ void main() {
         stats: &FrameStats,
         view: &PlayerView,
         melee_flash: f32,
-        notices: &[(String, f32)],
         show_fps: bool,
         debug: Option<&DebugInfo>,
     ) {
@@ -3957,7 +4079,6 @@ void main() {
                 self.hud
                     .text(rx, ly, right_pixel, [0.82, 0.90, 1.0, 1.0], line);
             }
-            info_y += rows * line_h;
         }
 
         // La barra de vida esquina inferior izquierda.
@@ -3986,26 +4107,10 @@ void main() {
             &label,
         );
 
-        // Feed de conexión/desconexión en la esquina superior izquierda,
-        // debajo de FPS y del estado de conexión. Así no compite con el chat
-        // ni con la barra de vida, que viven en la parte inferior.
-        if !notices.is_empty() {
-            let notices_y = if debug.is_some() {
-                (info_y + 4.0 * pixel).max(y + 20.0 * px)
-            } else {
-                y + 20.0 * px
-            };
-            let shown: Vec<&(String, f32)> = notices.iter().rev().take(5).collect();
-            let line_h = 9.0 * px;
-            for (i, (text, ttl)) in shown.iter().rev().enumerate() {
-                let alpha = (ttl / 0.6).clamp(0.0, 1.0);
-                let ny = (notices_y + i as f32 * line_h).round();
-                let color = [0.92, 0.95, 1.0, alpha];
-                let shadow = [0.0, 0.0, 0.0, 0.65 * alpha];
-                self.hud.text(x + px, ny + px, px, shadow, text);
-                self.hud.text(x, ny, px, color, text);
-            }
-        }
+        // Feed de conexión/desconexión: ya no se dibuja aquí. Entradas,
+        // salidas y errores de scripts van al chat (`ChatState::system`), que
+        // es donde el jugador busca los mensajes de sistema; la esquina
+        // superior izquierda queda solo para FPS y panel F3.
 
         // Controles táctiles: la app monta el overlay solo cuando la pantalla
         // ha visto toques y se está jugando.
@@ -4357,33 +4462,17 @@ void main() {
         }
 
         let inner = (panel_w - 28.0 * px).max(20.0);
-        let name_w = inner * 0.38;
-        let team_w = inner * 0.10;
-        let kills_w = inner * 0.09;
-        let deaths_w = inner * 0.10;
-        let state_w = inner * 0.16;
-        let ping_w = (inner - name_w - team_w - kills_w - deaths_w - state_w).max(20.0);
-        let name_x = bx + 14.0 * px;
-        let team_x = name_x + name_w;
-        let kills_x = team_x + team_w;
-        let deaths_x = kills_x + kills_w;
-        let state_x = deaths_x + deaths_w;
-        let ping_x = state_x + state_w;
+        // Cabeceras y valores comparten columna y alineación (ver
+        // `scoreboard_columns`); `pad` deja aire entre columnas para que un
+        // número no se pegue al texto de al lado.
+        let cols = scoreboard_columns(bx + 14.0 * px, inner, has_teams);
+        let pad = 9.0 * px;
 
         let header_y = (by + 34.0 * px + team_bar_h).round();
         let head_col = [0.65, 0.72, 0.85, 1.0];
-        self.hud
-            .text_shadow(name_x, header_y, row_px, head_col, "Nombre");
-        self.hud
-            .text_shadow(team_x, header_y, row_px, head_col, "Equipo");
-        self.hud
-            .text_shadow(kills_x, header_y, row_px, head_col, "Bajas");
-        self.hud
-            .text_shadow(deaths_x, header_y, row_px, head_col, "Muertes");
-        self.hud
-            .text_shadow(state_x, header_y, row_px, head_col, "Estado");
-        self.hud
-            .text_shadow(ping_x, header_y, row_px, head_col, "Ping");
+        for (label, col) in cols.headers() {
+            score_cell(&mut self.hud, col, pad, header_y, row_px, head_col, label);
+        }
 
         let rows_y = (by + 48.0 * px + team_bar_h).round();
         for (i, p) in rows.iter().enumerate() {
@@ -4414,26 +4503,42 @@ void main() {
             };
             let npx = self
                 .hud
-                .text_pixel_to_fit(name_w - 6.0 * px, name)
+                .text_pixel_to_fit(cols.name.w - pad, name)
                 .min(row_px);
             let label = if is_me {
                 format!("> {name}")
             } else {
                 name.to_string()
             };
-            self.hud.text_shadow(name_x, text_y, npx, name_col, &label);
+            score_cell(&mut self.hud, cols.name, pad, text_y, npx, name_col, &label);
 
-            self.hud
-                .text_shadow(team_x, text_y, row_px, p.team.color(), p.team.label());
+            if let Some(team_col) = cols.team {
+                // En un partido por equipos, quien no tiene equipo asignado
+                // sale como «—»: «FFA» en la columna Equipo no aclaraba nada.
+                let team_text = match p.team {
+                    Team::None => "—",
+                    other => other.label(),
+                };
+                score_cell(
+                    &mut self.hud,
+                    team_col,
+                    pad,
+                    text_y,
+                    row_px,
+                    p.team.color(),
+                    team_text,
+                );
+            }
 
             let kills = p.kills.to_string();
             let kills_px = self
                 .hud
-                .text_pixel_to_fit(kills_w - 4.0 * px, &kills)
+                .text_pixel_to_fit(cols.kills.w - pad, &kills)
                 .min(row_px);
-            let kills_text_w = self.hud.text_width(kills_px, &kills);
-            self.hud.text_shadow(
-                (kills_x + kills_w - kills_text_w - 2.0 * px).round(),
+            score_cell(
+                &mut self.hud,
+                cols.kills,
+                pad,
                 text_y,
                 kills_px,
                 [0.9, 0.92, 1.0, 1.0],
@@ -4443,11 +4548,12 @@ void main() {
             let deaths = p.deaths.to_string();
             let deaths_px = self
                 .hud
-                .text_pixel_to_fit(deaths_w - 4.0 * px, &deaths)
+                .text_pixel_to_fit(cols.deaths.w - pad, &deaths)
                 .min(row_px);
-            let deaths_text_w = self.hud.text_width(deaths_px, &deaths);
-            self.hud.text_shadow(
-                (deaths_x + deaths_w - deaths_text_w - 2.0 * px).round(),
+            score_cell(
+                &mut self.hud,
+                cols.deaths,
+                pad,
                 text_y,
                 deaths_px,
                 [0.82, 0.85, 0.92, 1.0],
@@ -4459,8 +4565,15 @@ void main() {
             } else {
                 ("Muerto", [1.0, 0.5, 0.45, 1.0])
             };
-            self.hud
-                .text_shadow(state_x, text_y, row_px, state_col, state);
+            score_cell(
+                &mut self.hud,
+                cols.state,
+                pad,
+                text_y,
+                row_px,
+                state_col,
+                state,
+            );
 
             let ping = if is_me && p.ping_ms == 0 {
                 data.my_ping
@@ -4474,7 +4587,7 @@ void main() {
             };
             let ping_px = self
                 .hud
-                .text_pixel_to_fit(ping_w - 2.0 * px, &ping_text)
+                .text_pixel_to_fit(cols.ping.w - pad, &ping_text)
                 .min(row_px);
             let ping_col = if ping == 0 {
                 [0.6, 0.65, 0.7, 1.0]
@@ -4485,8 +4598,15 @@ void main() {
             } else {
                 [1.0, 0.55, 0.45, 1.0]
             };
-            self.hud
-                .text_shadow(ping_x, text_y, ping_px, ping_col, &ping_text);
+            score_cell(
+                &mut self.hud,
+                cols.ping,
+                pad,
+                text_y,
+                ping_px,
+                ping_col,
+                &ping_text,
+            );
         }
 
         let _ = self.hud.draw(gl);
@@ -5626,7 +5746,60 @@ fn centered_shadow(hud: &mut hud::Hud, cx: f32, y: f32, pixel: f32, color: [f32;
 
 #[cfg(test)]
 mod tests {
-    use super::{minimap_geometry, minimap_layout, snap_to_grid, ui_scale, ui_scale_base};
+    use super::{
+        minimap_geometry, minimap_layout, scoreboard_columns, snap_to_grid, ui_scale, ui_scale_base,
+    };
+
+    #[test]
+    fn las_columnas_del_marcador_estan_encuadradas() {
+        let origin = 10.0;
+        let inner = 712.0;
+        let cols = scoreboard_columns(origin, inner, true);
+        let headers = cols.headers();
+        assert_eq!(
+            headers.iter().map(|(label, _)| *label).collect::<Vec<_>>(),
+            vec!["Nombre", "Equipo", "Bajas", "Muertes", "Estado", "Ping"]
+        );
+        // Sin solapes ni huecos: cada columna empieza donde termina la
+        // anterior y la última acaba en el ancho útil. Así la cabecera y el
+        // valor de una columna caen en el mismo sitio (antes los números iban
+        // a la derecha y las cabeceras a la izquierda, con lo que el valor de
+        // Bajas caía bajo «Muertes» y las muertes se pegaban a «Vivo»).
+        for pair in headers.windows(2) {
+            let (_, a) = pair[0];
+            let (_, b) = pair[1];
+            assert!(
+                (b.x - (a.x + a.w)).abs() < 0.001,
+                "{a:?} y {b:?} no encuadran"
+            );
+        }
+        let (_, last) = *headers.last().expect("hay columnas");
+        assert!((last.x + last.w - (origin + inner)).abs() < 0.001);
+        // Alineación: números a la derecha, texto a la izquierda, y la
+        // cabecera de cada columna igual que su valor.
+        assert!(!cols.name.right);
+        assert!(!cols.state.right);
+        assert!(!cols.team.expect("hay equipo").right);
+        assert!(cols.kills.right && cols.deaths.right && cols.ping.right);
+    }
+
+    #[test]
+    fn sin_equipos_desaparece_la_columna_ffa() {
+        let with_team = scoreboard_columns(0.0, 712.0, true);
+        let without = scoreboard_columns(0.0, 712.0, false);
+        assert!(with_team.team.is_some());
+        assert!(without.team.is_none(), "en FFA no se muestra «FFA»");
+        assert_eq!(
+            without
+                .headers()
+                .iter()
+                .map(|(label, _)| *label)
+                .collect::<Vec<_>>(),
+            vec!["Nombre", "Bajas", "Muertes", "Estado", "Ping"]
+        );
+        // El hueco de la columna de equipo se lo queda el nombre.
+        assert!(without.name.w > with_team.name.w);
+    }
 
     #[test]
     fn la_escala_de_ui_crece_con_la_pantalla() {
