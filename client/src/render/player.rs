@@ -423,29 +423,22 @@ impl PlayerModel {
             }
 
             let model = if let Some(ragdoll) = view.ragdoll {
-                // En el ragdoll cada rango sigue a su última articulación. El
-                // pivote real del modelo custom sustituye al centro de la caja
-                // procedural; así cualquier piel cae con la misma física.
+                // En el ragdoll cada rango sigue a su última articulación y se
+                // ancla por su costura, no por su pivote: así cualquier piel
+                // cae con la misma física sin que las piezas se despeguen
+                // (véase `ragdoll_range_matrix`).
                 let joint = range
                     .rig
                     .last()
                     .copied()
                     .unwrap_or(skin::atlas::RigJoint::Body);
-                let part = part_for_joint(joint);
-                let (min, max, _) = part_spec(part);
-                let center_px = (min + max) * 0.5;
-                let pose = ragdoll.parts[joint.index()];
-                let center = pose.transform_point3(center_px);
-                let linear = Mat4::from_mat3(Mat3::from_cols(
-                    pose.x_axis.truncate(),
-                    pose.y_axis.truncate(),
-                    pose.z_axis.truncate(),
-                ));
-                Mat4::from_translation(center)
-                    * linear
-                    * Mat4::from_translation(-custom.pivots[joint.index()])
-                    * custom.normalize
-                    * range.hierarchy
+                ragdoll_range_matrix(
+                    &custom.bounds,
+                    custom.normalize,
+                    range.hierarchy,
+                    joint,
+                    &ragdoll,
+                )
             } else {
                 // Rotaciones del rig alrededor de los pivotes reales del
                 // modelo. El orden de la cadena va de la raíz a la
@@ -957,6 +950,62 @@ fn melee_curve(melee_anim: f32) -> f32 {
     } else {
         (1.0 - (t - 0.30) / 0.70).powf(1.6)
     }
+}
+
+/// Matriz de una pieza del modelo custom dentro del ragdoll.
+///
+/// El ragdoll coloca cada parte **procedural** con su centro en un punto del
+/// esqueleto (véase `ragdoll_part_matrix`). Anclar el modelo custom por su
+/// pivote desalineaba las piezas entre sí: en el boykisser la cintura quedaba
+/// con un hueco de 11 px sobre los 32 px del cuerpo, como si el personaje se
+/// partiera en dos al morir. Aquí cada pieza se ancla por un borde fijo de su
+/// caja —la base del torso, que es la costura con las piernas; la cadera y el
+/// hombro, que se enganchan al torso; la cresta de la cabeza— y ese borde cae
+/// exactamente donde cae el borde correspondiente de la parte procedural, de
+/// modo que las costuras coinciden.
+pub(crate) fn ragdoll_range_matrix(
+    bounds: &[skin::atlas::JointBounds; 6],
+    normalize: Mat4,
+    hierarchy: Mat4,
+    joint: skin::atlas::RigJoint,
+    pose: &RagdollPose,
+) -> Mat4 {
+    let (min, max, _) = part_spec(part_for_joint(joint));
+    let center_px = (min + max) * 0.5;
+    let part_pose = pose.parts[joint.index()];
+    let center = part_pose.transform_point3(center_px);
+    let linear = Mat4::from_mat3(Mat3::from_cols(
+        part_pose.x_axis.truncate(),
+        part_pose.y_axis.truncate(),
+        part_pose.z_axis.truncate(),
+    ));
+    Mat4::from_translation(center)
+        * linear
+        * Mat4::from_translation(-ragdoll_anchor(bounds[joint.index()], joint))
+        * normalize
+        * hierarchy
+}
+
+/// Punto de anclaje de una pieza del modelo custom, en espacio normalizado.
+///
+/// El desplazamiento hasta el borde de la caja procedural es el mismo que usa
+/// el ragdoll, así que ese borde de la pieza custom cae exactamente sobre el
+/// borde de la caja. El torso se ancla por su base: es la costura con las
+/// piernas, la que se abría en el boykisser. Cadera y hombro se anclan por
+/// arriba, donde se enganchan al torso. La cabeza se ancla también por arriba
+/// para que la cresta de las orejas no sobresalga por encima de la caja
+/// procedural; la nuca queda dentro del torso, como en el modelo de pie, donde
+/// el diseño ya la mete en el pecho.
+fn ragdoll_anchor(bound: skin::atlas::JointBounds, joint: skin::atlas::RigJoint) -> Vec3 {
+    let (min, max, _) = part_spec(part_for_joint(joint));
+    let center_px = (min + max) * 0.5;
+    let y = if joint == skin::atlas::RigJoint::Body {
+        bound.min.y - (min.y - center_px.y)
+    } else {
+        bound.max.y - (max.y - center_px.y)
+    };
+    let lateral = bound.lateral_center();
+    Vec3::new(lateral.x, y, lateral.z)
 }
 
 /// Matriz de una parte del ragdoll a partir de su centro y orientación en el

@@ -59,7 +59,14 @@ cintura del boykisser: en vista trasera el sombreado horneado por cara local
 pintaba de casi negro la tapa rotada de las nalgas y el cuerpo parecía
 partirse entre torso y piernas; ahora el brillo sigue la orientación real de
 cada cara (validado en Xvfb de pie, caminando y agachado, con el test
-`el_sombreado_de_formas_rotadas_sigue_su_normal_real`). Quedan
+`el_sombreado_de_formas_rotadas_sigue_su_normal_real`). Al morir el ragdoll
+también se desarmaba: cada pieza del modelo custom se anclaba por su pivote y
+la cintura se abría 11 px (un tercio del cuerpo), como si el personaje se
+partiera en dos al caer; ahora cada pieza se ancla por su costura —la base del
+torso, la cadera y el hombro— con las cajas por articulación que calcula
+`generate_geometry` (test `el_ragdoll_del_boykisser_no_separa_la_cintura`,
+costura exacta a 12,00 px, y verificación visual en Xvfb muriendo con
+granadas: el cadáver reposa entero en el suelo). Quedan
 la keystore definitiva y repetir la validación en la Redmi 8A con el APK
 nuevo (firma cambiada), siguiendo la
 [guía Android](docs/android.md). El netcode v6 conserva su
@@ -647,6 +654,12 @@ nunca puede modificar el mundo: sus acciones de escritura se descartan.
    negra que parecía partir el cuerpo en dos. En formas sin rotación el
    resultado es idéntico al de siempre; lo cubre el test
    `el_sombreado_de_formas_rotadas_sigue_su_normal_real`.
+10. Al morir, cada pieza del modelo custom se ancla por su **costura** —la
+    base del torso, la cadera y el hombro— y no por su pivote: anclada por el
+    pivote, la cintura del boykisser se abría 11 px sobre los 32 px del cuerpo
+    y el personaje se desarmaba al caer. Las cajas por articulación (`bounds`)
+    las calcula `generate_geometry` y las consume `ragdoll_range_matrix`; lo
+    cubre el test `el_ragdoll_del_boykisser_no_separa_la_cintura`.
 
 ### Piel incluida: `boykisser`
 

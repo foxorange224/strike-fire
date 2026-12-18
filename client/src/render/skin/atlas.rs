@@ -159,8 +159,42 @@ pub struct GeometryResult {
     pub normalize: Mat4,
     /// Pivotes de las articulaciones, en espacio normalizado.
     pub pivots: [Vec3; 6],
+    /// Caja envolvente de la geometría de cada articulación, en espacio
+    /// normalizado. El ragdoll las usa para anclar cada pieza por su costura.
+    pub bounds: [JointBounds; 6],
     /// Brazo derecho listo para el viewmodel (si existe).
     pub hand: Option<HandModel>,
+}
+
+/// Caja envolvente de una articulación, en espacio normalizado (0..32).
+#[derive(Clone, Copy, Debug)]
+pub struct JointBounds {
+    pub min: Vec3,
+    pub max: Vec3,
+}
+
+impl JointBounds {
+    /// Caja vacía: se rellena con la geometría de la articulación.
+    fn empty() -> Self {
+        Self {
+            min: Vec3::splat(f32::INFINITY),
+            max: Vec3::splat(f32::NEG_INFINITY),
+        }
+    }
+
+    /// ¿Se quedó sin geometría?
+    fn is_empty(&self) -> bool {
+        self.min.x > self.max.x
+    }
+
+    /// Centro lateral (X/Z) de la caja; Y queda a cero.
+    pub(crate) fn lateral_center(&self) -> Vec3 {
+        Vec3::new(
+            (self.min.x + self.max.x) * 0.5,
+            0.0,
+            (self.min.z + self.max.z) * 0.5,
+        )
+    }
 }
 
 /// Crea un atlas combinado: coloca la textura principal en (0,0) y cada
@@ -579,6 +613,7 @@ pub fn generate_geometry(model: &Mimodel, atlas: &Atlas) -> Result<GeometryResul
             vertices,
             ranges,
             normalize: Mat4::IDENTITY,
+            bounds: bounds_from_pivots(&pivots),
             pivots,
             hand: None,
         });
@@ -787,12 +822,56 @@ pub fn generate_geometry(model: &Mimodel, atlas: &Atlas) -> Result<GeometryResul
         )?;
     }
 
+    let bounds = joint_bounds(&ranges, &vertices, normalize, &pivots);
+
     Ok(GeometryResult {
         vertices,
         ranges,
         normalize,
         pivots,
+        bounds,
         hand,
+    })
+}
+
+/// Caja envolvente de cada articulación a partir de los rangos generados.
+///
+/// El ragdoll ancla cada pieza por su costura (véase `ragdoll_anchor` en el
+/// renderer), así que necesita saber dónde empieza y acaba la geometría de
+/// cada hueso en espacio normalizado. Una articulación sin geometría queda
+/// degenerada en su pivote.
+fn joint_bounds(
+    ranges: &[CustomRange],
+    vertices: &[CustomVertex],
+    normalize: Mat4,
+    pivots: &[Vec3; 6],
+) -> [JointBounds; 6] {
+    let mut bounds = [JointBounds::empty(); 6];
+    for range in ranges {
+        // Mismo criterio que el renderer al dibujar el ragdoll.
+        let joint = range.rig.last().copied().unwrap_or(RigJoint::Body);
+        let m = normalize * range.hierarchy;
+        let bound = &mut bounds[joint.index()];
+        for vertex in &vertices[range.first..range.first + range.count] {
+            let p = m.transform_point3(Vec3::from_array(vertex.pos));
+            bound.min = bound.min.min(p);
+            bound.max = bound.max.max(p);
+        }
+    }
+    for (index, bound) in bounds.iter_mut().enumerate() {
+        if bound.is_empty() {
+            bound.min = pivots[index];
+            bound.max = pivots[index];
+        }
+    }
+    bounds
+}
+
+/// Cajas degeneradas en los pivotes (modelo sin geometría).
+fn bounds_from_pivots(pivots: &[Vec3; 6]) -> [JointBounds; 6] {
+    std::array::from_fn(|index| JointBounds {
+        min: pivots[index],
+        max: pivots[index],
     })
 }
 
@@ -1058,6 +1137,8 @@ pub struct CustomModel {
     pub normalize: Mat4,
     /// Pivotes de las articulaciones, en espacio normalizado.
     pub pivots: [Vec3; 6],
+    /// Caja envolvente de cada articulación, en espacio normalizado.
+    pub bounds: [JointBounds; 6],
     /// Brazo derecho para el viewmodel en primera persona.
     pub hand: Option<HandModel>,
 }
@@ -1085,6 +1166,7 @@ impl CustomModel {
             ranges: geom.ranges,
             normalize: geom.normalize,
             pivots: geom.pivots,
+            bounds: geom.bounds,
             hand: geom.hand,
         })
     }
@@ -1371,5 +1453,92 @@ mod tests {
                 .all(|v| (v.color[0] - SHADE_BOTTOM).abs() > 1e-3),
             "la banda de 0,48 no debe volver"
         );
+    }
+
+    /// Caja de cada pieza del modelo en el mundo, con la pose de un ragdoll.
+    fn cajas_del_ragdoll(
+        geom: &GeometryResult,
+        pose: &crate::render::player::RagdollPose,
+    ) -> [JointBounds; 6] {
+        let mut boxes = [JointBounds::empty(); 6];
+        for range in &geom.ranges {
+            let joint = range.rig.last().copied().unwrap_or(RigJoint::Body);
+            let m = crate::render::player::ragdoll_range_matrix(
+                &geom.bounds,
+                geom.normalize,
+                range.hierarchy,
+                joint,
+                pose,
+            );
+            let bound = &mut boxes[joint.index()];
+            for vertex in &geom.vertices[range.first..range.first + range.count] {
+                let p = m.transform_point3(Vec3::from_array(vertex.pos));
+                bound.min = bound.min.min(p);
+                bound.max = bound.max.max(p);
+            }
+        }
+        boxes
+    }
+
+    /// Al morir, el ragdoll del boykisser no debe partir el cuerpo.
+    ///
+    /// Cada pieza se ancla por su costura (véase `ragdoll_range_matrix`): con
+    /// el anclaje anterior por pivote la cintura se abría 11 px sobre los 32 px
+    /// del cuerpo y el personaje se desarmaba entre torso y piernas. En la pose
+    /// de pie con la que arranca el ragdoll las costuras deben coincidir.
+    #[test]
+    fn el_ragdoll_del_boykisser_no_separa_la_cintura() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../mods/boykisser/boykisser.mimodel"
+        );
+        let raw = std::fs::read_to_string(path).expect("el mod boykisser está en el repo");
+        let model: Mimodel = serde_json::from_str(&raw).expect("modelo boykisser válido");
+        let geom = generate_geometry(&model, &fake_atlas(128, 128, &[])).expect("geometría");
+
+        let pose = crate::ragdoll::Ragdoll::from_death(
+            Vec3::ZERO,
+            0.0,
+            sf_common::consts::PLAYER_EYE_HEIGHT,
+            sf_common::protocol::DeathInfo {
+                zone: sf_common::combat::HitZone::Torso,
+                impulse: Vec3::ZERO,
+            },
+        )
+        .pose();
+        let boxes = cajas_del_ragdoll(&geom, &pose);
+
+        // En píxeles de modelo (0..32), como la geometría normalizada.
+        let to_px = |v: f32| v / crate::render::player::MODEL_SCALE;
+        let torso = boxes[RigJoint::Body.index()];
+        let legs_top = boxes[RigJoint::LeftLeg.index()]
+            .max
+            .y
+            .max(boxes[RigJoint::RightLeg.index()].max.y);
+        let cintura = to_px(torso.min.y - legs_top);
+        assert!(
+            cintura.abs() < 0.5,
+            "la cintura se abre {cintura:.2} px (torso baja a {:.2}, piernas suben a {:.2})",
+            to_px(torso.min.y),
+            to_px(legs_top)
+        );
+
+        // La cabeza y los brazos también deben engancharse al torso. La nuca
+        // se mete en el pecho (el diseño del modelo lo hace así), pero nunca
+        // por debajo de 6 px: con más, la cara quedaría enterrada.
+        let cabeza = boxes[RigJoint::Head.index()];
+        let hueco_cabeza = to_px(cabeza.min.y - torso.max.y);
+        assert!(
+            (-6.0..0.5).contains(&hueco_cabeza),
+            "la cabeza se despega {hueco_cabeza:.2} px del torso"
+        );
+        for joint in [RigJoint::LeftArm, RigJoint::RightArm] {
+            let brazo = boxes[joint.index()];
+            let desfase = to_px((brazo.max.y - torso.max.y).abs());
+            assert!(
+                desfase < 1.0,
+                "el hombro {joint:?} queda {desfase:.2} px por encima del torso"
+            );
+        }
     }
 }
