@@ -56,6 +56,35 @@ const SHADE_BOTTOM: f32 = 0.48;
 const SHADE_X: f32 = 0.80;
 const SHADE_Z: f32 = 0.90;
 
+/// Sombreado de una cara según su normal **real** después de rotar la forma.
+///
+/// El brillo se hornea por cara local (arriba/abajo/laterales), pero una forma
+/// rotada lleva su cara inferior a otra dirección: las nalgas del boykisser
+/// van a 46,6°, así que su tapa inferior mira hacia detrás y es lo primero que
+/// ve la cámara trasera en la cintura. Sombreada como «abajo» (0,48) parecía
+/// una banda negra que partía el cuerpo en dos; sombreada por su orientación
+/// real luce el brillo de cara trasera y se funde con el torso. En formas sin
+/// rotación la normal es el eje de la cara y el resultado es idéntico.
+fn shade_oriented(normal: Vec3) -> f32 {
+    // Con ~45° de inclinación las componentes empatan y el redondeo de
+    // `sin`/`cos` decidiría distinto entre x86 y ARM: con la tolerancia el
+    // empate lo gana el eje horizontal, que es como se sombreaban antes las
+    // caras frontales de una rampa.
+    const EPS: f32 = 1e-3;
+    let (ax, ay, az) = (normal.x.abs(), normal.y.abs(), normal.z.abs());
+    if ay > ax + EPS && ay > az + EPS {
+        if normal.y >= 0.0 {
+            SHADE_TOP
+        } else {
+            SHADE_BOTTOM
+        }
+    } else if ax >= az + EPS {
+        SHADE_X
+    } else {
+        SHADE_Z
+    }
+}
+
 /// Articulación del rig del jugador a la que se puede anclar una parte del
 /// modelo custom.
 /// Articulaciones del rig de las pieles custom. Son las mismas seis que usa
@@ -905,7 +934,7 @@ fn push_block_vertices(
     }
 
     for (face, uvs) in faces.iter().zip(face_uvs.iter()) {
-        let (corners, _, shade) = face;
+        let (corners, _, local_shade) = face;
         let mut atlas_uvs = [[0.0f32; 2]; 4];
         for (i, uv) in uvs.iter().enumerate() {
             atlas_uvs[i] = [
@@ -913,11 +942,20 @@ fn push_block_vertices(
                 (tex.y as f32 + uv.1) / atlas.height as f32,
             ];
         }
+        // La normal de la cara sale de las esquinas ya rotadas: el sombreado
+        // sigue la orientación real, no la local (véase `shade_oriented`).
+        let p0 = p[corners[0]];
+        let normal = (p[corners[1]] - p0).cross(p[corners[3]] - p0);
+        let shade = if normal.length_squared() > 1e-12 {
+            shade_oriented(normal)
+        } else {
+            *local_shade
+        };
         push_quad_uvs(
             vertices,
             [p[corners[0]], p[corners[1]], p[corners[2]], p[corners[3]]],
             &atlas_uvs,
-            *shade,
+            shade,
         );
     }
 }
@@ -1275,5 +1313,63 @@ mod tests {
         let hand = geom.hand.expect("el brazo derecho debe existir");
         assert!(hand.count > 0);
         assert!(hand.width > 0.0 && hand.depth > 0.0);
+    }
+
+    /// Un solo bloque, opcionalmente rotado, para aislar el sombreado por cara.
+    fn bloque_rotado(rotation: [f32; 3]) -> Mimodel {
+        let json = format!(
+            r#"{{
+                "name": "prueba",
+                "texture": "cuerpo.png",
+                "texture_size": [64, 64],
+                "parts": [{{
+                    "name": "Body",
+                    "position": [0, 0, 0],
+                    "shapes": [{{
+                        "type": "block",
+                        "from": [0, 0, 0],
+                        "to": [8, 8, 8],
+                        "uv": [0, 0],
+                        "rotation": [{}, {}, {}]
+                    }}]
+                }}]
+            }}"#,
+            rotation[0], rotation[1], rotation[2]
+        );
+        serde_json::from_str(&json).expect("modelo sintético")
+    }
+
+    /// Las caras se sombrean por su normal **después** de rotar la forma.
+    ///
+    /// Sin rotación el resultado es el de siempre (abajo = 0,48). A 46,6° —
+    /// el ángulo de las nalgas del boykisser — la tapa inferior del bloque
+    /// mira hacia detrás y debe lucir el brillo de cara trasera: sombreada
+    /// como «abajo» dibujaba una banda casi negra que partía el cuerpo.
+    #[test]
+    fn el_sombreado_de_formas_rotadas_sigue_su_normal_real() {
+        let atlas = fake_atlas(64, 64, &[]);
+
+        let recta = generate_geometry(&bloque_rotado([0.0; 3]), &atlas).unwrap();
+        // Orden de caras de `push_block_vertices`: +X, -X, +Y, -Y, +Z, -Z.
+        let abajo = &recta.vertices[3 * 6..4 * 6];
+        assert!(
+            abajo
+                .iter()
+                .all(|v| (v.color[0] - SHADE_BOTTOM).abs() < 1e-6),
+            "sin rotación la cara inferior sigue sombreada como abajo"
+        );
+
+        let girada = generate_geometry(&bloque_rotado([46.58882, 0.0, 0.0]), &atlas).unwrap();
+        let abajo = &girada.vertices[3 * 6..4 * 6];
+        assert!(
+            abajo.iter().all(|v| (v.color[0] - SHADE_Z).abs() < 1e-6),
+            "a 46,6° la tapa inferior mira detrás: {abajo:?}"
+        );
+        assert!(
+            abajo
+                .iter()
+                .all(|v| (v.color[0] - SHADE_BOTTOM).abs() > 1e-3),
+            "la banda de 0,48 no debe volver"
+        );
     }
 }

@@ -54,7 +54,12 @@ izquierda solo con los FPS y la latencia; validado con dos clientes en
 displays Xvfb: «Jugador2 se ha conectado» y «se ha desconectado» aparecen en
 el chat y la esquina de los FPS queda limpia, además de los tests
 `las_columnas_del_marcador_estan_encuadradas` y
-`sin_equipos_desaparece_la_columna_ffa`. Quedan
+`sin_equipos_desaparece_la_columna_ffa`. También en escritorio se arregla la
+cintura del boykisser: en vista trasera el sombreado horneado por cara local
+pintaba de casi negro la tapa rotada de las nalgas y el cuerpo parecía
+partirse entre torso y piernas; ahora el brillo sigue la orientación real de
+cada cara (validado en Xvfb de pie, caminando y agachado, con el test
+`el_sombreado_de_formas_rotadas_sigue_su_normal_real`). Quedan
 la keystore definitiva y repetir la validación en la Redmi 8A con el APK
 nuevo (firma cambiada), siguiendo la
 [guía Android](docs/android.md). El netcode v6 conserva su
@@ -635,6 +640,13 @@ nunca puede modificar el mundo: sus acciones de escritura se descartan.
    (`discard` si alpha < 0.5). Los planos de un modelo de cartulinas comparten
    el mismo brillo frontal para que las mejillas y el peto blancos no
    destaquen como un halo sobre el cuerpo.
+9. El brillo por cara (arriba 1,0 · laterales 0,8–0,9 · abajo 0,48) se
+   calcula con la normal **real** de la cara después de rotar la forma, no con
+   la local: las nalgas del boykisser van a 46,6°, así que su tapa inferior
+   miraba hacia detrás y la cámara trasera veía en la cintura una banda casi
+   negra que parecía partir el cuerpo en dos. En formas sin rotación el
+   resultado es idéntico al de siempre; lo cubre el test
+   `el_sombreado_de_formas_rotadas_sigue_su_normal_real`.
 
 ### Piel incluida: `boykisser`
 
