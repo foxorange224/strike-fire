@@ -167,7 +167,7 @@ const PARTS: [Part; 6] = [
 ];
 
 impl Part {
-    fn index(self) -> usize {
+    pub(crate) fn index(self) -> usize {
         match self {
             Part::Head => 0,
             Part::Body => 1,
@@ -970,9 +970,14 @@ pub(crate) fn ragdoll_range_matrix(
     joint: skin::atlas::RigJoint,
     pose: &RagdollPose,
 ) -> Mat4 {
-    let (min, max, _) = part_spec(part_for_joint(joint));
+    let part = part_for_joint(joint);
+    let (min, max, _) = part_spec(part);
     let center_px = (min + max) * 0.5;
-    let part_pose = pose.parts[joint.index()];
+    // `RagdollPose::parts` está ordenado como `PARTS` (cabeza 0, torso 1), no
+    // como `RigJoint::index()` (torso 0, cabeza 1). Indexar con el de la
+    // articulación dibujaba el torso con la pose de la cabeza y al revés, y
+    // al caer los brazos quedaban separados del cuerpo.
+    let part_pose = pose.parts[part.index()];
     let center = part_pose.transform_point3(center_px);
     let linear = Mat4::from_mat3(Mat3::from_cols(
         part_pose.x_axis.truncate(),

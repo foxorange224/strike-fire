@@ -1541,4 +1541,48 @@ mod tests {
             );
         }
     }
+
+    /// El torso del boykisser debe seguir la pose del torso y la cabeza la de
+    /// la cabeza. `RagdollPose::parts` está indexado por `Part::index()` (cabeza
+    /// 0, torso 1), no por `RigJoint::index()` (torso 0, cabeza 1): indexarlo
+    /// con el de la articulación dibujaba el torso con la pose de la cabeza y
+    /// la cabeza con la del torso, y al caer los brazos quedaban separados del
+    /// cuerpo. De pie ambas poses casi coinciden y el test de costuras no lo
+    /// detecta, así que aquí la cabeza va desplazada 16 px a un lado.
+    #[test]
+    fn el_ragdoll_del_boykisser_mantiene_torso_y_cabeza_al_caer() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../mods/boykisser/boykisser.mimodel"
+        );
+        let raw = std::fs::read_to_string(path).expect("el mod boykisser está en el repo");
+        let model: Mimodel = serde_json::from_str(&raw).expect("modelo boykisser válido");
+        let geom = generate_geometry(&model, &fake_atlas(128, 128, &[])).expect("geometría");
+
+        let ms = crate::render::player::MODEL_SCALE;
+        let torso_center = Vec3::new(0.0, 18.0 * ms, 0.0);
+        let head_center = Vec3::new(16.0 * ms, 28.0 * ms, 0.0);
+        let mut parts = [Mat4::IDENTITY; 6];
+        parts[crate::render::player::Part::Head.index()] =
+            crate::render::player::ragdoll_part_matrix(0, head_center, Mat4::IDENTITY);
+        parts[crate::render::player::Part::Body.index()] =
+            crate::render::player::ragdoll_part_matrix(1, torso_center, Mat4::IDENTITY);
+        let pose = crate::render::player::RagdollPose { parts };
+        let boxes = cajas_del_ragdoll(&geom, &pose);
+
+        let to_px = |v: Vec3| v / ms;
+        let centro = |b: JointBounds| (b.min + b.max) * 0.5;
+        let torso_custom = to_px(centro(boxes[RigJoint::Body.index()]));
+        let cabeza_custom = to_px(centro(boxes[RigJoint::Head.index()]));
+        let torso = to_px(torso_center);
+        let cabeza = to_px(head_center);
+        assert!(
+            torso_custom.distance(torso) < 4.0,
+            "el torso custom se fue a {torso_custom:?} px y el torso está en {torso:?}"
+        );
+        assert!(
+            cabeza_custom.distance(cabeza) < 4.0,
+            "la cabeza custom se fue a {cabeza_custom:?} px y la cabeza está en {cabeza:?}"
+        );
+    }
 }
