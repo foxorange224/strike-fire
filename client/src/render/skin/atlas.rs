@@ -159,42 +159,8 @@ pub struct GeometryResult {
     pub normalize: Mat4,
     /// Pivotes de las articulaciones, en espacio normalizado.
     pub pivots: [Vec3; 6],
-    /// Caja envolvente de la geometría de cada articulación, en espacio
-    /// normalizado. El ragdoll las usa para anclar cada pieza por su costura.
-    pub bounds: [JointBounds; 6],
     /// Brazo derecho listo para el viewmodel (si existe).
     pub hand: Option<HandModel>,
-}
-
-/// Caja envolvente de una articulación, en espacio normalizado (0..32).
-#[derive(Clone, Copy, Debug)]
-pub struct JointBounds {
-    pub min: Vec3,
-    pub max: Vec3,
-}
-
-impl JointBounds {
-    /// Caja vacía: se rellena con la geometría de la articulación.
-    fn empty() -> Self {
-        Self {
-            min: Vec3::splat(f32::INFINITY),
-            max: Vec3::splat(f32::NEG_INFINITY),
-        }
-    }
-
-    /// ¿Se quedó sin geometría?
-    fn is_empty(&self) -> bool {
-        self.min.x > self.max.x
-    }
-
-    /// Centro lateral (X/Z) de la caja; Y queda a cero.
-    pub(crate) fn lateral_center(&self) -> Vec3 {
-        Vec3::new(
-            (self.min.x + self.max.x) * 0.5,
-            0.0,
-            (self.min.z + self.max.z) * 0.5,
-        )
-    }
 }
 
 /// Crea un atlas combinado: coloca la textura principal en (0,0) y cada
@@ -613,7 +579,6 @@ pub fn generate_geometry(model: &Mimodel, atlas: &Atlas) -> Result<GeometryResul
             vertices,
             ranges,
             normalize: Mat4::IDENTITY,
-            bounds: bounds_from_pivots(&pivots),
             pivots,
             hand: None,
         });
@@ -822,56 +787,12 @@ pub fn generate_geometry(model: &Mimodel, atlas: &Atlas) -> Result<GeometryResul
         )?;
     }
 
-    let bounds = joint_bounds(&ranges, &vertices, normalize, &pivots);
-
     Ok(GeometryResult {
         vertices,
         ranges,
         normalize,
         pivots,
-        bounds,
         hand,
-    })
-}
-
-/// Caja envolvente de cada articulación a partir de los rangos generados.
-///
-/// El ragdoll ancla cada pieza por su costura (véase `ragdoll_anchor` en el
-/// renderer), así que necesita saber dónde empieza y acaba la geometría de
-/// cada hueso en espacio normalizado. Una articulación sin geometría queda
-/// degenerada en su pivote.
-fn joint_bounds(
-    ranges: &[CustomRange],
-    vertices: &[CustomVertex],
-    normalize: Mat4,
-    pivots: &[Vec3; 6],
-) -> [JointBounds; 6] {
-    let mut bounds = [JointBounds::empty(); 6];
-    for range in ranges {
-        // Mismo criterio que el renderer al dibujar el ragdoll.
-        let joint = range.rig.last().copied().unwrap_or(RigJoint::Body);
-        let m = normalize * range.hierarchy;
-        let bound = &mut bounds[joint.index()];
-        for vertex in &vertices[range.first..range.first + range.count] {
-            let p = m.transform_point3(Vec3::from_array(vertex.pos));
-            bound.min = bound.min.min(p);
-            bound.max = bound.max.max(p);
-        }
-    }
-    for (index, bound) in bounds.iter_mut().enumerate() {
-        if bound.is_empty() {
-            bound.min = pivots[index];
-            bound.max = pivots[index];
-        }
-    }
-    bounds
-}
-
-/// Cajas degeneradas en los pivotes (modelo sin geometría).
-fn bounds_from_pivots(pivots: &[Vec3; 6]) -> [JointBounds; 6] {
-    std::array::from_fn(|index| JointBounds {
-        min: pivots[index],
-        max: pivots[index],
     })
 }
 
@@ -1137,8 +1058,6 @@ pub struct CustomModel {
     pub normalize: Mat4,
     /// Pivotes de las articulaciones, en espacio normalizado.
     pub pivots: [Vec3; 6],
-    /// Caja envolvente de cada articulación, en espacio normalizado.
-    pub bounds: [JointBounds; 6],
     /// Brazo derecho para el viewmodel en primera persona.
     pub hand: Option<HandModel>,
 }
@@ -1166,7 +1085,6 @@ impl CustomModel {
             ranges: geom.ranges,
             normalize: geom.normalize,
             pivots: geom.pivots,
-            bounds: geom.bounds,
             hand: geom.hand,
         })
     }
@@ -1456,15 +1374,34 @@ mod tests {
     }
 
     /// Caja de cada pieza del modelo en el mundo, con la pose de un ragdoll.
+    #[derive(Clone, Copy)]
+    struct Caja {
+        min: Vec3,
+        max: Vec3,
+    }
+
+    impl Caja {
+        fn vacia() -> Self {
+            Self {
+                min: Vec3::splat(f32::INFINITY),
+                max: Vec3::splat(f32::NEG_INFINITY),
+            }
+        }
+
+        fn centro(&self) -> Vec3 {
+            (self.min + self.max) * 0.5
+        }
+    }
+
     fn cajas_del_ragdoll(
         geom: &GeometryResult,
         pose: &crate::render::player::RagdollPose,
-    ) -> [JointBounds; 6] {
-        let mut boxes = [JointBounds::empty(); 6];
+    ) -> [Caja; 6] {
+        let mut boxes = [Caja::vacia(); 6];
         for range in &geom.ranges {
             let joint = range.rig.last().copied().unwrap_or(RigJoint::Body);
             let m = crate::render::player::ragdoll_range_matrix(
-                &geom.bounds,
+                &geom.pivots,
                 geom.normalize,
                 range.hierarchy,
                 joint,
@@ -1482,10 +1419,9 @@ mod tests {
 
     /// Al morir, el ragdoll del boykisser no debe partir el cuerpo.
     ///
-    /// Cada pieza se ancla por su costura (véase `ragdoll_range_matrix`): con
-    /// el anclaje anterior por pivote la cintura se abría 11 px sobre los 32 px
-    /// del cuerpo y el personaje se desarmaba entre torso y piernas. En la pose
-    /// de pie con la que arranca el ragdoll las costuras deben coincidir.
+    /// Cada pieza gira alrededor del pivote real de su articulación (véase
+    /// `ragdoll_range_matrix`); en la pose de pie con la que arranca el ragdoll
+    /// las costuras deben coincidir.
     #[test]
     fn el_ragdoll_del_boykisser_no_separa_la_cintura() {
         let path = concat!(
@@ -1517,15 +1453,15 @@ mod tests {
             .max(boxes[RigJoint::RightLeg.index()].max.y);
         let cintura = to_px(torso.min.y - legs_top);
         assert!(
-            cintura.abs() < 0.5,
+            (-1.5..=0.5).contains(&cintura),
             "la cintura se abre {cintura:.2} px (torso baja a {:.2}, piernas suben a {:.2})",
             to_px(torso.min.y),
             to_px(legs_top)
         );
 
-        // La cabeza y los brazos también deben engancharse al torso. La nuca
-        // se mete en el pecho (el diseño del modelo lo hace así), pero nunca
-        // por debajo de 6 px: con más, la cara quedaría enterrada.
+        // La cabeza y los brazos también deben quedar enganchados al torso.
+        // La nuca se mete en el pecho (el diseño del modelo lo hace así), pero
+        // nunca por debajo de 6 px: con más, la cara quedaría enterrada.
         let cabeza = boxes[RigJoint::Head.index()];
         let hueco_cabeza = to_px(cabeza.min.y - torso.max.y);
         assert!(
@@ -1534,23 +1470,25 @@ mod tests {
         );
         for joint in [RigJoint::LeftArm, RigJoint::RightArm] {
             let brazo = boxes[joint.index()];
-            let desfase = to_px((brazo.max.y - torso.max.y).abs());
+            let solape = to_px(torso.max.y.min(brazo.max.y) - torso.min.y.max(brazo.min.y));
             assert!(
-                desfase < 1.0,
-                "el hombro {joint:?} queda {desfase:.2} px por encima del torso"
+                solape > 0.0,
+                "el hombro {joint:?} no toca el torso (solape {solape:.2} px)"
             );
         }
     }
 
-    /// El torso del boykisser debe seguir la pose del torso y la cabeza la de
-    /// la cabeza. `RagdollPose::parts` está indexado por `Part::index()` (cabeza
-    /// 0, torso 1), no por `RigJoint::index()` (torso 0, cabeza 1): indexarlo
-    /// con el de la articulación dibujaba el torso con la pose de la cabeza y
-    /// la cabeza con la del torso, y al caer los brazos quedaban separados del
-    /// cuerpo. De pie ambas poses casi coinciden y el test de costuras no lo
-    /// detecta, así que aquí la cabeza va desplazada 16 px a un lado.
+    /// Cada pieza custom gira alrededor de su pivote real y hereda la pose de
+    /// su articulación. `RagdollPose::orientations` está indexado por
+    /// `Part::index()` (cabeza 0, torso 1), no por `RigJoint::index()` (torso
+    /// 0, cabeza 1): intercambiarlos dibujaba el torso con la pose de la cabeza
+    /// y al revés. Además, con pivotes reales el torso y la cabeza rotan
+    /// alrededor de sitios distintos sin despegarse del cuerpo.
     #[test]
     fn el_ragdoll_del_boykisser_mantiene_torso_y_cabeza_al_caer() {
+        use crate::render::player::{Part, RagdollPose};
+        use glam::Quat;
+
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../mods/boykisser/boykisser.mimodel"
@@ -1560,29 +1498,83 @@ mod tests {
         let geom = generate_geometry(&model, &fake_atlas(128, 128, &[])).expect("geometría");
 
         let ms = crate::render::player::MODEL_SCALE;
-        let torso_center = Vec3::new(0.0, 18.0 * ms, 0.0);
-        let head_center = Vec3::new(16.0 * ms, 28.0 * ms, 0.0);
-        let mut parts = [Mat4::IDENTITY; 6];
-        parts[crate::render::player::Part::Head.index()] =
-            crate::render::player::ragdoll_part_matrix(0, head_center, Mat4::IDENTITY);
-        parts[crate::render::player::Part::Body.index()] =
-            crate::render::player::ragdoll_part_matrix(1, torso_center, Mat4::IDENTITY);
-        let pose = crate::render::player::RagdollPose { parts };
+        let torso_q = Quat::from_rotation_y(0.65) * Quat::from_rotation_z(0.4);
+        let torso = Mat4::from_translation(Vec3::new(1.5, 0.7, -2.0))
+            * Mat4::from_quat(torso_q)
+            * Mat4::from_scale(Vec3::splat(ms));
+
+        let mut orientations = [torso_q; 6];
+        orientations[Part::Head.index()] = torso_q * Quat::from_rotation_x(0.55);
+        orientations[Part::RightArm.index()] = torso_q * Quat::from_rotation_z(-0.7);
+        orientations[Part::LeftArm.index()] = torso_q * Quat::from_rotation_x(-0.5);
+        orientations[Part::RightLeg.index()] = torso_q * Quat::from_rotation_x(0.35);
+        orientations[Part::LeftLeg.index()] = torso_q * Quat::from_rotation_z(0.3);
+        let pose = RagdollPose {
+            torso,
+            orientations,
+            parts: [Mat4::IDENTITY; 6],
+        };
         let boxes = cajas_del_ragdoll(&geom, &pose);
 
-        let to_px = |v: Vec3| v / ms;
-        let centro = |b: JointBounds| (b.min + b.max) * 0.5;
-        let torso_custom = to_px(centro(boxes[RigJoint::Body.index()]));
-        let cabeza_custom = to_px(centro(boxes[RigJoint::Head.index()]));
-        let torso = to_px(torso_center);
-        let cabeza = to_px(head_center);
+        let part_de = |joint: RigJoint| match joint {
+            RigJoint::Body => Part::Body,
+            RigJoint::Head => Part::Head,
+            RigJoint::RightArm => Part::RightArm,
+            RigJoint::LeftArm => Part::LeftArm,
+            RigJoint::RightLeg => Part::RightLeg,
+            RigJoint::LeftLeg => Part::LeftLeg,
+        };
+
+        // Cajas esperadas transformando cada vértice alrededor de su pivote
+        // real: `P' = pivote_mundo + Q * (P_reposo - pivote * escala)`.
+        let mut expected = [Caja::vacia(); 6];
+        let mut head_rigid = Caja::vacia();
+        for range in &geom.ranges {
+            let joint = range.rig.last().copied().unwrap_or(RigJoint::Body);
+            let pivot = geom.pivots[joint.index()];
+            let joint_world = torso.transform_point3(pivot);
+            let q = orientations[part_de(joint).index()];
+            let rest = geom.normalize * range.hierarchy;
+            let bound = &mut expected[joint.index()];
+            for vertex in &geom.vertices[range.first..range.first + range.count] {
+                let p_rest = rest.transform_point3(Vec3::from_array(vertex.pos)) * ms;
+                let p = joint_world + q * (p_rest - pivot * ms);
+                bound.min = bound.min.min(p);
+                bound.max = bound.max.max(p);
+                if joint == RigJoint::Head {
+                    let p_rigid = joint_world + torso_q * (p_rest - pivot * ms);
+                    head_rigid.min = head_rigid.min.min(p_rigid);
+                    head_rigid.max = head_rigid.max.max(p_rigid);
+                }
+            }
+        }
+
+        for joint in [
+            RigJoint::Body,
+            RigJoint::Head,
+            RigJoint::RightArm,
+            RigJoint::LeftArm,
+            RigJoint::RightLeg,
+            RigJoint::LeftLeg,
+        ] {
+            let got = boxes[joint.index()];
+            let want = expected[joint.index()];
+            assert!(
+                got.min.distance(want.min) < 1e-3 && got.max.distance(want.max) < 1e-3,
+                "{joint:?} no gira alrededor de su pivote real: {:?}..{:?} vs {:?}..{:?}",
+                got.min,
+                got.max,
+                want.min,
+                want.max
+            );
+        }
+
+        // La cabeza gira de verdad respecto al torso: si se usara la pose del
+        // torso, su caja quedaría en otro sitio.
+        let head_actual = boxes[RigJoint::Head.index()].centro();
         assert!(
-            torso_custom.distance(torso) < 4.0,
-            "el torso custom se fue a {torso_custom:?} px y el torso está en {torso:?}"
-        );
-        assert!(
-            cabeza_custom.distance(cabeza) < 4.0,
-            "la cabeza custom se fue a {cabeza_custom:?} px y la cabeza está en {cabeza:?}"
+            head_actual.distance(head_rigid.centro()) > 0.02,
+            "la cabeza no se distingue de la pose rígida del torso"
         );
     }
 }

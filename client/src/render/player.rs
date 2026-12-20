@@ -139,11 +139,19 @@ pub struct PlayerView {
     pub mod_pose: ModPose,
 }
 
-/// Matrices de las seis partes de un ragdoll, ya en espacio de mundo. El orden
-/// coincide con `PARTS`: cabeza, torso, brazo derecho, brazo izquierdo, pierna
-/// derecha, pierna izquierda.
+/// Pose de un ragdoll, ya en espacio de mundo. El orden de `parts` y
+/// `orientations` coincide con `PARTS`: cabeza, torso, brazo derecho, brazo
+/// izquierdo, pierna derecha, pierna izquierda.
+///
+/// `torso` lleva el marco rígido del torso (escala de modelo incluida) y
+/// convierte coordenadas normalizadas del modelo en mundo; el modelo custom
+/// lo usa para colocar las articulaciones en sus pivotes reales y girar cada
+/// pieza alrededor de ellos sin despegarla del cuerpo. Los renderers
+/// procedurales dibujan directamente `parts`.
 #[derive(Debug, Clone, Copy)]
 pub struct RagdollPose {
+    pub torso: Mat4,
+    pub orientations: [Quat; 6],
     pub parts: [Mat4; 6],
 }
 
@@ -423,17 +431,17 @@ impl PlayerModel {
             }
 
             let model = if let Some(ragdoll) = view.ragdoll {
-                // En el ragdoll cada rango sigue a su última articulación y se
-                // ancla por su costura, no por su pivote: así cualquier piel
-                // cae con la misma física sin que las piezas se despeguen
-                // (véase `ragdoll_range_matrix`).
+                // En el ragdoll cada rango sigue a su última articulación. La
+                // transformación de la articulación coloca su pivote real en
+                // el torso y gira la pieza alrededor de él, de modo que las
+                // costuras del modelo custom no se separan al caer.
                 let joint = range
                     .rig
                     .last()
                     .copied()
                     .unwrap_or(skin::atlas::RigJoint::Body);
                 ragdoll_range_matrix(
-                    &custom.bounds,
+                    &custom.pivots,
                     custom.normalize,
                     range.hierarchy,
                     joint,
@@ -954,63 +962,30 @@ fn melee_curve(melee_anim: f32) -> f32 {
 
 /// Matriz de una pieza del modelo custom dentro del ragdoll.
 ///
-/// El ragdoll coloca cada parte **procedural** con su centro en un punto del
-/// esqueleto (véase `ragdoll_part_matrix`). Anclar el modelo custom por su
-/// pivote desalineaba las piezas entre sí: en el boykisser la cintura quedaba
-/// con un hueco de 11 px sobre los 32 px del cuerpo, como si el personaje se
-/// partiera en dos al morir. Aquí cada pieza se ancla por un borde fijo de su
-/// caja —la base del torso, que es la costura con las piernas; la cadera y el
-/// hombro, que se enganchan al torso; la cresta de la cabeza— y ese borde cae
-/// exactamente donde cae el borde correspondiente de la parte procedural, de
-/// modo que las costuras coinciden.
+/// Cada pieza gira alrededor del pivote real de su articulación en el modelo
+/// (en espacio normalizado), no alrededor del centro de una caja procedural.
+/// El pivote se coloca en el mundo con el marco rígido del torso, y la pieza
+/// hereda la orientación mundial de la articulación:
+/// `T(pivote_mundo) * Q_articulación * escala * T(-pivote) * normalize * jerarquía`.
+/// Así el torso conserva guiñada, alabeo y torsión, y cabeza y extremidades
+/// giran respecto a él sin abrir costuras.
 pub(crate) fn ragdoll_range_matrix(
-    bounds: &[skin::atlas::JointBounds; 6],
+    pivots: &[Vec3; 6],
     normalize: Mat4,
     hierarchy: Mat4,
     joint: skin::atlas::RigJoint,
     pose: &RagdollPose,
 ) -> Mat4 {
     let part = part_for_joint(joint);
-    let (min, max, _) = part_spec(part);
-    let center_px = (min + max) * 0.5;
-    // `RagdollPose::parts` está ordenado como `PARTS` (cabeza 0, torso 1), no
-    // como `RigJoint::index()` (torso 0, cabeza 1). Indexar con el de la
-    // articulación dibujaba el torso con la pose de la cabeza y al revés, y
-    // al caer los brazos quedaban separados del cuerpo.
-    let part_pose = pose.parts[part.index()];
-    let center = part_pose.transform_point3(center_px);
-    let linear = Mat4::from_mat3(Mat3::from_cols(
-        part_pose.x_axis.truncate(),
-        part_pose.y_axis.truncate(),
-        part_pose.z_axis.truncate(),
-    ));
-    Mat4::from_translation(center)
-        * linear
-        * Mat4::from_translation(-ragdoll_anchor(bounds[joint.index()], joint))
+    let pivot = pivots[joint.index()];
+    let joint_world = pose.torso.transform_point3(pivot);
+    let orientation = Mat4::from_quat(pose.orientations[part.index()]);
+    Mat4::from_translation(joint_world)
+        * orientation
+        * Mat4::from_scale(Vec3::splat(MODEL_SCALE))
+        * Mat4::from_translation(-pivot)
         * normalize
         * hierarchy
-}
-
-/// Punto de anclaje de una pieza del modelo custom, en espacio normalizado.
-///
-/// El desplazamiento hasta el borde de la caja procedural es el mismo que usa
-/// el ragdoll, así que ese borde de la pieza custom cae exactamente sobre el
-/// borde de la caja. El torso se ancla por su base: es la costura con las
-/// piernas, la que se abría en el boykisser. Cadera y hombro se anclan por
-/// arriba, donde se enganchan al torso. La cabeza se ancla también por arriba
-/// para que la cresta de las orejas no sobresalga por encima de la caja
-/// procedural; la nuca queda dentro del torso, como en el modelo de pie, donde
-/// el diseño ya la mete en el pecho.
-fn ragdoll_anchor(bound: skin::atlas::JointBounds, joint: skin::atlas::RigJoint) -> Vec3 {
-    let (min, max, _) = part_spec(part_for_joint(joint));
-    let center_px = (min + max) * 0.5;
-    let y = if joint == skin::atlas::RigJoint::Body {
-        bound.min.y - (min.y - center_px.y)
-    } else {
-        bound.max.y - (max.y - center_px.y)
-    };
-    let lateral = bound.lateral_center();
-    Vec3::new(lateral.x, y, lateral.z)
 }
 
 /// Matriz de una parte del ragdoll a partir de su centro y orientación en el
@@ -1032,28 +1007,22 @@ pub(crate) fn ragdoll_part_matrix(index: usize, center: Vec3, rotation: Mat4) ->
 /// `extra_px` de talón). Así el brazo nunca se despega del hombro ni
 /// sobresale por la mano: sin este ajuste la caja, centrada en el punto
 /// medio con longitud fija, se clavaba en el suelo y atravesaba el torso.
-pub(crate) fn ragdoll_limb_matrix(part: Part, top: Vec3, end: Vec3, extra_px: f32) -> Mat4 {
+pub(crate) fn ragdoll_limb_matrix(
+    part: Part,
+    top: Vec3,
+    end: Vec3,
+    extra_px: f32,
+    orientation: Mat4,
+) -> Mat4 {
     let (min, max, _) = part_spec(part);
     let top_px = Vec3::new((min.x + max.x) * 0.5, max.y, (min.z + max.z) * 0.5);
     let length_px = max.y - min.y;
     let span = (top - end).length() + extra_px * MODEL_SCALE;
     let stretch = span / (length_px * MODEL_SCALE);
     Mat4::from_translation(top)
-        * rotation_from_y(top - end)
+        * orientation
         * Mat4::from_scale(Vec3::new(MODEL_SCALE, MODEL_SCALE * stretch, MODEL_SCALE))
         * Mat4::from_translation(-top_px)
-}
-
-/// Rotación que alinea el eje +Y del modelo con `direction`. El +Y de una
-/// caja va de la base a la cima, así que la cima queda apuntando a la
-/// articulación de la que cuelga la extremidad.
-fn rotation_from_y(direction: Vec3) -> Mat4 {
-    let direction = direction.normalize_or_zero();
-    if direction.length_squared() < 0.5 {
-        Mat4::IDENTITY
-    } else {
-        Mat4::from_quat(Quat::from_rotation_arc(Vec3::Y, direction))
-    }
 }
 
 /// Geometría y rectángulos de piel de cada parte, en píxeles de modelo. El
