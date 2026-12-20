@@ -607,6 +607,10 @@ pub struct App {
     pub melee_cooldown: f32,
     /// Ragdoll del jugador local mientras está muerto (visible en 3.ª persona).
     local_ragdoll: Option<Ragdoll>,
+    /// Posición de los pies e impulso con los que nació el ragdoll local. Se
+    /// usa para reconocer la explosión que ya viene incluida en `DeathInfo` y
+    /// no volver a aplicarle su tirón radial cuando llega `GrenadeExplode`.
+    local_death: Option<(Vec3, DeathInfo)>,
     /// Ragdolls de los jugadores remotos, indexados por id.
     remote_ragdolls: HashMap<u32, Ragdoll>,
     pub explosion_flash: f32,
@@ -792,6 +796,7 @@ impl App {
             melee_anim: 0.0,
             melee_cooldown: 0.0,
             local_ragdoll: None,
+            local_death: None,
             remote_ragdolls: HashMap::new(),
             explosion_flash: 0.0,
             camera_shake: 0.0,
@@ -3331,6 +3336,7 @@ impl App {
                     if self.local_ragdoll.is_none()
                         && let Some(info) = me.death
                     {
+                        self.local_death = Some((self.player.position, info));
                         self.local_ragdoll = Some(Ragdoll::from_death(
                             self.player.position,
                             self.body_yaw,
@@ -3485,7 +3491,8 @@ impl App {
                         self.explosion_flash = 1.0;
                         self.shake_timer = 0.5;
                         self.camera_shake = 0.5;
-                        self.apply_explosion_impulse(pos, self.dead);
+                        let include_local = self.dead && !self.local_death_matches_explosion(pos);
+                        self.apply_explosion_impulse(pos, include_local);
                     }
                 }
                 ServerMsg::BlockChanged {
@@ -3647,6 +3654,19 @@ impl App {
         }
     }
 
+    /// ¿El ragdoll local nació con el impulso de esta misma explosión?
+    ///
+    /// El servidor crea el ragdoll con `DeathInfo { impulse: radial * fuerza +
+    /// Y * 3 }` y manda `GrenadeExplode` por separado. Si el evento llega
+    /// después del snapshot que ya arrancó el ragdoll, aplicar otra vez el
+    /// impulso radial duplicaría el empujón de la misma granada.
+    fn local_death_matches_explosion(&self, pos: Vec3) -> bool {
+        let Some((feet, info)) = self.local_death else {
+            return false;
+        };
+        self.dead && self.death_timer <= 0.5 && explosion_matches_death(feet, info, pos)
+    }
+
     /// Empuja los ragdolls cercanos por la onda expansiva. `include_local`
     /// evita duplicar el impulso cuando la explosión acaba de crear el ragdoll
     /// local con su propio `DeathInfo`.
@@ -3671,6 +3691,7 @@ impl App {
             }
         } else {
             self.local_ragdoll = None;
+            self.local_death = None;
         }
 
         let dead: Vec<(u32, Vec3, f32, f32, DeathInfo)> = self
@@ -3742,6 +3763,7 @@ impl App {
         self.death_pitch = 0.0;
         self.grenades.clear();
         self.local_ragdoll = None;
+        self.local_death = None;
         self.melee_anim = 0.0;
         self.melee_cooldown = 0.0;
     }
@@ -3769,8 +3791,10 @@ impl App {
         self.death_pitch = self.camera.pitch.clamp(-60.0, 45.0);
         self.player.health = 0.0;
         self.melee_anim = 0.0;
+        let feet = self.player.position;
+        self.local_death = Some((feet, info));
         self.local_ragdoll = Some(Ragdoll::from_death(
-            self.player.position,
+            feet,
             self.body_yaw,
             self.player.eye_height,
             info,
@@ -5638,10 +5662,73 @@ impl ApplicationHandler for App {
     }
 }
 
+/// ¿El `DeathInfo` del jugador corresponde a una granada que explotó en `pos`?
+///
+/// El servidor calcula el impulso letal como `radial * fuerza + Y * 3`, con
+/// `fuerza` entre 6 y 14 y `radial` apuntando desde la explosión al centro del
+/// cuerpo (`pies + Y * 0.9`). Melee y caídas no tienen esa componente radial.
+fn explosion_matches_death(feet: Vec3, info: DeathInfo, pos: Vec3) -> bool {
+    let center = feet + Vec3::Y * 0.9;
+    let delta = center - pos;
+    if delta.length() > Grenade::EXPLOSION_RADIUS {
+        return false;
+    }
+    let radial = info.impulse - Vec3::Y * 3.0;
+    if radial.length() < 5.0 {
+        return false;
+    }
+    delta.normalize_or_zero().dot(radial.normalize_or_zero()) > 0.92
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use sf_common::tuning::MELEE_RANGE;
+
+    /// El `GrenadeExplode` que llega después del snapshot no debe volver a
+    /// empujar al ragdoll local que ya nació con el impulso de esa granada,
+    /// pero sí debe empujarlo si murió por otra causa.
+    #[test]
+    fn la_misma_explosion_no_se_aplica_dos_veces_al_ragdoll_local() {
+        let feet = Vec3::new(0.0, 0.0, 8.0);
+        let pos = Vec3::new(1.5, 0.2, 8.5);
+        let center = feet + Vec3::Y * 0.9;
+        let dist = (center - pos).length();
+        let strength = 6.0 + 8.0 * (1.0 - dist / Grenade::EXPLOSION_RADIUS);
+        let radial = (center - pos).normalize();
+        let granada = DeathInfo {
+            zone: HitZone::Torso,
+            impulse: radial * strength + Vec3::Y * 3.0,
+        };
+        assert!(
+            explosion_matches_death(feet, granada, pos),
+            "la granada que mató debe reconocerse"
+        );
+        assert!(
+            !explosion_matches_death(
+                feet,
+                granada,
+                pos + Vec3::new(Grenade::EXPLOSION_RADIUS + 1.0, 0.0, 0.0)
+            ),
+            "una explosión fuera del radio no es la misma"
+        );
+        let melee = DeathInfo {
+            zone: HitZone::Torso,
+            impulse: Vec3::new(0.0, 2.0, -7.0),
+        };
+        assert!(
+            !explosion_matches_death(feet, melee, Vec3::new(0.0, 0.2, 8.5)),
+            "una muerte por melee no debe confundirse con esta explosión"
+        );
+        let caida = DeathInfo {
+            zone: HitZone::Torso,
+            impulse: Vec3::NEG_Y * 2.5,
+        };
+        assert!(
+            !explosion_matches_death(feet, caida, Vec3::new(0.0, 0.2, 8.5)),
+            "una muerte por caída no debe confundirse con esta explosión"
+        );
+    }
 
     #[test]
     fn el_acumulador_de_mundo_espera_todos_los_fragmentos() {
